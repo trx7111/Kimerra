@@ -1,0 +1,1029 @@
+#include "call_window.h"
+#include "json_util.h"
+#include <objbase.h>
+#include <oleauto.h>
+#include <UIAutomation.h>
+#include <algorithm>
+#include <cwctype>
+#include <vector>
+
+namespace tc {
+
+CallWindowManager* CallWindowManager::sInstance_ = nullptr;
+
+static std::wstring toLowerW(std::wstring s) {
+    if (!s.empty()) {
+        CharLowerBuffW(&s[0], static_cast<DWORD>(s.size()));
+    }
+    return s;
+}
+
+static bool endsWithW(const std::wstring& s, const std::wstring& suffix) {
+    if (s.size() < suffix.size()) return false;
+    return s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static bool containsAny(const std::wstring& hayLower, const std::vector<std::wstring>& needles) {
+    for (const auto& n : needles) {
+        if (hayLower.find(n) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+CallWindowManager::~CallWindowManager() {
+    stop();
+}
+
+void CallWindowManager::start(DWORD telemostPid, HICON appIcon) {
+    if (running_.load()) return;
+    targetPid_ = telemostPid;
+    appIcon_ = appIcon;
+    running_.store(true);
+    worker_ = std::thread(&CallWindowManager::workerLoop, this);
+}
+
+void CallWindowManager::stop() {
+    if (!running_.exchange(false)) return;
+    reqCv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
+
+void CallWindowManager::setDockConfig(const DockConfig& cfg) {
+    std::lock_guard<std::mutex> lk(dockMtx_);
+    dockCfg_ = cfg;
+}
+
+std::string CallWindowManager::performAction(const std::string& action) {
+    std::unique_lock<std::mutex> lk(reqMtx_);
+    pendingAction_ = action;
+    actionPending_ = true;
+    actionDone_ = false;
+    reqCv_.notify_all();
+    reqCv_.wait_for(lk, std::chrono::milliseconds(3000), [&] { return actionDone_ || !running_.load(); });
+    return actionResult_.empty() ? R"({"ok":false,"error":"timeout"})" : actionResult_;
+}
+
+std::string CallWindowManager::dumpUiaControls() {
+    std::unique_lock<std::mutex> lk(reqMtx_);
+    dumpPending_ = true;
+    actionDone_ = false;
+    reqCv_.notify_all();
+    reqCv_.wait_for(lk, std::chrono::milliseconds(2500), [&] { return actionDone_ || !running_.load(); });
+    return actionResult_.empty() ? R"({"ok":false,"controls":[]})" : actionResult_;
+}
+
+CallStatus CallWindowManager::getStatus() {
+    HWND ch = callHwnd_.load();
+    HWND mh = mainHwnd_.load();
+    bool chVisibleStyle = (ch && IsWindow(ch) && ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) != 0));
+    bool mhVisible = (mh && IsWindow(mh) && IsWindowVisible(mh) && !IsIconic(mh));
+    if (chVisibleStyle && !currentlyHidden_ && mhVisible) {
+        std::unique_lock<std::mutex> lk(reqMtx_);
+        statusPending_ = true;
+        actionDone_ = false;
+        reqCv_.notify_all();
+        reqCv_.wait_for(lk, std::chrono::milliseconds(1000), [&] { return actionDone_ || !running_.load(); });
+    } else if (!ch || !IsWindow(ch)) {
+        isScreenSharing_.store(false);
+        micToggleOn_.store(-1);
+        camToggleOn_.store(-1);
+        participantsBadge_.store(0);
+    }
+
+    CallStatus st;
+    st.mainWindowFound = (mh != nullptr && IsWindow(mh));
+    st.callWindowOpen = (ch != nullptr && IsWindow(ch));
+    st.docked = currentlyDocked_;
+    st.isScreenSharing = isScreenSharing_.load();
+    st.micToggleOn = micToggleOn_.load();
+    st.camToggleOn = camToggleOn_.load();
+    st.participantsBadge = participantsBadge_.load();
+    if (st.callWindowOpen) {
+        wchar_t buf[256]{};
+        GetWindowTextW(ch, buf, 255);
+        st.callTitle = wideToUtf8(buf);
+    }
+    return st;
+}
+
+void CallWindowManager::toggleMainWindowVisibility() {
+    HWND mh = mainHwnd_.load();
+    if (!mh || !IsWindow(mh)) return;
+    if (IsWindowVisible(mh) && !IsIconic(mh) && GetForegroundWindow() == mh) {
+        ShowWindow(mh, SW_MINIMIZE);
+    } else {
+        ShowWindow(mh, SW_RESTORE);
+        SetForegroundWindow(mh);
+    }
+}
+
+void CallWindowManager::setAuthReady(bool ready) {
+    bool prev = authReady_.exchange(ready);
+    if (ready && !prev) {
+        HWND mh = mainHwnd_.load();
+        if (mh && IsWindow(mh)) {
+            if (appIcon_) {
+                SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
+                SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
+            }
+            SetWindowTextW(mh, L"YanTrixcord \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        }
+    }
+}
+
+void CallWindowManager::restoreAndPause() {
+    if (!running_.load()) {
+        paused_.store(true);
+        return;
+    }
+    std::unique_lock<std::mutex> lk(reqMtx_);
+    paused_.store(true);
+    pausePending_ = true;
+    actionDone_ = false;
+    reqCv_.notify_all();
+    reqCv_.wait_for(lk, std::chrono::milliseconds(400), [&] { return actionDone_ || !running_.load(); });
+}
+
+struct EnumCtx {
+    DWORD pid;
+    std::vector<HWND> hwnds;
+};
+
+static BOOL CALLBACK enumAllPidWindowsProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<EnumCtx*>(lp);
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid == ctx->pid) {
+        ctx->hwnds.push_back(hwnd);
+    }
+    return TRUE;
+}
+
+static std::wstring getWinClassW(HWND h) {
+    wchar_t buf[128]{};
+    GetClassNameW(h, buf, 127);
+    return buf;
+}
+
+static std::wstring getWinTextW(HWND h) {
+    wchar_t buf[256]{};
+    GetWindowTextW(h, buf, 255);
+    return buf;
+}
+
+bool CallWindowManager::hasVisibleOwnedChildDialog(HWND owner) {
+    if (!owner || !IsWindow(owner)) return false;
+    EnumCtx ctx{targetPid_, {}};
+    EnumWindows(enumAllPidWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    for (HWND h : ctx.hwnds) {
+        if (h == owner || !IsWindowVisible(h)) continue;
+        if (GetWindow(h, GW_OWNER) == owner) {
+            RECT rc{};
+            GetWindowRect(h, &rc);
+            if ((rc.right - rc.left) >= 60 && (rc.bottom - rc.top) >= 60) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool CallWindowManager::isRealCallWindow(HWND h, HWND mh, HWND currentCh) {
+    if (!h || h == mh || !IsWindow(h)) return false;
+    std::wstring cls = getWinClassW(h);
+    std::wstring clsLower = toLowerW(cls);
+    if (clsLower.find(L"qwindow") == std::wstring::npos) return false;
+    if (containsAny(clsLower, {L"popup", L"tooltip", L"menu", L"tray", L"ime", L"chrome_"})) return false;
+
+    std::wstring title = getWinTextW(h);
+    std::wstring titleLower = toLowerW(title);
+    if (titleLower == L"applicationfallbackwindow") return false;
+    if (containsAny(titleLower, {
+            L"\u0432\u0445\u043e\u0434",          // вход
+            L"\u0432\u043e\u0439\u0442\u0438",      // войти
+            L"\u0430\u0432\u0442\u043e\u0440\u0438\u0437", // авториз
+            L"\u044f\u043d\u0434\u0435\u043a\u0441 id",
+            L"yandex id",
+            L"passport",
+            L"\u0430\u043a\u043a\u0430\u0443\u043d\u0442", // аккаунт
+            L"login",
+            L"sign in"
+        })) {
+        return false;
+    }
+
+    if (h != currentCh) {
+        if (!IsWindowVisible(h)) return false;
+        if (GetWindow(h, GW_OWNER) != nullptr || GetParent(h) != nullptr) return false;
+        RECT rc{};
+        GetWindowRect(h, &rc);
+        if ((rc.right - rc.left) < 300 || (rc.bottom - rc.top) < 200) return false;
+        if (!containsAny(titleLower, {
+                L"\u0437\u0432\u043e\u043d\u043e\u043a",   // звонок
+                L"\u0432\u0441\u0442\u0440\u0435\u0447",   // встреч
+                L"telemost",
+                L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442" // телемост
+            })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CALLBACK CallWindowManager::onWinEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
+    if (idObject != OBJID_WINDOW || !hwnd) return;
+    CallWindowManager* self = sInstance_;
+    if (!self || !self->running_.load() || self->paused_.load() || self->appClosing_.load()) return;
+    self->refreshWindows();
+    self->syncDockGeometry();
+}
+
+void CallWindowManager::refreshWindows() {
+    EnumCtx ctx{targetPid_, {}};
+    EnumWindows(enumAllPidWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+
+    HWND foundTray = nullptr;
+    for (HWND h : ctx.hwnds) {
+        std::wstring clsLower = toLowerW(getWinClassW(h));
+        if (clsLower.find(L"trayiconmessagewindow") != std::wstring::npos) {
+            foundTray = h;
+            break;
+        }
+    }
+    if (foundTray) {
+        trayHwnd_.store(foundTray);
+        traySeen_ = true;
+    }
+
+    HWND mh = mainHwnd_.load();
+    if (!mh || !IsWindow(mh)) mh = nullptr;
+
+    HWND ch = callHwnd_.load();
+    if (!ch || !IsWindow(ch)) ch = nullptr;
+
+    if (traySeen_ && (!foundTray || !IsWindow(foundTray))) {
+        appClosing_.store(true);
+        if (ch) restoreCallWindow();
+        callHwnd_.store(nullptr);
+        return;
+    }
+
+    if (mh) {
+        mainMissingSince_ = 0;
+    } else if (mainSeen_) {
+        if (!authReady_.load()) {
+            // Unauthenticated login window may close and reopen as main Telemost window
+            mainSeen_ = false;
+            mainResized_ = false;
+            mainMissingSince_ = 0;
+        } else {
+            DWORD now = GetTickCount();
+            if (mainMissingSince_ == 0) {
+                mainMissingSince_ = now;
+            } else if (now - mainMissingSince_ > 1500) {
+                appClosing_.store(true);
+                if (ch) restoreCallWindow();
+                callHwnd_.store(nullptr);
+                return;
+            }
+        }
+    }
+
+    if (!mh) {
+        for (HWND h : ctx.hwnds) {
+            if (!IsWindowVisible(h)) continue;
+            if (GetWindow(h, GW_OWNER) != nullptr) continue;
+            std::wstring clsLower = toLowerW(getWinClassW(h));
+            if (clsLower.find(L"qwindow") == std::wstring::npos) continue;
+            if (containsAny(clsLower, {L"popup", L"tooltip", L"tray"})) continue;
+            std::wstring titleLower = toLowerW(getWinTextW(h));
+            if (titleLower == L"applicationfallbackwindow" || titleLower == L"\u0437\u0432\u043e\u043d\u043e\u043a") continue;
+            RECT rc{};
+            GetWindowRect(h, &rc);
+            if ((rc.right - rc.left) < 400 || (rc.bottom - rc.top) < 300) continue;
+            if (containsAny(titleLower, {
+                    L"yantrixcord", L"telecord", L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost",
+                    L"\u0432\u0445\u043e\u0434", L"\u0432\u043e\u0439\u0442\u0438", L"\u044f\u043d\u0434\u0435\u043a\u0441", L"yandex"
+                })) {
+                mh = h;
+                break;
+            }
+        }
+        if (mh) {
+            mainHwnd_.store(mh);
+            mainSeen_ = true;
+            mainMissingSince_ = 0;
+            if (authReady_.load()) {
+                if (appIcon_) {
+                    SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
+                    SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
+                }
+                SetWindowTextW(mh, L"YanTrixcord \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+                if (!mainResized_) {
+                    mainResized_ = true;
+                    RECT cur{};
+                    GetWindowRect(mh, &cur);
+                    int curW = cur.right - cur.left;
+                    int curH = cur.bottom - cur.top;
+                    if (curW < 1200 && !IsZoomed(mh)) {
+                        RECT wa{};
+                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+                        int targetW = (std::min)(1360, static_cast<int>(wa.right - wa.left - 32));
+                        int targetH = (std::min)(860, static_cast<int>(wa.bottom - wa.top - 32));
+                        if (targetW > curW || targetH > curH) {
+                            int x = wa.left + ((wa.right - wa.left) - targetW) / 2;
+                            int y = wa.top + ((wa.bottom - wa.top) - targetH) / 2;
+                            SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (authReady_.load() && !mainResized_) {
+        if (appIcon_) {
+            SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
+            SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
+        }
+        SetWindowTextW(mh, L"YanTrixcord \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        mainResized_ = true;
+        RECT cur{};
+        GetWindowRect(mh, &cur);
+        int curW = cur.right - cur.left;
+        int curH = cur.bottom - cur.top;
+        if (curW < 1200 && !IsZoomed(mh)) {
+            RECT wa{};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+            int targetW = (std::min)(1360, static_cast<int>(wa.right - wa.left - 32));
+            int targetH = (std::min)(860, static_cast<int>(wa.bottom - wa.top - 32));
+            if (targetW > curW || targetH > curH) {
+                int x = wa.left + ((wa.right - wa.left) - targetW) / 2;
+                int y = wa.top + ((wa.bottom - wa.top) - targetH) / 2;
+                SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    HWND foundCall = nullptr;
+    bool chAlive = ch && isRealCallWindow(ch, mh, ch);
+    bool chVisibleBit = chAlive && ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) != 0);
+    if (chAlive && (chVisibleBit || currentlyHidden_)) {
+        foundCall = ch;
+    } else {
+        for (HWND h : ctx.hwnds) {
+            if (isRealCallWindow(h, mh, ch)) {
+                foundCall = h;
+                break;
+            }
+        }
+    }
+
+    if (foundCall != ch) {
+        if (ch && !foundCall) {
+            restoreCallWindow();
+        }
+        measuredCropBottom_.store(0);
+        lastAutoMeasureTick_ = 0;
+        callHwnd_.store(foundCall);
+        if (foundCall && appIcon_) {
+            SendMessageW(foundCall, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
+            SendMessageW(foundCall, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
+        }
+    }
+}
+
+void CallWindowManager::restoreCallWindow() {
+    HWND ch = callHwnd_.load();
+    if (ch && IsWindow(ch)) {
+        if (rgnApplied_) {
+            SetWindowRgn(ch, nullptr, TRUE);
+        }
+        if (childParented_) {
+            SetParent(ch, savedCallParent_);
+        }
+        if (callStylesSaved_) {
+            SetWindowLongPtrW(ch, GWL_STYLE, savedCallStyle_);
+            SetWindowLongPtrW(ch, GWL_EXSTYLE, savedCallExStyle_);
+            SetWindowLongPtrW(ch, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(savedCallOwner_));
+            SetWindowPos(ch, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        }
+        if (currentlyHidden_) {
+            ShowWindow(ch, SW_SHOWNA);
+            currentlyHidden_ = false;
+        }
+    }
+    rgnApplied_ = false;
+    lastRgnX_ = -1;
+    lastRgnW_ = -1;
+    lastRgnH_ = -1;
+    childParented_ = false;
+    savedCallParent_ = nullptr;
+    callStylesSaved_ = false;
+    currentlyDocked_ = false;
+    currentlyHidden_ = false;
+}
+
+void CallWindowManager::syncDockGeometry() {
+    if (paused_.load() || appClosing_.load()) return;
+
+    DockConfig cfg;
+    {
+        std::lock_guard<std::mutex> lk(dockMtx_);
+        cfg = dockCfg_;
+    }
+
+    HWND mh = mainHwnd_.load();
+    HWND ch = callHwnd_.load();
+    if (!mh || !IsWindow(mh) || !ch || !IsWindow(ch)) {
+        if (currentlyDocked_) restoreCallWindow();
+        return;
+    }
+
+    if (!cfg.enabled || cfg.w < 120 || cfg.h < 120) {
+        if (currentlyDocked_) restoreCallWindow();
+        return;
+    }
+
+    if (cfg.occluded) {
+        if (!hasVisibleOwnedChildDialog(ch) && !currentlyHidden_ && ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) != 0)) {
+            ShowWindow(ch, SW_HIDE);
+            currentlyHidden_ = true;
+        }
+        return;
+    }
+
+    if (currentlyHidden_) {
+        ShowWindow(ch, SW_SHOWNA);
+        SetWindowPos(ch, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        RedrawWindow(ch, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        currentlyHidden_ = false;
+    }
+
+    if (!callStylesSaved_) {
+        savedCallStyle_ = GetWindowLongPtrW(ch, GWL_STYLE);
+        savedCallExStyle_ = GetWindowLongPtrW(ch, GWL_EXSTYLE);
+        savedCallOwner_ = reinterpret_cast<HWND>(GetWindowLongPtrW(ch, GWLP_HWNDPARENT));
+        savedCallParent_ = GetParent(ch);
+        callStylesSaved_ = true;
+    }
+
+    bool justDocked = false;
+    if (!currentlyDocked_) {
+        LONG_PTR mhStyle = GetWindowLongPtrW(mh, GWL_STYLE);
+        if ((mhStyle & WS_CLIPCHILDREN) == 0) {
+            SetWindowLongPtrW(mh, GWL_STYLE, mhStyle | WS_CLIPCHILDREN);
+        }
+        LONG_PTR childStyle = (savedCallStyle_ & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) |
+                              WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        LONG_PTR childExStyle = (savedCallExStyle_ & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+        SetWindowLongPtrW(ch, GWL_STYLE, childStyle);
+        SetWindowLongPtrW(ch, GWL_EXSTYLE, childExStyle);
+        SetParent(ch, mh);
+        childParented_ = true;
+        currentlyDocked_ = true;
+        justDocked = true;
+    }
+
+    int effectiveCrop = (std::max)(cfg.cropBottom, measuredCropBottom_.load());
+    int targetH = cfg.h + (std::max)(0, effectiveCrop);
+    if (justDocked) {
+        SetWindowPos(ch, HWND_TOP, cfg.x, cfg.y, cfg.w, targetH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+
+    RECT actual{};
+    GetWindowRect(ch, &actual);
+    POINT curClient{actual.left, actual.top};
+    ScreenToClient(mh, &curClient);
+
+    int actualW = actual.right - actual.left;
+    int actualH = actual.bottom - actual.top;
+    int shiftX = (actualW > cfg.w) ? (actualW - cfg.w) / 2 : 0;
+    int desiredX = cfg.x - shiftX;
+    int desiredY = cfg.y;
+    int targetW = (std::max)(cfg.w, actualW);
+
+    if (curClient.x != desiredX || curClient.y != desiredY || actualH != targetH || actualW < cfg.w) {
+        SetWindowPos(ch, nullptr, desiredX, desiredY, targetW, targetH, SWP_NOACTIVATE | SWP_NOZORDER);
+        GetWindowRect(ch, &actual);
+        actualW = actual.right - actual.left;
+        actualH = actual.bottom - actual.top;
+        shiftX = (actualW > cfg.w) ? (actualW - cfg.w) / 2 : 0;
+    }
+
+    int rgnH = (std::min)(cfg.h, (std::max)(80, actualH - effectiveCrop));
+    if (!rgnApplied_ || shiftX != lastRgnX_ || cfg.w != lastRgnW_ || rgnH != lastRgnH_) {
+        HRGN rgn = CreateRectRgn(shiftX, 0, shiftX + cfg.w, rgnH);
+        if (rgn && SetWindowRgn(ch, rgn, TRUE) != 0) {
+            rgnApplied_ = true;
+            lastRgnX_ = shiftX;
+            lastRgnW_ = cfg.w;
+            lastRgnH_ = rgnH;
+        } else if (rgn) {
+            DeleteObject(rgn);
+        }
+    }
+}
+
+void CallWindowManager::workerLoop() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    sInstance_ = this;
+    winEventHook_ = SetWinEventHook(
+        EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_SHOW,
+        nullptr,
+        &CallWindowManager::onWinEvent,
+        targetPid_,
+        0,
+        WINEVENT_OUTOFCONTEXT
+    );
+
+    while (running_.load()) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (!paused_.load() && !appClosing_.load()) {
+            refreshWindows();
+            syncDockGeometry();
+            HWND chNow = callHwnd_.load();
+            if (currentlyDocked_ && chNow && IsWindow(chNow) && !currentlyHidden_ && measuredCropBottom_.load() == 0) {
+                DWORD nowTick = GetTickCount();
+                if (nowTick - lastAutoMeasureTick_ >= 500) {
+                    lastAutoMeasureTick_ = nowTick;
+                    inspectLiveCallState(chNow);
+                    syncDockGeometry();
+                }
+            }
+        }
+
+        int waitMs = 50;
+        {
+            std::lock_guard<std::mutex> lk(dockMtx_);
+            if (dockCfg_.enabled || callHwnd_.load() != nullptr) waitMs = 16;
+        }
+
+        std::string act;
+        bool doAct = false;
+        bool doDump = false;
+        bool doStat = false;
+        bool doPause = false;
+        {
+            std::unique_lock<std::mutex> lk(reqMtx_);
+            reqCv_.wait_for(lk, std::chrono::milliseconds(waitMs), [&] {
+                return actionPending_ || dumpPending_ || statusPending_ || pausePending_ || !running_.load();
+            });
+            if (!running_.load()) break;
+            if (pausePending_) {
+                pausePending_ = false;
+                doPause = true;
+            } else if (actionPending_) {
+                act = pendingAction_;
+                actionPending_ = false;
+                doAct = true;
+            } else if (dumpPending_) {
+                dumpPending_ = false;
+                doDump = true;
+            } else if (statusPending_) {
+                statusPending_ = false;
+                doStat = true;
+            }
+        }
+
+        if (doPause) {
+            restoreCallWindow();
+            std::lock_guard<std::mutex> lk(reqMtx_);
+            actionDone_ = true;
+            reqCv_.notify_all();
+        } else if (doAct) {
+            std::string res = invokeUiaAction(act);
+            std::lock_guard<std::mutex> lk(reqMtx_);
+            actionResult_ = res;
+            actionDone_ = true;
+            reqCv_.notify_all();
+        } else if (doDump) {
+            std::string res = collectUiaDump();
+            std::lock_guard<std::mutex> lk(reqMtx_);
+            actionResult_ = res;
+            actionDone_ = true;
+            reqCv_.notify_all();
+        } else if (doStat) {
+            HWND ch = callHwnd_.load();
+            if (ch && IsWindow(ch) && !paused_.load()) {
+                inspectLiveCallState(ch);
+            } else {
+                isScreenSharing_.store(false);
+                micToggleOn_.store(-1);
+                camToggleOn_.store(-1);
+                participantsBadge_.store(0);
+            }
+            std::lock_guard<std::mutex> lk(reqMtx_);
+            actionDone_ = true;
+            reqCv_.notify_all();
+        }
+    }
+
+    if (winEventHook_) {
+        UnhookWinEvent(winEventHook_);
+        winEventHook_ = nullptr;
+    }
+    sInstance_ = nullptr;
+    restoreCallWindow();
+    CoUninitialize();
+}
+
+static int getUiaToggleState(IUIAutomationElement* el) {
+    if (!el) return -1;
+    IUIAutomationTogglePattern* tog = nullptr;
+    if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TogglePatternId, __uuidof(IUIAutomationTogglePattern),
+                                          reinterpret_cast<void**>(&tog))) && tog) {
+        ToggleState ts = ToggleState_Indeterminate;
+        HRESULT hr = tog->get_CurrentToggleState(&ts);
+        tog->Release();
+        if (SUCCEEDED(hr)) {
+            if (ts == ToggleState_On) return 1;
+            if (ts == ToggleState_Off) return 0;
+        }
+    }
+    return -1;
+}
+
+static bool clickUiaElement(IUIAutomationElement* el) {
+    if (!el) return false;
+    IUIAutomationInvokePattern* inv = nullptr;
+    if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, __uuidof(IUIAutomationInvokePattern),
+                                          reinterpret_cast<void**>(&inv))) && inv) {
+        HRESULT hr = inv->Invoke();
+        inv->Release();
+        if (SUCCEEDED(hr)) return true;
+    }
+    IUIAutomationTogglePattern* tog = nullptr;
+    if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TogglePatternId, __uuidof(IUIAutomationTogglePattern),
+                                          reinterpret_cast<void**>(&tog))) && tog) {
+        HRESULT hr = tog->Toggle();
+        tog->Release();
+        if (SUCCEEDED(hr)) return true;
+    }
+    RECT rc{};
+    if (SUCCEEDED(el->get_CurrentBoundingRectangle(&rc)) && (rc.right > rc.left) && (rc.bottom > rc.top)) {
+        HWND hwnd = nullptr;
+        el->get_CurrentNativeWindowHandle(reinterpret_cast<UIA_HWND*>(&hwnd));
+        if (hwnd) {
+            POINT pt{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+            ScreenToClient(hwnd, &pt);
+            PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+            PostMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+            return true;
+        }
+    }
+    return false;
+}
+
+void CallWindowManager::inspectLiveCallState(HWND ch) {
+    if (!ch || !IsWindow(ch)) return;
+    IUIAutomation* uia = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                __uuidof(IUIAutomation), reinterpret_cast<void**>(&uia))) || !uia) {
+        return;
+    }
+    IUIAutomationElement* root = nullptr;
+    bool sharing = false;
+    int micT = -1;
+    int camT = -1;
+    int pCount = 0;
+    RECT winRc{};
+    GetWindowRect(ch, &winRc);
+    int minControlTop = 0x7fffffff;
+
+    if (SUCCEEDED(uia->ElementFromHandle(ch, &root)) && root) {
+        IUIAutomationCondition* trueCond = nullptr;
+        uia->CreateTrueCondition(&trueCond);
+        IUIAutomationElementArray* arr = nullptr;
+        if (SUCCEEDED(root->FindAll(TreeScope_Descendants, trueCond, &arr)) && arr) {
+            int len = 0;
+            arr->get_Length(&len);
+            for (int i = 0; i < len; ++i) {
+                IUIAutomationElement* el = nullptr;
+                if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+
+                BSTR bautoid = nullptr;
+                el->get_CurrentAutomationId(&bautoid);
+                std::wstring aidLower = bautoid ? toLowerW(std::wstring(bautoid, SysStringLen(bautoid))) : L"";
+                if (bautoid) SysFreeString(bautoid);
+
+                BSTR bname = nullptr;
+                el->get_CurrentName(&bname);
+                std::wstring nameLower = bname ? toLowerW(std::wstring(bname, SysStringLen(bname))) : L"";
+                if (bname) SysFreeString(bname);
+
+                bool isCtrlBarEl = false;
+                if (endsWithW(aidLower, L".controlpanelwidget")) {
+                    isCtrlBarEl = true;
+                } else if (endsWithW(aidLower, L".microphonebutton")) {
+                    micT = getUiaToggleState(el);
+                    isCtrlBarEl = true;
+                } else if (endsWithW(aidLower, L".camerabutton")) {
+                    camT = getUiaToggleState(el);
+                    isCtrlBarEl = true;
+                } else if (endsWithW(aidLower, L".participantsbutton.badgelabel")) {
+                    if (!nameLower.empty()) {
+                        pCount = static_cast<int>(std::wcstol(nameLower.c_str(), nullptr, 10));
+                    }
+                    isCtrlBarEl = true;
+                } else if (endsWithW(aidLower, L".screencastbutton")) {
+                    int scT = getUiaToggleState(el);
+                    BSTR bhelp = nullptr;
+                    el->get_CurrentHelpText(&bhelp);
+                    std::wstring helpLower = bhelp ? toLowerW(std::wstring(bhelp, SysStringLen(bhelp))) : L"";
+                    if (bhelp) SysFreeString(bhelp);
+                    bool activeByName = !nameLower.empty() &&
+                        nameLower != L"\u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440\u0430\u0446\u0438\u044f" &&
+                        nameLower != L"\u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440\u0430\u0446\u0438\u044f \u044d\u043a\u0440\u0430\u043d\u0430" &&
+                        nameLower != L"share" && nameLower != L"share screen";
+                    bool activeByText = containsAny(nameLower + L" " + helpLower, {
+                        L"\u043e\u0441\u0442\u0430\u043d\u043e\u0432",
+                        L"\u043f\u0440\u0435\u043a\u0440\u0430\u0442",
+                        L"\u0437\u0430\u0432\u0435\u0440\u0448",
+                        L"\u0441\u0442\u043e\u043f",
+                        L"stop",
+                        L"\u0438\u0434\u0451\u0442",
+                        L"\u0438\u0434\u0435\u0442"
+                    });
+                    if (scT == 1 || activeByName || activeByText) sharing = true;
+                    isCtrlBarEl = true;
+                } else if (aidLower.find(L"stopscreencast") != std::wstring::npos) {
+                    sharing = true;
+                } else if (endsWithW(aidLower, L".endcallbutton") ||
+                           endsWithW(aidLower, L".participantsbutton") ||
+                           endsWithW(aidLower, L".menubutton") ||
+                           endsWithW(aidLower, L".invitebutton") ||
+                           endsWithW(aidLower, L".chatbutton")) {
+                    isCtrlBarEl = true;
+                }
+
+                if (isCtrlBarEl) {
+                    RECT br{};
+                    if (SUCCEEDED(el->get_CurrentBoundingRectangle(&br)) &&
+                        br.right > br.left && br.bottom > br.top &&
+                        br.top > winRc.top + 80 && br.top < winRc.bottom) {
+                        minControlTop = (std::min)(minControlTop, static_cast<int>(br.top));
+                    }
+                }
+
+                if (containsAny(nameLower, {
+                        L"\u043e\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440",
+                        L"\u043f\u0440\u0435\u043a\u0440\u0430\u0442\u0438\u0442\u044c \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440",
+                        L"\u0432\u044b \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440",
+                        L"\u0438\u0434\u0451\u0442 \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440",
+                        L"\u0438\u0434\u0435\u0442 \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440",
+                        L"stop sharing"
+                    })) {
+                    sharing = true;
+                }
+                el->Release();
+            }
+            arr->Release();
+        }
+        if (trueCond) trueCond->Release();
+        root->Release();
+    }
+    uia->Release();
+    if (!sharing) {
+        HWND mh = mainHwnd_.load();
+        EnumCtx sctx{targetPid_, {}};
+        EnumWindows(enumAllPidWindowsProc, reinterpret_cast<LPARAM>(&sctx));
+        for (HWND h : sctx.hwnds) {
+            if (h == ch || h == mh || !IsWindowVisible(h)) continue;
+            std::wstring tl = toLowerW(getWinTextW(h));
+            if (containsAny(tl, {L"\u043e\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440", L"\u0432\u044b \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440", L"stop sharing"})) {
+                sharing = true;
+                break;
+            }
+        }
+    }
+    if (minControlTop != 0x7fffffff && minControlTop < winRc.bottom) {
+        int dist = static_cast<int>(winRc.bottom) - minControlTop + 10;
+        if (dist >= 60 && dist <= 260) {
+            measuredCropBottom_.store(dist);
+        }
+    }
+    isScreenSharing_.store(sharing);
+    micToggleOn_.store(micT);
+    camToggleOn_.store(camT);
+    participantsBadge_.store(pCount);
+}
+
+std::string CallWindowManager::invokeUiaAction(const std::string& action) {
+    HWND ch = callHwnd_.load();
+    if (!ch || !IsWindow(ch)) {
+        return R"({"ok":false,"reason":"no_call_window"})";
+    }
+
+    IUIAutomation* uia = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                  __uuidof(IUIAutomation), reinterpret_cast<void**>(&uia));
+    if (FAILED(hr) || !uia) return R"({"ok":false,"reason":"uia_init_failed"})";
+
+    IUIAutomationElement* root = nullptr;
+    hr = uia->ElementFromHandle(ch, &root);
+    if (FAILED(hr) || !root) {
+        uia->Release();
+        return R"({"ok":false,"reason":"element_from_handle_failed"})";
+    }
+
+    IUIAutomationCondition* trueCond = nullptr;
+    uia->CreateTrueCondition(&trueCond);
+    IUIAutomationElementArray* arr = nullptr;
+    root->FindAll(TreeScope_Descendants, trueCond, &arr);
+
+    std::wstring targetAidSuffix;
+    std::vector<std::wstring> needles;
+    if (action == "mute" || action == "unmute" || action == "toggle_mic") {
+        targetAidSuffix = L".microphonebutton";
+        needles = {L"\u043c\u0438\u043a\u0440\u043e\u0444\u043e\u043d", L"mic", L"mute"};
+    } else if (action == "cam_on" || action == "cam_off" || action == "toggle_cam") {
+        targetAidSuffix = L".camerabutton";
+        needles = {L"\u043a\u0430\u043c\u0435\u0440", L"camera", L"\u0432\u0438\u0434\u0435\u043e", L"video"};
+    } else if (action == "share_start" || action == "share_stop" || action == "toggle_share") {
+        targetAidSuffix = L".screencastbutton";
+        needles = {L"\u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440", L"\u043f\u043e\u0434\u0435\u043b\u0438\u0442", L"\u044d\u043a\u0440\u0430\u043d", L"share", L"screen"};
+    } else if (action == "leave") {
+        targetAidSuffix = L".endcallbutton";
+        needles = {L"\u0432\u044b\u0439\u0442\u0438", L"\u043f\u043e\u043a\u0438\u043d\u0443\u0442\u044c", L"\u0437\u0430\u0432\u0435\u0440\u0448", L"leave", L"hang", L"end"};
+    } else if (action == "open_menu") {
+        targetAidSuffix = L".menubutton";
+    } else if (action == "toggle_participants") {
+        targetAidSuffix = L".participantsbutton";
+    } else if (action == "invite") {
+        targetAidSuffix = L".invitebutton";
+    }
+
+    bool clicked = false;
+    std::string matchedName;
+    if (arr) {
+        int len = 0;
+        arr->get_Length(&len);
+
+        // Pass 1: Match exact AutomationId suffix (works reliably regardless of empty Name or localization!)
+        if (!targetAidSuffix.empty()) {
+            for (int i = 0; i < len && !clicked; ++i) {
+                IUIAutomationElement* el = nullptr;
+                if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+
+                BSTR bautoid = nullptr;
+                el->get_CurrentAutomationId(&bautoid);
+                std::wstring aid = bautoid ? std::wstring(bautoid, SysStringLen(bautoid)) : L"";
+                if (bautoid) SysFreeString(bautoid);
+                std::wstring aidLower = toLowerW(aid);
+
+                if (endsWithW(aidLower, targetAidSuffix)) {
+                    if (clickUiaElement(el)) {
+                        clicked = true;
+                        matchedName = wideToUtf8(aid);
+                    }
+                }
+                el->Release();
+            }
+        }
+
+        // Pass 2: Fallback to localized Name substring matching
+        if (!clicked && !needles.empty()) {
+            for (int i = 0; i < len && !clicked; ++i) {
+                IUIAutomationElement* el = nullptr;
+                if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+
+                CONTROLTYPEID ctype = 0;
+                el->get_CurrentControlType(&ctype);
+                if (ctype == UIA_ButtonControlTypeId || ctype == UIA_CheckBoxControlTypeId || ctype == UIA_MenuItemControlTypeId) {
+                    BSTR bname = nullptr;
+                    el->get_CurrentName(&bname);
+                    if (bname) {
+                        std::wstring wname(bname, SysStringLen(bname));
+                        SysFreeString(bname);
+                        std::wstring lower = toLowerW(wname);
+                        if (containsAny(lower, needles)) {
+                            bool skip = false;
+                            if (action == "leave" && containsAny(lower, {L"\u0434\u043b\u044f \u0432\u0441\u0435\u0445", L"for all"})) skip = true;
+                            if (!skip && clickUiaElement(el)) {
+                                clicked = true;
+                                matchedName = wideToUtf8(wname);
+                            }
+                        }
+                    }
+                }
+                el->Release();
+            }
+        }
+        arr->Release();
+    }
+
+    // Handle optional leave confirmation popup ("Выйти" / "Покинуть", avoiding "Завершить для всех")
+    if (clicked && action == "leave") {
+        Sleep(250);
+        if (IsWindow(ch)) {
+            IUIAutomationElementArray* arr2 = nullptr;
+            if (SUCCEEDED(root->FindAll(TreeScope_Descendants, trueCond, &arr2)) && arr2) {
+                int len2 = 0;
+                arr2->get_Length(&len2);
+                for (int i = 0; i < len2; ++i) {
+                    IUIAutomationElement* el = nullptr;
+                    if (FAILED(arr2->GetElement(i, &el)) || !el) continue;
+                    CONTROLTYPEID ctype = 0;
+                    el->get_CurrentControlType(&ctype);
+                    if (ctype == UIA_ButtonControlTypeId) {
+                        BSTR bname = nullptr;
+                        el->get_CurrentName(&bname);
+                        if (bname) {
+                            std::wstring lower = toLowerW(std::wstring(bname, SysStringLen(bname)));
+                            SysFreeString(bname);
+                            if (containsAny(lower, {L"\u0432\u044b\u0439\u0442\u0438", L"\u043f\u043e\u043a\u0438\u043d\u0443\u0442\u044c", L"leave"}) &&
+                                !containsAny(lower, {L"\u0434\u043b\u044f \u0432\u0441\u0435\u0445", L"for all"})) {
+                                clickUiaElement(el);
+                                el->Release();
+                                break;
+                            }
+                        }
+                    }
+                    el->Release();
+                }
+                arr2->Release();
+            }
+        }
+    }
+
+    if (trueCond) trueCond->Release();
+    root->Release();
+    uia->Release();
+
+    if (!clicked && action == "leave") {
+        PostMessageW(ch, WM_CLOSE, 0, 0);
+        clicked = true;
+        matchedName = "WM_CLOSE";
+    }
+
+    return std::string("{\"ok\":") + (clicked ? "true" : "false") +
+           ",\"matched\":" + jsonEscape(matchedName) + "}";
+}
+
+std::string CallWindowManager::collectUiaDump() {
+    HWND ch = callHwnd_.load();
+    HWND target = (ch && IsWindow(ch)) ? ch : mainHwnd_.load();
+    if (!target || !IsWindow(target)) return R"({"ok":false,"controls":[]})";
+
+    IUIAutomation* uia = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                __uuidof(IUIAutomation), reinterpret_cast<void**>(&uia))) || !uia) {
+        return R"({"ok":false,"controls":[]})";
+    }
+
+    IUIAutomationElement* root = nullptr;
+    if (FAILED(uia->ElementFromHandle(target, &root)) || !root) {
+        uia->Release();
+        return R"({"ok":false,"controls":[]})";
+    }
+
+    IUIAutomationCondition* trueCond = nullptr;
+    uia->CreateTrueCondition(&trueCond);
+    IUIAutomationElementArray* arr = nullptr;
+    root->FindAll(TreeScope_Descendants, trueCond, &arr);
+
+    std::string out = "{\"ok\":true,\"isCallWindow\":" + std::string(ch ? "true" : "false") + ",\"controls\":[";
+    bool first = true;
+    if (arr) {
+        int len = 0;
+        arr->get_Length(&len);
+        int limit = (std::min)(len, 120);
+        for (int i = 0; i < limit; ++i) {
+            IUIAutomationElement* el = nullptr;
+            if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+            CONTROLTYPEID ctype = 0;
+            el->get_CurrentControlType(&ctype);
+            BSTR bname = nullptr;
+            el->get_CurrentName(&bname);
+            BSTR bautoid = nullptr;
+            el->get_CurrentAutomationId(&bautoid);
+            std::wstring wname = bname ? std::wstring(bname, SysStringLen(bname)) : L"";
+            std::wstring waid = bautoid ? std::wstring(bautoid, SysStringLen(bautoid)) : L"";
+            if (bname) SysFreeString(bname);
+            if (bautoid) SysFreeString(bautoid);
+            if (!wname.empty() || !waid.empty()) {
+                if (!first) out.push_back(',');
+                first = false;
+                out += "{\"type\":" + std::to_string(ctype) +
+                       ",\"name\":" + jsonEscape(wideToUtf8(wname)) +
+                       ",\"autoId\":" + jsonEscape(wideToUtf8(waid)) + "}";
+            }
+            el->Release();
+        }
+        arr->Release();
+    }
+    out += "]}";
+
+    if (trueCond) trueCond->Release();
+    root->Release();
+    uia->Release();
+    return out;
+}
+
+} // namespace tc

@@ -1,0 +1,95 @@
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <compressapi.h>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace tc::prt {
+
+static constexpr char PORTABLE_FOOTER_MAGIC[8] = {'Y','T','C','P','R','T','0','1'};
+static constexpr char ARCHIVE_MAGIC[8]         = {'Y','T','C','A','R','0','0','1'};
+static constexpr uint32_t PORTABLE_VERSION = 1;
+
+#pragma pack(push, 1)
+struct PortableFooter {
+    char magic[8];
+    uint64_t runtimeOffset;
+    uint64_t runtimeSize;
+    uint64_t profileOffset;
+    uint64_t profileSize;
+    uint32_t runtimeCrc;
+    uint32_t profileCrc;
+    uint32_t version;
+    uint32_t reserved;
+};
+#pragma pack(pop)
+
+inline uint32_t crc32Update(uint32_t crc, const void* data, size_t len) {
+    uint32_t c = ~crc;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        c ^= p[i];
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+        }
+    }
+    return ~c;
+}
+
+inline bool readFooterFromFile(HANDLE hFile, uint64_t fileSize, PortableFooter& outFooter) {
+    if (hFile == INVALID_HANDLE_VALUE || fileSize < sizeof(PortableFooter)) return false;
+    LARGE_INTEGER pos{};
+    pos.QuadPart = static_cast<LONGLONG>(fileSize - sizeof(PortableFooter));
+    if (!SetFilePointerEx(hFile, pos, nullptr, FILE_BEGIN)) return false;
+    DWORD rd = 0;
+    if (!ReadFile(hFile, &outFooter, sizeof(PortableFooter), &rd, nullptr) || rd != sizeof(PortableFooter)) {
+        return false;
+    }
+    return std::memcmp(outFooter.magic, PORTABLE_FOOTER_MAGIC, 8) == 0 &&
+           outFooter.version == PORTABLE_VERSION &&
+           outFooter.runtimeOffset + outFooter.runtimeSize <= fileSize - sizeof(PortableFooter) &&
+           outFooter.profileOffset >= outFooter.runtimeOffset + outFooter.runtimeSize &&
+           outFooter.profileOffset + outFooter.profileSize <= fileSize - sizeof(PortableFooter);
+}
+
+inline bool compressLzmsBuffer(const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp) {
+    outComp.clear();
+    COMPRESSOR_HANDLE hComp = nullptr;
+    if (!CreateCompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &hComp)) return false;
+    SIZE_T compCap = 0;
+    Compress(hComp, raw, rawLen, nullptr, 0, &compCap);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || compCap == 0) {
+        CloseCompressor(hComp);
+        return false;
+    }
+    outComp.resize(compCap);
+    SIZE_T compActual = 0;
+    BOOL ok = Compress(hComp, raw, rawLen, outComp.data(), compCap, &compActual);
+    CloseCompressor(hComp);
+    if (!ok) {
+        outComp.clear();
+        return false;
+    }
+    outComp.resize(compActual);
+    return true;
+}
+
+inline bool decompressLzmsBuffer(const uint8_t* comp, size_t compLen, size_t expectedRawLen, std::vector<uint8_t>& outRaw) {
+    outRaw.clear();
+    DECOMPRESSOR_HANDLE hDec = nullptr;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &hDec)) return false;
+    outRaw.resize(expectedRawLen);
+    SIZE_T decActual = 0;
+    BOOL ok = Decompress(hDec, comp, compLen, outRaw.data(), expectedRawLen, &decActual);
+    CloseDecompressor(hDec);
+    if (!ok || decActual != expectedRawLen) {
+        outRaw.clear();
+        return false;
+    }
+    return true;
+}
+
+} // namespace tc::prt

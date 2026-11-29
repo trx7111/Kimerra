@@ -1,0 +1,11 @@
+dist/
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.log
+*.tmp
+node_modules/
+portable-test/
+.vs/

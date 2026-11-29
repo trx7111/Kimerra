@@ -1,0 +1,740 @@
+(function () {
+  "use strict";
+
+  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+
+  const DEFAULT_PREFS = {
+    preset: "fhd60",       // hd60 | fhd60 | qhd60 | native60
+    fps: 60,               // 30 | 60
+    bitrate: 14000,        // kbps (4000..35000)
+    codec: "auto",         // auto | H264 | VP9 | AV1
+    contentHint: "motion", // motion (игры 60 FPS) | detail (текст)
+    audio: true,
+    audioBitrate: 256,     // 128 | 192 | 256 | 320 kbps
+    showCursor: true,
+    sharpness: 20,         // 0..100 (viewer enhancer)
+    contrast: 100,         // 80..130 (%)
+    saturation: 105,       // 80..140 (%)
+    showStats: true,
+    customTurnUrl: "",
+    customTurnUser: "",
+    customTurnPass: ""
+  };
+
+  const PRESETS = {
+    hd60:     { label: "HD 720p",     w: 1280, h: 720 },
+    fhd60:    { label: "FullHD 1080p", w: 1920, h: 1080 },
+    qhd60:    { label: "2K 1440p",    w: 2560, h: 1440 },
+    native60: { label: "Нативное",    w: 0,    h: 0 }
+  };
+
+  function b64ToU8(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const u8 = new Uint8Array(len);
+    for (let i = 0; i < len; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+
+  function hex2(n) {
+    return (n & 0xff).toString(16).padStart(2, "0");
+  }
+
+  function parseAnnexBNals(u8) {
+    const starts = [];
+    const len = u8.length;
+    for (let i = 0; i + 3 < len; i++) {
+      if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) {
+        starts.push([i, 3]);
+        i += 2;
+      } else if (i + 4 < len && u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 0 && u8[i + 3] === 1) {
+        starts.push([i, 4]);
+        i += 3;
+      }
+    }
+    return starts.map((s, idx) => {
+      const start = s[0] + s[1];
+      const end = idx + 1 < starts.length ? starts[idx + 1][0] : len;
+      const nal = u8.subarray(start, end);
+      return { type: nal.length ? (nal[0] & 0x1f) : 0, nal };
+    }).filter((n) => n.nal.length > 0);
+  }
+
+  function buildAvcC(sps, pps) {
+    const avcC = new Uint8Array(11 + sps.length + pps.length);
+    avcC[0] = 1;
+    avcC[1] = sps[1] || 0x4d;
+    avcC[2] = sps[2] || 0x40;
+    avcC[3] = sps[3] || 0x1f;
+    avcC[4] = 0xff;
+    avcC[5] = 0xe1;
+    avcC[6] = (sps.length >> 8) & 0xff;
+    avcC[7] = sps.length & 0xff;
+    avcC.set(sps, 8);
+    let o = 8 + sps.length;
+    avcC[o++] = 1;
+    avcC[o++] = (pps.length >> 8) & 0xff;
+    avcC[o++] = pps.length & 0xff;
+    avcC.set(pps, o);
+    return avcC;
+  }
+
+  function annexBToAvcc(nals) {
+    const vcl = nals.filter((n) => n.type !== 7 && n.type !== 8 && n.type !== 9);
+    let total = 0;
+    for (const n of vcl) total += 4 + n.nal.length;
+    if (total === 0) return null;
+    const out = new Uint8Array(total);
+    let p = 0;
+    for (const n of vcl) {
+      const l = n.nal.length;
+      out[p++] = (l >>> 24) & 0xff;
+      out[p++] = (l >>> 16) & 0xff;
+      out[p++] = (l >>> 8) & 0xff;
+      out[p++] = l & 0xff;
+      out.set(n.nal, p);
+      p += l;
+    }
+    return out;
+  }
+
+  function compactSdp(sdp, audioKbps = 256) {
+    // Keep essential media, candidates, ICE, DTLS, SSRCs & core codecs; strip bloated extmaps to fit Yandex message limits easily
+    const lines = String(sdp || "").split(/\r?\n/).filter(Boolean);
+    const out = [];
+    for (let line of lines) {
+      if (line.startsWith("a=extmap:")) continue;
+      if (line.startsWith("a=msid-semantic:")) continue;
+      if (line.startsWith("a=fmtp:111 ")) {
+        if (!line.includes("stereo=")) line += ";stereo=1;sprop-stereo=1";
+        if (!line.includes("maxaveragebitrate=")) line += `;maxaveragebitrate=${audioKbps * 1000}`;
+      }
+      out.push(line);
+    }
+    return out.join("\r\n") + "\r\n";
+  }
+
+  class HdRtcManager {
+    constructor() {
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem("tc_hd_prefs_v7") || "{}"); } catch {}
+      this.prefs = { ...DEFAULT_PREFS, ...(saved || {}) };
+      this.listeners = new Set();
+
+      // Capture / Streamer state
+      this.streaming = false;
+      this.streamInfo = null;
+      this.chatId = null;
+      this.videoDecoder = null;
+      this.videoCodec = "";
+      this.needKeyframe = true;
+      this.curW = 0;
+      this.curH = 0;
+      this.videoGen = null;
+      this.videoWriter = null;
+      this.audioGen = null;
+      this.audioWriter = null;
+      this.localStream = null;
+      this.decodedFrames = 0;
+      this.decodedAudioChunks = 0;
+      this.viewerPeers = new Map(); // viewerGuid -> RTCPeerConnection
+
+      // Viewer state
+      this.viewing = false;
+      this.viewingInfo = null;
+      this.viewingPeer = null;
+      this.remoteStream = null;
+      this.audioCtx = null;
+      this.audioSrc = null;
+      this.audioGain = null;
+      this.viewerMasterVol = 1.0; // 0..2
+      this.viewerUserVol = 1.0;   // 0..2
+      this.viewerMuted = false;
+
+      // Live stats HUD
+      this.stats = { width: 0, height: 0, fps: 0, mbps: 0, rttMs: 0, codec: "", mode: "" };
+      this._statsTimer = null;
+      this._prevBytes = 0;
+      this._prevStatsAt = 0;
+      this._attachedVideoEl = null;
+      this._signalSender = null;
+
+      this._installNativeReceivers();
+    }
+
+    onChange(fn) {
+      this.listeners.add(fn);
+      return () => this.listeners.delete(fn);
+    }
+
+    emit() {
+      for (const fn of this.listeners) {
+        try { fn(this); } catch {}
+      }
+    }
+
+    setSignalSender(fn) {
+      this._signalSender = fn;
+    }
+
+    updatePrefs(patch) {
+      this.prefs = { ...this.prefs, ...(patch || {}) };
+      localStorage.setItem("tc_hd_prefs_v7", JSON.stringify(this.prefs));
+      if (this.localStream) {
+        const vt = this.localStream.getVideoTracks()[0];
+        if (vt) vt.contentHint = this.prefs.contentHint || "motion";
+      }
+      if (this.streaming) {
+        for (const pc of this.viewerPeers.values()) {
+          this._tuneSenders(pc);
+        }
+      }
+      this.emit();
+    }
+
+    getPresets() { return PRESETS; }
+
+    isStreaming() { return this.streaming; }
+    isViewing() { return this.viewing; }
+
+    getActiveStream() {
+      if (this.streaming) return this.localStream;
+      if (this.viewing) return this.remoteStream;
+      return null;
+    }
+
+    _getIceConfig() {
+      const iceServers = [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" },
+        { urls: "stun:stun.cloudflare.com:3478" }
+      ];
+      if (this.prefs.customTurnUrl && String(this.prefs.customTurnUrl).trim()) {
+        const entry = { urls: String(this.prefs.customTurnUrl).trim() };
+        if (this.prefs.customTurnUser) entry.username = String(this.prefs.customTurnUser);
+        if (this.prefs.customTurnPass) entry.credential = String(this.prefs.customTurnPass);
+        iceServers.push(entry);
+      }
+      return { iceServers, iceCandidatePoolSize: 2 };
+    }
+
+    _installNativeReceivers() {
+      window.__tcHdOnVideo = (b64, tsUs, isKey, w, h) => {
+        if (!this.streaming || !this.videoWriter) return;
+        try {
+          const u8 = b64ToU8(b64);
+          if (this.needKeyframe && !isKey) return;
+
+          const nals = parseAnnexBNals(u8);
+          if (isKey) {
+            const sps = nals.find((n) => n.type === 7)?.nal;
+            const pps = nals.find((n) => n.type === 8)?.nal;
+            if (sps && pps) {
+              const codec = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
+              if (!this.videoDecoder || this.videoDecoder.state === "closed" ||
+                  this.curW !== w || this.curH !== h || codec !== this.videoCodec) {
+                this.curW = w;
+                this.curH = h;
+                this.videoCodec = codec;
+                this._recreateVideoDecoder(codec, buildAvcC(sps, pps));
+              }
+            }
+          }
+
+          if (this.videoDecoder && this.videoDecoder.state === "configured") {
+            const avccData = annexBToAvcc(nals);
+            if (!avccData || !avccData.length) return;
+            if (isKey) this.needKeyframe = false;
+            this.videoDecoder.decode(new EncodedVideoChunk({
+              type: isKey ? "key" : "delta",
+              timestamp: tsUs,
+              data: avccData
+            }));
+          }
+        } catch (err) {
+          console.warn("[TeleCord HdRtc] video frame err:", err);
+        }
+      };
+
+      window.__tcHdOnAudio = (b64, tsUs, sampleRate, channels) => {
+        if (!this.streaming || !this.audioWriter || typeof AudioData !== "function") return;
+        try {
+          const u8 = b64ToU8(b64);
+          const ch = channels || 2;
+          const frames = Math.floor(u8.byteLength / (2 * ch));
+          if (frames <= 0) return;
+          const ad = new AudioData({
+            format: "s16",
+            sampleRate: sampleRate || 48000,
+            numberOfChannels: ch,
+            numberOfFrames: frames,
+            timestamp: tsUs,
+            data: u8
+          });
+          this.audioWriter.write(ad).catch(() => {});
+          ad.close();
+          this.decodedAudioChunks++;
+        } catch (err) {
+          // ignore transient audio glitch
+        }
+      };
+    }
+
+    _recreateVideoDecoder(codec, description) {
+      try {
+        if (this.videoDecoder && this.videoDecoder.state !== "closed") {
+          this.videoDecoder.close();
+        }
+      } catch {}
+      this.needKeyframe = true;
+      this.videoDecoder = new VideoDecoder({
+        output: (frame) => {
+          this.decodedFrames++;
+          if (this.videoWriter && this.streaming) {
+            this.videoWriter.write(frame).catch(() => {});
+          }
+          frame.close();
+        },
+        error: (e) => {
+          console.warn("[TeleCord HdRtc] VideoDecoder error:", e);
+          this.needKeyframe = true;
+          NS.Api.nativeHdKeyframe();
+        }
+      });
+      const cfg = {
+        codec: codec || "avc1.4d401f",
+        optimizeForLatency: true,
+        hardwareAcceleration: "prefer-hardware"
+      };
+      if (description) cfg.description = description;
+      this.videoDecoder.configure(cfg);
+    }
+
+    async startCapture(chatId, myGuid, opts = {}) {
+      await this.stopAll();
+      const merged = { ...this.prefs, ...(opts || {}) };
+      this.updatePrefs(opts || {});
+
+      const p = PRESETS[merged.preset] || PRESETS.fhd60;
+      const w = typeof opts.w === "number" ? opts.w : p.w;
+      const h = typeof opts.h === "number" ? opts.h : p.h;
+      const fps = Number(merged.fps) === 30 ? 30 : 60;
+      const bitrate = Math.max(4000, Math.min(35000, parseInt(merged.bitrate, 10) || 14000));
+      const streamId = "tc" + Math.random().toString(36).slice(2, 9);
+
+      if (typeof MediaStreamTrackGenerator !== "function" || typeof VideoDecoder !== "function") {
+        throw new Error("Встроенный WebCodecs недоступен в этой версии клиента");
+      }
+
+      this.videoGen = new MediaStreamTrackGenerator({ kind: "video" });
+      this.videoGen.contentHint = merged.contentHint || "motion";
+      this.videoWriter = this.videoGen.writable.getWriter();
+
+      const tracks = [this.videoGen];
+      if (merged.audio && typeof AudioData === "function") {
+        this.audioGen = new MediaStreamTrackGenerator({ kind: "audio" });
+        this.audioWriter = this.audioGen.writable.getWriter();
+        tracks.push(this.audioGen);
+      }
+
+      this.localStream = new MediaStream(tracks);
+      this.chatId = chatId;
+      this.streaming = true;
+      this.needKeyframe = true;
+      this.decodedFrames = 0;
+      this.decodedAudioChunks = 0;
+      this.curW = 0;
+      this.curH = 0;
+      this.streamInfo = {
+        id: streamId,
+        label: `${p.label} • ${fps} FPS`,
+        w,
+        h,
+        fps,
+        bitrate,
+        codec: merged.codec || "auto",
+        audio: !!merged.audio
+      };
+
+      const res = await NS.Api.nativeHdStreamStart({
+        sourceId: opts.sourceId || "mon:0",
+        width: w,
+        height: h,
+        fps,
+        bitrateKbps: bitrate,
+        audio: !!merged.audio,
+        showCursor: merged.showCursor !== false
+      });
+
+      if (!res || !res.ok) {
+        await this.stopAll();
+        throw new Error("Не удалось запустить нативный захват экрана");
+      }
+
+      this._startStatsLoop();
+      this.emit();
+      return this.streamInfo;
+    }
+
+    async joinRemoteStream(chatId, myGuid, streamerGuid, hdInfo, userVol = 1.0, userMuted = false) {
+      await this.stopViewing();
+      this.chatId = chatId;
+      this.viewing = true;
+      this.viewingInfo = { streamerGuid, ...(hdInfo || {}) };
+      this.viewerUserVol = Math.max(0, Math.min(2, Number(userVol) || 1));
+      this.viewerMuted = !!userMuted;
+
+      const pc = new RTCPeerConnection(this._getIceConfig());
+      this.viewingPeer = pc;
+      this.remoteStream = new MediaStream();
+
+      pc.ontrack = (ev) => {
+        if (this.remoteStream) {
+          this.remoteStream.addTrack(ev.track);
+        }
+        this._attachStreamIfMounted();
+        this._setupViewerAudioGain();
+        this.emit();
+      };
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
+          this.stats.mode = "Повтор...";
+        } else if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+          this.stats.mode = "P2P HD";
+        }
+        this.emit();
+      };
+
+      this._startStatsLoop();
+      await this._sendSignal(chatId, myGuid, streamerGuid, {
+        id: hdInfo.id,
+        t: "join"
+      });
+      this.emit();
+    }
+
+    async stopViewing() {
+      const had = this.viewing;
+      const info = this.viewingInfo;
+      const chId = this.chatId;
+      this.viewing = false;
+      this.viewingInfo = null;
+      if (this.viewingPeer) {
+        try { this.viewingPeer.close(); } catch {}
+        this.viewingPeer = null;
+      }
+      if (this.remoteStream) {
+        this.remoteStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        this.remoteStream = null;
+      }
+      this._teardownAudioGain();
+      this._stopStatsLoopIfIdle();
+      if (had && info && chId && NS.Api.getMyGuid()) {
+        this._sendSignal(chId, NS.Api.getMyGuid(), info.streamerGuid, { id: info.id, t: "bye" }).catch(() => {});
+      }
+      if (had) this.emit();
+    }
+
+    async stopAll() {
+      const wasStreaming = this.streaming;
+      this.streaming = false;
+      this.streamInfo = null;
+      await NS.Api.nativeHdStreamStop().catch(() => {});
+
+      for (const pc of this.viewerPeers.values()) {
+        try { pc.close(); } catch {}
+      }
+      this.viewerPeers.clear();
+
+      try { if (this.videoDecoder && this.videoDecoder.state !== "closed") this.videoDecoder.close(); } catch {}
+      this.videoDecoder = null;
+      try { if (this.videoWriter) this.videoWriter.close().catch(() => {}); } catch {}
+      try { if (this.audioWriter) this.audioWriter.close().catch(() => {}); } catch {}
+      try { if (this.videoGen) this.videoGen.stop(); } catch {}
+      try { if (this.audioGen) this.audioGen.stop(); } catch {}
+      this.videoWriter = null;
+      this.audioWriter = null;
+      this.videoGen = null;
+      this.audioGen = null;
+      if (this.localStream) {
+        this.localStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+        this.localStream = null;
+      }
+
+      await this.stopViewing();
+      this._stopStatsLoopIfIdle();
+      this.stats = { width: 0, height: 0, fps: 0, mbps: 0, rttMs: 0, codec: "", mode: "" };
+      if (wasStreaming) this.emit();
+    }
+
+    async handleSignal(chatId, fromGuid, payload) {
+      if (!payload || !payload.t) return;
+      const myGuid = NS.Api.getMyGuid();
+      if (!myGuid || fromGuid === myGuid) return;
+      if (payload.to && payload.to !== myGuid) return;
+
+      if (payload.t === "join" && this.streaming && this.streamInfo && payload.id === this.streamInfo.id) {
+        await this._handleViewerJoin(chatId, myGuid, fromGuid);
+      } else if (payload.t === "answer" && this.streaming && this.viewerPeers.has(fromGuid)) {
+        const pc = this.viewerPeers.get(fromGuid);
+        if (pc && payload.sdp && pc.signalingState === "have-local-offer") {
+          await pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+          await NS.Api.nativeHdKeyframe();
+        }
+      } else if (payload.t === "bye" && this.viewerPeers.has(fromGuid)) {
+        const pc = this.viewerPeers.get(fromGuid);
+        this.viewerPeers.delete(fromGuid);
+        try { pc && pc.close(); } catch {}
+      } else if (payload.t === "offer" && this.viewing && this.viewingInfo && payload.id === this.viewingInfo.id) {
+        const pc = this.viewingPeer;
+        if (!pc || !payload.sdp) return;
+        await pc.setRemoteDescription({ type: "offer", sdp: payload.sdp });
+        const ans = await pc.createAnswer();
+        await pc.setLocalDescription(ans);
+        await this._waitIceGather(pc, 1500);
+        const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : ans.sdp, this.prefs.audioBitrate || 256);
+        await this._sendSignal(chatId, myGuid, fromGuid, {
+          id: this.viewingInfo.id,
+          t: "answer",
+          sdp
+        });
+      }
+    }
+
+    async _handleViewerJoin(chatId, myGuid, viewerGuid) {
+      const old = this.viewerPeers.get(viewerGuid);
+      if (old) { try { old.close(); } catch {} }
+
+      const pc = new RTCPeerConnection(this._getIceConfig());
+      this.viewerPeers.set(viewerGuid, pc);
+
+      if (this.localStream) {
+        for (const trk of this.localStream.getTracks()) {
+          pc.addTrack(trk, this.localStream);
+        }
+      }
+
+      this._applyCodecPreference(pc);
+      this._tuneSenders(pc);
+
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
+          this.viewerPeers.delete(viewerGuid);
+          try { pc.close(); } catch {}
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await this._waitIceGather(pc, 1500);
+      const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, this.prefs.audioBitrate || 256);
+      await NS.Api.nativeHdKeyframe();
+      await this._sendSignal(chatId, myGuid, viewerGuid, {
+        id: this.streamInfo.id,
+        t: "offer",
+        sdp
+      });
+    }
+
+    _applyCodecPreference(pc) {
+      const pref = this.prefs.codec || "auto";
+      if (pref === "auto" || typeof RTCRtpSender.getCapabilities !== "function") return;
+      const mimeWant = "video/" + pref.toLowerCase();
+      const caps = RTCRtpSender.getCapabilities("video");
+      if (!caps || !caps.codecs) return;
+      const sorted = [
+        ...caps.codecs.filter((c) => c.mimeType.toLowerCase() === mimeWant),
+        ...caps.codecs.filter((c) => c.mimeType.toLowerCase() !== mimeWant)
+      ];
+      for (const tr of pc.getTransceivers()) {
+        if (tr.sender && tr.sender.track && tr.sender.track.kind === "video" && tr.setCodecPreferences) {
+          try { tr.setCodecPreferences(sorted); } catch {}
+        }
+      }
+    }
+
+    async _tuneSenders(pc) {
+      const bps = (Number(this.prefs.bitrate) || 14000) * 1000;
+      const fps = Number(this.prefs.fps) === 30 ? 30 : 60;
+      const degr = this.prefs.contentHint === "detail" ? "maintain-resolution" : "maintain-framerate";
+      for (const sender of pc.getSenders()) {
+        if (!sender.track) continue;
+        try {
+          const p = sender.getParameters() || {};
+          if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+          if (sender.track.kind === "video") {
+            p.encodings[0].maxBitrate = bps;
+            p.encodings[0].maxFramerate = fps;
+            p.encodings[0].scaleResolutionDownBy = 1;
+            p.degradationPreference = degr;
+          } else if (sender.track.kind === "audio") {
+            p.encodings[0].maxBitrate = (this.prefs.audioBitrate || 256) * 1000;
+          }
+          await sender.setParameters(p);
+        } catch {}
+      }
+    }
+
+    _waitIceGather(pc, maxMs) {
+      if (pc.iceGatheringState === "complete") return Promise.resolve();
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(tm);
+          pc.removeEventListener("icegatheringstatechange", onCh);
+          pc.removeEventListener("icecandidate", onCand);
+          resolve();
+        };
+        const onCh = () => { if (pc.iceGatheringState === "complete") finish(); };
+        const onCand = (e) => { if (!e.candidate) finish(); };
+        const tm = setTimeout(finish, maxMs);
+        pc.addEventListener("icegatheringstatechange", onCh);
+        pc.addEventListener("icecandidate", onCand);
+      });
+    }
+
+    async _sendSignal(chatId, fromGuid, toGuid, data) {
+      if (this._signalSender) {
+        await this._signalSender(chatId, { ...data, from: fromGuid, to: toGuid });
+      }
+    }
+
+    attachVideoElement(videoEl) {
+      this._attachedVideoEl = videoEl;
+      if (!videoEl) return;
+      const stream = this.getActiveStream();
+      if (stream && videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      }
+      // Mute raw <video> playback: streamer shouldn't hear self-audio; viewer audio plays through WebAudio GainNode
+      videoEl.muted = true;
+      videoEl.play().catch(() => {});
+      if (this.viewing) this._setupViewerAudioGain();
+    }
+
+    _attachStreamIfMounted() {
+      if (this._attachedVideoEl) {
+        this.attachVideoElement(this._attachedVideoEl);
+      }
+    }
+
+    _setupViewerAudioGain() {
+      if (!this.viewing || !this.remoteStream) return;
+      const audioTracks = this.remoteStream.getAudioTracks();
+      if (!audioTracks.length) return;
+      try {
+        if (!this.audioCtx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          this.audioCtx = new AC();
+        }
+        if (this.audioCtx.state === "suspended") this.audioCtx.resume().catch(() => {});
+        if (this.audioSrc) { try { this.audioSrc.disconnect(); } catch {} }
+        if (this.audioGain) { try { this.audioGain.disconnect(); } catch {} }
+
+        const aOnly = new MediaStream([audioTracks[0]]);
+        this.audioSrc = this.audioCtx.createMediaStreamSource(aOnly);
+        this.audioGain = this.audioCtx.createGain();
+        this.audioSrc.connect(this.audioGain);
+        this.audioGain.connect(this.audioCtx.destination);
+        this._applyGain();
+      } catch (err) {
+        console.warn("[TeleCord HdRtc] AudioGain setup note:", err);
+      }
+    }
+
+    _teardownAudioGain() {
+      if (this.audioSrc) { try { this.audioSrc.disconnect(); } catch {} this.audioSrc = null; }
+      if (this.audioGain) { try { this.audioGain.disconnect(); } catch {} this.audioGain = null; }
+    }
+
+    _applyGain() {
+      if (!this.audioGain || !this.audioCtx) return;
+      const eff = this.viewerMuted ? 0 : Math.max(0, Math.min(2.0, this.viewerMasterVol * this.viewerUserVol));
+      this.audioGain.gain.setValueAtTime(eff, this.audioCtx.currentTime);
+    }
+
+    setViewerMasterVolume(vol01) {
+      this.viewerMasterVol = Math.max(0, Math.min(2.0, Number(vol01) || 0));
+      this._applyGain();
+    }
+
+    setViewerUserVolume(streamerGuid, volPct, muted) {
+      if (!this.viewing || !this.viewingInfo || this.viewingInfo.streamerGuid !== streamerGuid) return;
+      this.viewerUserVol = Math.max(0, Math.min(2.0, (Number(volPct) || 0) / 100));
+      this.viewerMuted = !!muted;
+      this._applyGain();
+    }
+
+    async setSinkDevice(deviceId) {
+      if (this.audioCtx && typeof this.audioCtx.setSinkId === "function" && deviceId) {
+        try { await this.audioCtx.setSinkId(deviceId); } catch {}
+      }
+    }
+
+    _startStatsLoop() {
+      if (this._statsTimer) return;
+      this._prevBytes = 0;
+      this._prevStatsAt = Date.now();
+      this._statsTimer = setInterval(async () => {
+        if (!this.streaming && !this.viewing) {
+          this._stopStatsLoopIfIdle();
+          return;
+        }
+        const now = Date.now();
+        if (this.viewing && this.viewingPeer) {
+          try {
+            const rep = await this.viewingPeer.getStats();
+            let width = 0, height = 0, fps = 0, bytes = 0, rttMs = 0, codec = "";
+            rep.forEach((s) => {
+              if (s.type === "inbound-rtp" && s.kind === "video") {
+                width = s.frameWidth || width;
+                height = s.frameHeight || height;
+                fps = Math.round(s.framesPerSecond || fps);
+                bytes = s.bytesReceived || bytes;
+                if (s.codecId && rep.get(s.codecId)) {
+                  codec = String(rep.get(s.codecId).mimeType || "").replace("video/", "").toUpperCase();
+                }
+              }
+              if (s.type === "candidate-pair" && s.state === "succeeded" && typeof s.currentRoundTripTime === "number") {
+                rttMs = Math.round(s.currentRoundTripTime * 1000);
+              }
+            });
+            const dt = Math.max(0.2, (now - this._prevStatsAt) / 1000);
+            const mbps = this._prevBytes > 0 && bytes >= this._prevBytes
+              ? Math.round(((bytes - this._prevBytes) * 8 / dt / 1e6) * 10) / 10
+              : 0;
+            this._prevBytes = bytes;
+            this._prevStatsAt = now;
+            this.stats = { width, height, fps, mbps, rttMs, codec: codec || "P2P", mode: "P2P HD" };
+            this.emit();
+          } catch {}
+        } else if (this.streaming) {
+          const st = await NS.Api.nativeHdStreamStatus();
+          if (st && st.ok) {
+            this.stats = {
+              width: st.width || (this.streamInfo && this.streamInfo.w) || 0,
+              height: st.height || (this.streamInfo && this.streamInfo.h) || 0,
+              fps: st.fps || (this.streamInfo && this.streamInfo.fps) || 60,
+              mbps: Math.round(((this.prefs.bitrate || 14000) / 1000) * 10) / 10,
+              rttMs: 0,
+              codec: "H264",
+              mode: `${st.captureMode || "DXGI"} • ${this.viewerPeers.size} зрит.`
+            };
+            this.emit();
+          }
+        }
+      }, 1000);
+    }
+
+    _stopStatsLoopIfIdle() {
+      if (this._statsTimer && !this.streaming && !this.viewing) {
+        clearInterval(this._statsTimer);
+        this._statsTimer = null;
+      }
+    }
+  }
+
+  NS.HdRtc = new HdRtcManager();
+})();

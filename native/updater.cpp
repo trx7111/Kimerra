@@ -1,0 +1,427 @@
+#include "updater.h"
+#include "json_util.h"
+#include <winhttp.h>
+#include <shellapi.h>
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
+namespace tc {
+
+namespace {
+
+int parseSemverParts(const std::string& v, int parts[3]) {
+    parts[0] = parts[1] = parts[2] = 0;
+    std::string s = v;
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s = s.substr(1);
+    int idx = 0;
+    size_t i = 0;
+    while (i < s.size() && idx < 3) {
+        if (s[i] >= '0' && s[i] <= '9') {
+            int val = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                val = val * 10 + (s[i] - '0');
+                ++i;
+            }
+            parts[idx++] = val;
+        } else {
+            if (s[i] == '-' || s[i] == '+') break;
+            ++i;
+        }
+    }
+    return idx;
+}
+
+int compareSemver(const std::string& a, const std::string& b) {
+    int pa[3]{}, pb[3]{};
+    parseSemverParts(a, pa);
+    parseSemverParts(b, pb);
+    for (int i = 0; i < 3; ++i) {
+        if (pa[i] != pb[i]) return (pa[i] > pb[i]) ? 1 : -1;
+    }
+    return 0;
+}
+
+std::string stripLeadingV(const std::string& v) {
+    if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) return v.substr(1);
+    return v;
+}
+
+bool httpGetHttps(const std::wstring& url, std::string& outBody, int& outStatus) {
+    outBody.clear();
+    outStatus = 0;
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{};
+    wchar_t path[2048]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 2047;
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
+
+    HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (!hSess) return false;
+    WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+    bool ok = false;
+    if (hConn) {
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
+        if (hReq) {
+            const wchar_t* hdrs = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+            if (WinHttpSendRequest(hReq, hdrs, static_cast<DWORD>(-1L), nullptr, 0, 0, 0) &&
+                WinHttpReceiveResponse(hReq, nullptr)) {
+                DWORD status = 0, stSz = sizeof(status);
+                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &stSz, nullptr);
+                outStatus = static_cast<int>(status);
+                DWORD avail = 0;
+                while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && outBody.size() < 4 * 1024 * 1024) {
+                    std::vector<char> buf(avail);
+                    DWORD read = 0;
+                    if (WinHttpReadData(hReq, buf.data(), avail, &read) && read > 0) {
+                        outBody.append(buf.data(), read);
+                    } else {
+                        break;
+                    }
+                }
+                ok = (status >= 200 && status < 300);
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSess);
+    return ok;
+}
+
+uint64_t extractJsonUint64(const std::string& json, const std::string& key, uint64_t defVal = 0) {
+    size_t p = 0;
+    if (!findJsonKeyPos(json, key, p)) return defVal;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(json.c_str() + p, &end, 10);
+    if (end == json.c_str() + p) return defVal;
+    return static_cast<uint64_t>(v);
+}
+
+bool isDirWritable(const std::wstring& dir) {
+    std::wstring testFile = dir + L"\\.ytc_write_probe_" + std::to_wstring(GetCurrentProcessId());
+    HANDLE h = CreateFileW(testFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+UpdaterManager::~UpdaterManager() {
+    if (worker_.joinable()) worker_.detach();
+}
+
+std::string UpdaterManager::checkLatestJson() {
+    std::wstring apiUrl = L"https://api.github.com/repos/" + utf8ToWide(YT_GITHUB_REPO) + L"/releases/latest";
+    std::string body;
+    int status = 0;
+    bool ok = httpGetHttps(apiUrl, body, status);
+    if (!ok || body.empty()) {
+        std::string err = (status == 404)
+            ? "\u0420\u0435\u043b\u0438\u0437\u044b \u043d\u0430 GitHub \u043f\u043e\u043a\u0430 \u043d\u0435 \u043e\u043f\u0443\u0431\u043b\u0438\u043a\u043e\u0432\u0430\u043d\u044b"
+            : ("\u041e\u0448\u0438\u0431\u043a\u0430 \u0437\u0430\u043f\u0440\u043e\u0441\u0430 \u043a GitHub (HTTP " + std::to_string(status) + ")");
+        return std::string("{\"ok\":false,\"currentVersion\":") + jsonEscape(YT_APP_VERSION) +
+               ",\"latestVersion\":\"\"" +
+               ",\"hasUpdate\":false,\"isPortable\":" + (YT_IS_PORTABLE ? "true" : "false") +
+               ",\"assetName\":" + jsonEscape(YT_ASSET_NAME) +
+               ",\"repo\":" + jsonEscape(YT_GITHUB_REPO) +
+               ",\"error\":" + jsonEscape(err) + "}";
+    }
+
+    std::string tag = extractJsonString(body, "tag_name");
+    std::string latestVer = stripLeadingV(tag);
+    std::string changelog = extractJsonString(body, "body");
+    std::string releaseUrl = extractJsonString(body, "html_url");
+    std::string publishedAt = extractJsonString(body, "published_at");
+
+    // Scan "assets":[ ... ] array for matching asset name
+    std::string downloadUrl;
+    uint64_t assetSize = 0;
+    size_t assetsPos = 0;
+    if (findJsonKeyPos(body, "assets", assetsPos) && assetsPos < body.size() && body[assetsPos] == '[') {
+        size_t pos = assetsPos + 1;
+        int arrDepth = 1;
+        while (pos < body.size() && arrDepth > 0) {
+            // Find next object at depth 1
+            while (pos < body.size()) {
+                char c = body[pos];
+                if (c == ']') { arrDepth = 0; break; }
+                if (c == '{') break;
+                ++pos;
+            }
+            if (arrDepth == 0 || pos >= body.size()) break;
+            size_t objStart = pos;
+            int objDepth = 0;
+            bool inStr = false;
+            while (pos < body.size()) {
+                char c = body[pos];
+                if (c == '"' && (pos == 0 || body[pos - 1] != '\\')) inStr = !inStr;
+                else if (!inStr) {
+                    if (c == '{') ++objDepth;
+                    else if (c == '}') {
+                        if (--objDepth == 0) { ++pos; break; }
+                    }
+                }
+                ++pos;
+            }
+            std::string obj = body.substr(objStart, pos - objStart);
+            std::string name = extractJsonString(obj, "name");
+            if (_stricmp(name.c_str(), YT_ASSET_NAME) == 0) {
+                downloadUrl = extractJsonString(obj, "browser_download_url");
+                assetSize = extractJsonUint64(obj, "size", 0);
+                break;
+            }
+        }
+    }
+
+    bool hasUpdate = (!latestVer.empty() && compareSemver(latestVer, YT_APP_VERSION) > 0 && !downloadUrl.empty());
+    return std::string("{\"ok\":true,\"currentVersion\":") + jsonEscape(YT_APP_VERSION) +
+           ",\"latestVersion\":" + jsonEscape(latestVer) +
+           ",\"tagName\":" + jsonEscape(tag) +
+           ",\"hasUpdate\":" + (hasUpdate ? "true" : "false") +
+           ",\"isPortable\":" + (YT_IS_PORTABLE ? "true" : "false") +
+           ",\"assetName\":" + jsonEscape(YT_ASSET_NAME) +
+           ",\"assetSize\":" + std::to_string(assetSize) +
+           ",\"downloadUrl\":" + jsonEscape(downloadUrl) +
+           ",\"releaseUrl\":" + jsonEscape(releaseUrl) +
+           ",\"publishedAt\":" + jsonEscape(publishedAt) +
+           ",\"changelog\":" + jsonEscape(changelog) +
+           ",\"repo\":" + jsonEscape(YT_GITHUB_REPO) + "}";
+}
+
+std::string UpdaterManager::getProgressJson() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return std::string("{\"ok\":true,\"state\":") + jsonEscape(state_) +
+           ",\"downloadedBytes\":" + std::to_string(downloadedBytes_) +
+           ",\"totalBytes\":" + std::to_string(totalBytes_) +
+           ",\"percent\":" + std::to_string(percent_) +
+           ",\"error\":" + jsonEscape(errorMsg_) + "}";
+}
+
+std::string UpdaterManager::startDownloadAndApply(
+    const std::string& downloadUrl,
+    std::function<void()> requestAppQuit,
+    std::function<bool(const std::wstring&)> preparePortableUpdateFn
+) {
+    if (downloadUrl.rfind("https://", 0) != 0) {
+        return R"({"ok":false,"error":"Invalid download URL"})";
+    }
+    if (busy_.exchange(true)) {
+        return R"({"ok":false,"error":"Update already in progress"})";
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        state_ = "downloading";
+        downloadedBytes_ = 0;
+        totalBytes_ = 0;
+        percent_ = 0;
+        errorMsg_.clear();
+    }
+    if (worker_.joinable()) worker_.join();
+
+    worker_ = std::thread([this, downloadUrl, requestAppQuit, preparePortableUpdateFn]() {
+        auto fail = [&](const std::string& msg) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            state_ = "error";
+            errorMsg_ = msg;
+            busy_.store(false);
+        };
+
+        std::wstring wurl = utf8ToWide(downloadUrl);
+        URL_COMPONENTSW uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t host[256]{};
+        wchar_t path[2048]{};
+        uc.lpszHostName = host;
+        uc.dwHostNameLength = 255;
+        uc.lpszUrlPath = path;
+        uc.dwUrlPathLength = 2047;
+        if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+            return fail("\u041d\u0435\u043a\u043e\u0440\u0440\u0435\u043a\u0442\u043d\u0430\u044f \u0441\u0441\u044b\u043b\u043a\u0430");
+        }
+
+        wchar_t tempDir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tempDir);
+        DWORD pid = GetCurrentProcessId();
+        std::wstring tempExe = std::wstring(tempDir) + L"YanTrixcord_upd_" + std::to_wstring(pid) + L".exe";
+
+        HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        if (!hSess) return fail("WinHttpOpen failed");
+        WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+        bool dlOk = false;
+        uint64_t totalDownloaded = 0;
+        HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+        if (hConn) {
+            DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
+            if (hReq) {
+                if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
+                    WinHttpReceiveResponse(hReq, nullptr)) {
+                    DWORD status = 0, stSz = sizeof(status);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &stSz, nullptr);
+                    uint64_t contentLen = 0;
+                    wchar_t clBuf[64]{};
+                    DWORD clSz = sizeof(clBuf);
+                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, clBuf, &clSz, nullptr)) {
+                        contentLen = _wcstoui64(clBuf, nullptr, 10);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        totalBytes_ = contentLen;
+                    }
+                    if (status >= 200 && status < 300) {
+                        HANDLE hFile = CreateFileW(tempExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (hFile != INVALID_HANDLE_VALUE) {
+                            std::vector<char> buf(65536);
+                            bool ioErr = false;
+                            while (true) {
+                                DWORD avail = 0;
+                                if (!WinHttpQueryDataAvailable(hReq, &avail)) { ioErr = true; break; }
+                                if (avail == 0) break;
+                                if (avail > buf.size()) avail = static_cast<DWORD>(buf.size());
+                                DWORD read = 0;
+                                if (!WinHttpReadData(hReq, buf.data(), avail, &read)) { ioErr = true; break; }
+                                if (read == 0) break;
+                                DWORD wr = 0;
+                                if (!WriteFile(hFile, buf.data(), read, &wr, nullptr) || wr != read) { ioErr = true; break; }
+                                totalDownloaded += wr;
+                                std::lock_guard<std::mutex> lk(mtx_);
+                                downloadedBytes_ = totalDownloaded;
+                                if (totalBytes_ > 0) {
+                                    percent_ = static_cast<int>((std::min<uint64_t>)(99, (downloadedBytes_ * 100) / totalBytes_));
+                                }
+                            }
+                            CloseHandle(hFile);
+                            dlOk = !ioErr && totalDownloaded > 200 * 1024;
+                        }
+                    }
+                }
+                WinHttpCloseHandle(hReq);
+            }
+            WinHttpCloseHandle(hConn);
+        }
+        WinHttpCloseHandle(hSess);
+
+        if (!dlOk) {
+            DeleteFileW(tempExe.c_str());
+            return fail("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043a\u0430\u0447\u0430\u0442\u044c \u0444\u0430\u0439\u043b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f");
+        }
+
+        // Verify MZ header
+        {
+            HANDLE hChk = CreateFileW(tempExe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            char mz[2]{};
+            DWORD r = 0;
+            bool validPe = (hChk != INVALID_HANDLE_VALUE && ReadFile(hChk, mz, 2, &r, nullptr) && r == 2 && mz[0] == 'M' && mz[1] == 'Z');
+            if (hChk != INVALID_HANDLE_VALUE) CloseHandle(hChk);
+            if (!validPe) {
+                DeleteFileW(tempExe.c_str());
+                return fail("\u0421\u043a\u0430\u0447\u0430\u043d\u043d\u044b\u0439 \u0444\u0430\u0439\u043b \u043f\u043e\u0432\u0440\u0435\u0436\u0434\u0451\u043d");
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            state_ = "applying";
+            percent_ = 100;
+        }
+
+        if (preparePortableUpdateFn) {
+            preparePortableUpdateFn(tempExe);
+        }
+
+        wchar_t selfPath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+        std::wstring selfStr(selfPath);
+        std::wstring selfDir = selfStr.substr(0, selfStr.find_last_of(L"\\/"));
+
+        std::wstring cmdPath = std::wstring(tempDir) + L"ytc_apply_upd_" + std::to_wstring(pid) + L".cmd";
+        {
+            std::string sTemp = wideToUtf8(tempExe);
+            std::string sSelf = wideToUtf8(selfStr);
+            std::string script =
+                "@echo off\r\n"
+                "chcp 65001 >nul\r\n"
+                "setlocal\r\n"
+                "for /L %%i in (1,1,40) do (\r\n"
+                "  tasklist /FI \"PID eq " + std::to_string(pid) + "\" 2>nul | find \"" + std::to_string(pid) + "\" >nul\r\n"
+                "  if errorlevel 1 goto :doreplace\r\n"
+                "  ping -n 1 127.0.0.1 >nul\r\n"
+                ")\r\n"
+                ":doreplace\r\n"
+                "for /L %%i in (1,1,15) do (\r\n"
+                "  copy /Y \"" + sTemp + "\" \"" + sSelf + "\" >nul 2>&1\r\n"
+                "  if not errorlevel 1 goto :launched\r\n"
+                "  ping -n 2 127.0.0.1 >nul\r\n"
+                ")\r\n"
+                "goto :cleanup\r\n"
+                ":launched\r\n"
+                "del /f /q \"" + sTemp + "\" >nul 2>&1\r\n"
+                "start \"\" \"" + sSelf + "\"\r\n"
+                ":cleanup\r\n"
+                "del /f /q \"%~f0\" >nul 2>&1\r\n";
+            HANDLE hf = CreateFileW(cmdPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hf, script.data(), static_cast<DWORD>(script.size()), &wr, nullptr);
+                CloseHandle(hf);
+            }
+        }
+
+        bool launched = false;
+        if (isDirWritable(selfDir)) {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            std::wstring cl = L"cmd.exe /c \"" + cmdPath + L"\"";
+            if (CreateProcessW(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, tempDir, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                launched = true;
+            }
+        } else {
+            std::wstring params = L"/c \"" + cmdPath + L"\"";
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.lpVerb = L"runas";
+            sei.lpFile = L"cmd.exe";
+            sei.lpParameters = params.c_str();
+            sei.lpDirectory = tempDir;
+            sei.nShow = SW_HIDE;
+            if (ShellExecuteExW(&sei)) {
+                if (sei.hProcess) CloseHandle(sei.hProcess);
+                launched = true;
+            }
+        }
+
+        if (!launched) {
+            DeleteFileW(cmdPath.c_str());
+            DeleteFileW(tempExe.c_str());
+            return fail("\u041e\u0442\u043c\u0435\u043d\u0435\u043d\u043e \u0438\u043b\u0438 \u043d\u0435\u0442 \u043f\u0440\u0430\u0432 \u0434\u043b\u044f \u0437\u0430\u043f\u0438\u0441\u0438");
+        }
+
+        if (requestAppQuit) requestAppQuit();
+        busy_.store(false);
+    });
+
+    return R"({"ok":true})";
+}
+
+} // namespace tc
