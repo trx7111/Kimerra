@@ -245,13 +245,13 @@ void StreamPreviewManager::threadLoop() {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &StreamPreviewManager::wndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"TeleCordStreamPreviewWnd";
+    wc.lpszClassName = L"KimerraStreamPreviewWnd";
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         wc.lpszClassName,
-        L"TeleCord Stream Preview",
+        L"Kimerra Stream Preview",
         WS_POPUP | WS_CLIPSIBLINGS,
         0, 0, 280, 164,
         nullptr, nullptr, wc.hInstance, this

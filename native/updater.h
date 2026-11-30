@@ -10,13 +10,13 @@
 namespace tc {
 
 static constexpr const char* YT_APP_VERSION = "1.0.0";
-static constexpr const char* YT_GITHUB_REPO = "trx7111/YanTrixcord";
+static constexpr const char* YT_GITHUB_REPO = "trx7111/Kimerra";
 #ifdef YT_PORTABLE
 static constexpr bool YT_IS_PORTABLE = true;
-static constexpr const char* YT_ASSET_NAME = "PortableYanTrixcord.exe";
+static constexpr const char* YT_ASSET_NAME = "KimerraPortable.exe";
 #else
 static constexpr bool YT_IS_PORTABLE = false;
-static constexpr const char* YT_ASSET_NAME = "YanTrixcord.exe";
+static constexpr const char* YT_ASSET_NAME = "Kimerra.exe";
 #endif
 
 class UpdaterManager {
@@ -24,6 +24,7 @@ public:
     ~UpdaterManager();
 
     std::string checkLatestJson();
+    std::string queryUniqueUsersJson(bool alreadyClaimed, const std::string& clientHash, bool forceRefresh = false);
     std::string startDownloadAndApply(
         const std::string& downloadUrl,
         std::function<void()> requestAppQuit,
@@ -40,6 +41,12 @@ private:
     std::string errorMsg_;
     std::atomic<bool> busy_{false};
     std::thread worker_;
+
+    std::mutex statsMtx_;
+    bool statsClaimedInProc_ = false;
+    int64_t cachedTotalUsers_ = -1;
+    std::string cachedInstallHash_;
+    ULONGLONG statsCacheTick_ = 0;
 };
 
 } // namespace tc

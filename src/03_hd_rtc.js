@@ -1,9 +1,11 @@
 (function () {
   "use strict";
 
-  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+  const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
 
   const DEFAULT_PREFS = {
+    streamMode: "hd",      // hd | telemost
+    sourceId: "",          // last chosen monitor/window
     preset: "fhd60",       // hd60 | fhd60 | qhd60 | native60
     fps: 60,               // 30 | 60
     bitrate: 14000,        // kbps (4000..35000)
@@ -12,9 +14,11 @@
     audio: true,
     audioBitrate: 256,     // 128 | 192 | 256 | 320 kbps
     showCursor: true,
-    sharpness: 20,         // 0..100 (viewer enhancer)
-    contrast: 100,         // 80..130 (%)
-    saturation: 105,       // 80..140 (%)
+    sharpness: 0,          // 0..100 (viewer enhancer)
+    brightness: 0,         // -100..+100 (viewer enhancer)
+    contrast: 0,           // -100..+100 (viewer enhancer)
+    saturation: 0,         // -100..+100 (viewer enhancer)
+    streamVolume: 100,     // 0..200 (%)
     showStats: true,
     customTurnUrl: "",
     customTurnUser: "",
@@ -117,7 +121,21 @@
   class HdRtcManager {
     constructor() {
       let saved = {};
-      try { saved = JSON.parse(localStorage.getItem("tc_hd_prefs_v7") || "{}"); } catch {}
+      try {
+        const rawV8 = localStorage.getItem("tc_hd_prefs_v8");
+        if (rawV8) {
+          saved = JSON.parse(rawV8);
+        } else {
+          const rawV7 = localStorage.getItem("tc_hd_prefs_v7");
+          if (rawV7) {
+            const p7 = JSON.parse(rawV7) || {};
+            const keepKeys = ["preset", "fps", "bitrate", "codec", "contentHint", "audio", "audioBitrate", "showCursor", "showStats", "customTurnUrl", "customTurnUser", "customTurnPass"];
+            for (const k of keepKeys) {
+              if (p7[k] !== undefined) saved[k] = p7[k];
+            }
+          }
+        }
+      } catch {}
       this.prefs = { ...DEFAULT_PREFS, ...(saved || {}) };
       this.listeners = new Set();
 
@@ -128,6 +146,7 @@
       this.videoDecoder = null;
       this.videoCodec = "";
       this.needKeyframe = true;
+      this._droppedDeltaStreak = 0;
       this.curW = 0;
       this.curH = 0;
       this.videoGen = null;
@@ -138,6 +157,7 @@
       this.decodedFrames = 0;
       this.decodedAudioChunks = 0;
       this.viewerPeers = new Map(); // viewerGuid -> RTCPeerConnection
+      this._binWs = null;
 
       // Viewer state
       this.viewing = false;
@@ -147,9 +167,13 @@
       this.audioCtx = null;
       this.audioSrc = null;
       this.audioGain = null;
-      this.viewerMasterVol = 1.0; // 0..2
+      this.audioLimiter = null;
+      this.viewerMasterVol = Math.max(0, Math.min(2.0, Number(this.prefs.streamVolume ?? 100) / 100)); // 0..2
       this.viewerUserVol = 1.0;   // 0..2
       this.viewerMuted = false;
+      this._viewerRetryCount = 0;
+      this._viewerDisconnectTimer = null;
+      this._viewerRetryTimer = null;
 
       // Live stats HUD
       this.stats = { width: 0, height: 0, fps: 0, mbps: 0, rttMs: 0, codec: "", mode: "" };
@@ -179,7 +203,11 @@
 
     updatePrefs(patch) {
       this.prefs = { ...this.prefs, ...(patch || {}) };
-      localStorage.setItem("tc_hd_prefs_v7", JSON.stringify(this.prefs));
+      localStorage.setItem("tc_hd_prefs_v8", JSON.stringify(this.prefs));
+      if (patch && patch.streamVolume !== undefined) {
+        this.viewerMasterVol = Math.max(0, Math.min(2.0, (Number(this.prefs.streamVolume) ?? 100) / 100));
+        this._applyGain();
+      }
       if (this.localStream) {
         const vt = this.localStream.getVideoTracks()[0];
         if (vt) vt.contentHint = this.prefs.contentHint || "motion";
@@ -218,65 +246,110 @@
       return { iceServers, iceCandidatePoolSize: 2 };
     }
 
+    _handleEncodedVideoChunk(u8, tsUs, isKey, w, h) {
+      if (!this.streaming || !this.videoWriter) return;
+      try {
+        if (this.needKeyframe && !isKey) return;
+        if (this.videoDecoder && this.videoDecoder.decodeQueueSize > 3 && !isKey) {
+          this._droppedDeltaStreak++;
+          if (this._droppedDeltaStreak > 6) {
+            this.needKeyframe = true;
+            this._droppedDeltaStreak = 0;
+            NS.Api.nativeHdKeyframe();
+          }
+          return;
+        }
+        this._droppedDeltaStreak = 0;
+
+        const nals = parseAnnexBNals(u8);
+        if (isKey) {
+          const sps = nals.find((n) => n.type === 7)?.nal;
+          const pps = nals.find((n) => n.type === 8)?.nal;
+          if (sps && pps) {
+            const codec = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
+            if (!this.videoDecoder || this.videoDecoder.state === "closed" ||
+                this.curW !== w || this.curH !== h || codec !== this.videoCodec) {
+              this.curW = w;
+              this.curH = h;
+              this.videoCodec = codec;
+              this._recreateVideoDecoder(codec, buildAvcC(sps, pps));
+            }
+          }
+        }
+
+        if (this.videoDecoder && this.videoDecoder.state === "configured") {
+          const avccData = annexBToAvcc(nals);
+          if (!avccData || !avccData.length) return;
+          if (isKey) this.needKeyframe = false;
+          this.videoDecoder.decode(new EncodedVideoChunk({
+            type: isKey ? "key" : "delta",
+            timestamp: tsUs,
+            data: avccData
+          }));
+        }
+      } catch (err) {
+        console.warn("[Kimerra HdRtc] video frame err:", err);
+      }
+    }
+
+    _handleRawAudioChunk(u8, tsUs, sampleRate, channels) {
+      if (!this.streaming || !this.audioWriter || typeof AudioData !== "function") return;
+      try {
+        const ch = channels || 2;
+        const frames = Math.floor(u8.byteLength / (2 * ch));
+        if (frames <= 0) return;
+        const ad = new AudioData({
+          format: "s16",
+          sampleRate: sampleRate || 48000,
+          numberOfChannels: ch,
+          numberOfFrames: frames,
+          timestamp: tsUs,
+          data: u8
+        });
+        this.audioWriter.write(ad).catch(() => {});
+        ad.close();
+        this.decodedAudioChunks++;
+      } catch {}
+    }
+
+    _connectBinaryWs(port) {
+      if (!port || port <= 0) return;
+      try {
+        if (this._binWs) { try { this._binWs.close(); } catch {} this._binWs = null; }
+        const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+        ws.binaryType = "arraybuffer";
+        ws.onmessage = (ev) => {
+          if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 14) return;
+          const dv = new DataView(ev.data);
+          const type = dv.getUint8(0);
+          const tsUs = Number(dv.getBigInt64(1, true));
+          const flags = dv.getUint8(9);
+          const a = dv.getUint16(10, true);
+          const b = dv.getUint16(12, true);
+          const payload = new Uint8Array(ev.data, 14);
+          if (type === 1) {
+            this._handleEncodedVideoChunk(payload, tsUs, flags === 1, a, b);
+          } else if (type === 2) {
+            this._handleRawAudioChunk(payload, tsUs, b, a);
+          }
+        };
+        ws.onerror = () => {};
+        ws.onclose = () => {
+          if (this._binWs === ws) this._binWs = null;
+        };
+        this._binWs = ws;
+      } catch {}
+    }
+
     _installNativeReceivers() {
       window.__tcHdOnVideo = (b64, tsUs, isKey, w, h) => {
         if (!this.streaming || !this.videoWriter) return;
-        try {
-          const u8 = b64ToU8(b64);
-          if (this.needKeyframe && !isKey) return;
-
-          const nals = parseAnnexBNals(u8);
-          if (isKey) {
-            const sps = nals.find((n) => n.type === 7)?.nal;
-            const pps = nals.find((n) => n.type === 8)?.nal;
-            if (sps && pps) {
-              const codec = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
-              if (!this.videoDecoder || this.videoDecoder.state === "closed" ||
-                  this.curW !== w || this.curH !== h || codec !== this.videoCodec) {
-                this.curW = w;
-                this.curH = h;
-                this.videoCodec = codec;
-                this._recreateVideoDecoder(codec, buildAvcC(sps, pps));
-              }
-            }
-          }
-
-          if (this.videoDecoder && this.videoDecoder.state === "configured") {
-            const avccData = annexBToAvcc(nals);
-            if (!avccData || !avccData.length) return;
-            if (isKey) this.needKeyframe = false;
-            this.videoDecoder.decode(new EncodedVideoChunk({
-              type: isKey ? "key" : "delta",
-              timestamp: tsUs,
-              data: avccData
-            }));
-          }
-        } catch (err) {
-          console.warn("[TeleCord HdRtc] video frame err:", err);
-        }
+        this._handleEncodedVideoChunk(b64ToU8(b64), tsUs, isKey, w, h);
       };
 
       window.__tcHdOnAudio = (b64, tsUs, sampleRate, channels) => {
         if (!this.streaming || !this.audioWriter || typeof AudioData !== "function") return;
-        try {
-          const u8 = b64ToU8(b64);
-          const ch = channels || 2;
-          const frames = Math.floor(u8.byteLength / (2 * ch));
-          if (frames <= 0) return;
-          const ad = new AudioData({
-            format: "s16",
-            sampleRate: sampleRate || 48000,
-            numberOfChannels: ch,
-            numberOfFrames: frames,
-            timestamp: tsUs,
-            data: u8
-          });
-          this.audioWriter.write(ad).catch(() => {});
-          ad.close();
-          this.decodedAudioChunks++;
-        } catch (err) {
-          // ignore transient audio glitch
-        }
+        this._handleRawAudioChunk(b64ToU8(b64), tsUs, sampleRate, channels);
       };
     }
 
@@ -370,6 +443,9 @@
         await this.stopAll();
         throw new Error("Не удалось запустить нативный захват экрана");
       }
+      if (res.wsPort > 0) {
+        this._connectBinaryWs(res.wsPort);
+      }
 
       this._startStatsLoop();
       this.emit();
@@ -381,9 +457,25 @@
       this.chatId = chatId;
       this.viewing = true;
       this.viewingInfo = { streamerGuid, ...(hdInfo || {}) };
-      this.viewerUserVol = Math.max(0, Math.min(2, Number(userVol) || 1));
+      this.viewerMasterVol = Math.max(0, Math.min(2.0, Number(this.prefs.streamVolume ?? 100) / 100));
+      this.viewerUserVol = Math.max(0, Math.min(2, Number(userVol) ?? 1));
       this.viewerMuted = !!userMuted;
+      this._viewerRetryCount = 0;
 
+      this._openViewerPeer(chatId, myGuid, streamerGuid, hdInfo);
+      this._startStatsLoop();
+      await this._sendSignal(chatId, myGuid, streamerGuid, {
+        id: hdInfo.id,
+        t: "join"
+      });
+      this.emit();
+    }
+
+    _openViewerPeer(chatId, myGuid, streamerGuid, hdInfo) {
+      if (this.viewingPeer) {
+        try { this.viewingPeer.close(); } catch {}
+        this.viewingPeer = null;
+      }
       const pc = new RTCPeerConnection(this._getIceConfig());
       this.viewingPeer = pc;
       this.remoteStream = new MediaStream();
@@ -397,20 +489,44 @@
         this.emit();
       };
       pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
+        const st = pc.iceConnectionState;
+        if (st === "connected" || st === "completed") {
+          this._viewerRetryCount = 0;
+          if (this._viewerDisconnectTimer) { clearTimeout(this._viewerDisconnectTimer); this._viewerDisconnectTimer = null; }
+          if (this._viewerRetryTimer) { clearTimeout(this._viewerRetryTimer); this._viewerRetryTimer = null; }
+          this.stats.mode = "P2P LIVE";
+        } else if (st === "disconnected") {
+          this.stats.mode = "Переподкл...";
+          if (!this._viewerDisconnectTimer) {
+            this._viewerDisconnectTimer = setTimeout(() => {
+              this._viewerDisconnectTimer = null;
+              if (this.viewing && pc === this.viewingPeer && (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed")) {
+                this._scheduleViewerReconnect();
+              }
+            }, 4000);
+          }
+        } else if (st === "failed") {
           this.stats.mode = "Повтор...";
-        } else if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
-          this.stats.mode = "P2P HD";
+          this._scheduleViewerReconnect();
         }
         this.emit();
       };
+    }
 
-      this._startStatsLoop();
-      await this._sendSignal(chatId, myGuid, streamerGuid, {
-        id: hdInfo.id,
-        t: "join"
-      });
-      this.emit();
+    _scheduleViewerReconnect() {
+      if (!this.viewing || !this.viewingInfo || this._viewerRetryTimer) return;
+      if (this._viewerRetryCount >= 5) return;
+      this._viewerRetryCount++;
+      const chId = this.chatId;
+      const myGuid = NS.Api.getMyGuid();
+      const info = this.viewingInfo;
+      this._viewerRetryTimer = setTimeout(async () => {
+        this._viewerRetryTimer = null;
+        if (!this.viewing || !this.viewingInfo || this.viewingInfo.id !== info.id) return;
+        this._openViewerPeer(chId, myGuid, info.streamerGuid, info);
+        this.emit();
+        await this._sendSignal(chId, myGuid, info.streamerGuid, { id: info.id, t: "join" }).catch(() => {});
+      }, 2500);
     }
 
     async stopViewing() {
@@ -419,6 +535,9 @@
       const chId = this.chatId;
       this.viewing = false;
       this.viewingInfo = null;
+      this._viewerRetryCount = 0;
+      if (this._viewerDisconnectTimer) { clearTimeout(this._viewerDisconnectTimer); this._viewerDisconnectTimer = null; }
+      if (this._viewerRetryTimer) { clearTimeout(this._viewerRetryTimer); this._viewerRetryTimer = null; }
       if (this.viewingPeer) {
         try { this.viewingPeer.close(); } catch {}
         this.viewingPeer = null;
@@ -439,6 +558,10 @@
       const wasStreaming = this.streaming;
       this.streaming = false;
       this.streamInfo = null;
+      if (this._binWs) {
+        try { this._binWs.close(); } catch {}
+        this._binWs = null;
+      }
       await NS.Api.nativeHdStreamStop().catch(() => {});
 
       for (const pc of this.viewerPeers.values()) {
@@ -636,33 +759,40 @@
         const aOnly = new MediaStream([audioTracks[0]]);
         this.audioSrc = this.audioCtx.createMediaStreamSource(aOnly);
         this.audioGain = this.audioCtx.createGain();
+        this.audioLimiter = this.audioCtx.createDynamicsCompressor();
+        this.audioLimiter.threshold.value = -3;
+        this.audioLimiter.ratio.value = 10;
         this.audioSrc.connect(this.audioGain);
-        this.audioGain.connect(this.audioCtx.destination);
+        this.audioGain.connect(this.audioLimiter);
+        this.audioLimiter.connect(this.audioCtx.destination);
         this._applyGain();
       } catch (err) {
-        console.warn("[TeleCord HdRtc] AudioGain setup note:", err);
+        console.warn("[Kimerra HdRtc] AudioGain setup note:", err);
       }
     }
 
     _teardownAudioGain() {
       if (this.audioSrc) { try { this.audioSrc.disconnect(); } catch {} this.audioSrc = null; }
       if (this.audioGain) { try { this.audioGain.disconnect(); } catch {} this.audioGain = null; }
+      if (this.audioLimiter) { try { this.audioLimiter.disconnect(); } catch {} this.audioLimiter = null; }
     }
 
     _applyGain() {
       if (!this.audioGain || !this.audioCtx) return;
-      const eff = this.viewerMuted ? 0 : Math.max(0, Math.min(2.0, this.viewerMasterVol * this.viewerUserVol));
+      const eff = this.viewerMuted ? 0 : Math.max(0, Math.min(2.0, this.viewerMasterVol));
       this.audioGain.gain.setValueAtTime(eff, this.audioCtx.currentTime);
     }
 
     setViewerMasterVolume(vol01) {
-      this.viewerMasterVol = Math.max(0, Math.min(2.0, Number(vol01) || 0));
+      const clamped = Math.max(0, Math.min(2.0, Number(vol01) ?? 1));
+      this.viewerMasterVol = clamped;
+      this.prefs.streamVolume = Math.round(clamped * 100);
+      localStorage.setItem("tc_hd_prefs_v8", JSON.stringify(this.prefs));
       this._applyGain();
     }
 
     setViewerUserVolume(streamerGuid, volPct, muted) {
       if (!this.viewing || !this.viewingInfo || this.viewingInfo.streamerGuid !== streamerGuid) return;
-      this.viewerUserVol = Math.max(0, Math.min(2.0, (Number(volPct) || 0) / 100));
       this.viewerMuted = !!muted;
       this._applyGain();
     }
@@ -707,7 +837,7 @@
               : 0;
             this._prevBytes = bytes;
             this._prevStatsAt = now;
-            this.stats = { width, height, fps, mbps, rttMs, codec: codec || "P2P", mode: "P2P HD" };
+            this.stats = { width, height, fps, mbps, rttMs, codec: codec || "P2P", mode: "P2P LIVE" };
             this.emit();
           } catch {}
         } else if (this.streaming) {

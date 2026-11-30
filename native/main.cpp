@@ -44,6 +44,7 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "mf.lib")
 #pragma comment(lib, "propsys.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 namespace {
 
@@ -232,12 +233,12 @@ std::wstring getForwardedArgs() {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // Single instance guard
 #ifdef YT_PORTABLE
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\YanTrixcordPortableMutex");
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\KimerraPortableMutex");
 #else
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\YanTrixcordSingleInstanceMutex");
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\KimerraSingleInstanceMutex");
 #endif
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND existing = FindWindowW(nullptr, L"YanTrixcord \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        HWND existing = FindWindowW(nullptr, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
         if (existing) {
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
@@ -252,13 +253,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
-    HICON appIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
+    HICON appIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    if (!appIcon) appIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPICON));
+    HICON appIconSmall = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    if (!appIconSmall) appIconSmall = appIcon;
 
     // Load embedded JS & CSS strictly from memory resources (zero files written to disk)
     std::string jsPayload = tc::loadResourceUtf8(IDR_PAYLOAD_JS);
     std::string cssPayload = tc::loadResourceUtf8(IDR_PAYLOAD_CSS);
     if (jsPayload.empty() || cssPayload.empty()) {
-        MessageBoxW(nullptr, L"Embedded YanTrixcord resources missing.", L"YanTrixcord", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, L"Embedded Kimerra resources missing.", L"Kimerra", MB_OK | MB_ICONERROR);
         WSACleanup();
         if (hMutex) CloseHandle(hMutex);
         return 1;
@@ -272,8 +276,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::string portErr;
     if (!tc::initPortableRuntime(hInst, appIcon, portableSession, portErr)) {
         MessageBoxW(nullptr,
-                    tc::utf8ToWide("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0438\u043d\u0438\u0446\u0438\u0430\u043b\u0438\u0437\u0438\u0440\u043e\u0432\u0430\u0442\u044c PortableYanTrixcord:\n" + portErr).c_str(),
-                    L"YanTrixcord Portable", MB_OK | MB_ICONERROR);
+                    tc::utf8ToWide("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0438\u043d\u0438\u0446\u0438\u0430\u043b\u0438\u0437\u0438\u0440\u043e\u0432\u0430\u0442\u044c KimerraPortable:\n" + portErr).c_str(),
+                    L"Kimerra Portable", MB_OK | MB_ICONERROR);
         WSACleanup();
         if (hMutex) CloseHandle(hMutex);
         return 1;
@@ -284,8 +288,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::wstring telemostExe = findTelemostExe();
     if (telemostExe.empty()) {
         MessageBoxW(nullptr,
-                    L"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043d\u0430\u0439\u0442\u0438 YandexTelemost.exe.\n\u041f\u043e\u043c\u0435\u0441\u0442\u0438\u0442\u0435 YanTrixcord.exe \u0432 \u043f\u0430\u043f\u043a\u0443 \u0441 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u043e\u043c.",
-                    L"YanTrixcord", MB_OK | MB_ICONERROR);
+                    L"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043d\u0430\u0439\u0442\u0438 YandexTelemost.exe.\n\u041f\u043e\u043c\u0435\u0441\u0442\u0438\u0442\u0435 Kimerra.exe \u0432 \u043f\u0430\u043f\u043a\u0443 \u0441 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u043e\u043c.",
+                    L"Kimerra", MB_OK | MB_ICONERROR);
         WSACleanup();
         if (hMutex) CloseHandle(hMutex);
         return 1;
@@ -305,7 +309,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     std::string bootstrapScript =
         std::string("window.__TC_NATIVE__={mode:\"cdp\",version:\"") + tc::YT_APP_VERSION +
-        "\",appName:\"YanTrixcord\",isPortable:" + (tc::YT_IS_PORTABLE ? "true" : "false") +
+        "\",appName:\"Kimerra\",isPortable:" + (tc::YT_IS_PORTABLE ? "true" : "false") +
         ",repo:\"" + tc::YT_GITHUB_REPO + "\"};\n" +
         "window.__TC_CSS__=" + tc::jsonEscape(cssPayload) + ";\n" +
         jsPayload;
@@ -344,7 +348,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 #ifdef YT_PORTABLE
         tc::finalizePortableRuntime(portableSession);
 #endif
-        MessageBoxW(nullptr, L"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u044c YandexTelemost.exe.", L"YanTrixcord", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, L"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u044c YandexTelemost.exe.", L"Kimerra", MB_OK | MB_ICONERROR);
         WSACleanup();
         if (hMutex) CloseHandle(hMutex);
         return 1;
@@ -376,8 +380,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     tc::AudioDeafener deafener;
     deafener.setTargetRootPid(pi.dwProcessId);
 
+    std::atomic<bool> quitRequested{false};
+
     tc::CallWindowManager callMgr;
-    callMgr.start(pi.dwProcessId, appIcon);
+    callMgr.start(pi.dwProcessId, appIcon, appIconSmall, [&]() { quitRequested.store(true); });
 
     tc::OverlayManager overlay;
     overlay.start();
@@ -416,8 +422,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
     );
 
-    std::atomic<bool> quitRequested{false};
-
     cdp.start(cdpPort, bootstrapScript, [&](const std::string& path, const std::string& body) -> std::string {
         if (path == "/api/status") {
             auto st = callMgr.getStatus();
@@ -429,6 +433,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                    ",\"camToggleOn\":" + std::to_string(st.camToggleOn) +
                    ",\"participantsBadge\":" + std::to_string(st.participantsBadge) +
                    ",\"deafened\":" + (deafener.isDeafened() ? "true" : "false") +
+                   ",\"trayMode\":" + tc::jsonEscape(st.trayMode) +
                    ",\"callTitle\":" + tc::jsonEscape(st.callTitle) + "}";
         }
         if (path == "/api/deafen") {
@@ -542,6 +547,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (path == "/api/updater/check") {
             return updater.checkLatestJson();
+        }
+        if (path == "/api/stats/users") {
+            bool claimed = tc::extractJsonBool(body, "alreadyClaimed", false);
+            std::string clientHash = tc::extractJsonString(body, "clientHash");
+            bool force = tc::extractJsonBool(body, "force", false);
+            return updater.queryUniqueUsersJson(claimed, clientHash, force);
         }
         if (path == "/api/updater/progress") {
             return updater.getProgressJson();

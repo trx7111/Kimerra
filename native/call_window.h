@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,6 +29,7 @@ struct CallStatus {
     int camToggleOn = -1;
     int participantsBadge = 0;
     std::string callTitle;
+    std::string trayMode = "none";
 };
 
 class CallWindowManager {
@@ -35,7 +37,7 @@ public:
     CallWindowManager() = default;
     ~CallWindowManager();
 
-    void start(DWORD telemostPid, HICON appIcon);
+    void start(DWORD telemostPid, HICON appIconBig, HICON appIconSmall = nullptr, std::function<void()> onQuitRequest = nullptr);
     void stop();
 
     void setDockConfig(const DockConfig& cfg);
@@ -58,18 +60,29 @@ private:
     std::string invokeUiaAction(const std::string& action);
     std::string collectUiaDump();
     void inspectLiveCallState(HWND ch);
+    void updateTrayIconState();
+    void createOwnTrayIcon();
+    void destroyOwnTrayIcon();
 
     static CallWindowManager* sInstance_;
     static void CALLBACK onWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+    static LRESULT CALLBACK ownTrayWndProc(HWND, UINT, WPARAM, LPARAM);
 
     DWORD targetPid_ = 0;
-    HICON appIcon_ = nullptr;
+    HICON appIconBig_ = nullptr;
+    HICON appIconSmall_ = nullptr;
+    std::function<void()> onQuitRequest_;
     std::atomic<bool> running_{false};
     std::thread worker_;
 
     std::atomic<HWND> mainHwnd_{nullptr};
     std::atomic<HWND> callHwnd_{nullptr};
     std::atomic<HWND> trayHwnd_{nullptr};
+    HWND ownTrayHwnd_ = nullptr;
+    bool ownTrayAdded_ = false;
+    bool trayPatched_ = false;
+    DWORD startTick_ = 0;
+    DWORD lastTrayTryTick_ = 0;
     bool traySeen_ = false;
     bool mainSeen_ = false;
     DWORD mainMissingSince_ = 0;

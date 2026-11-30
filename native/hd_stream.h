@@ -36,6 +36,10 @@ public:
 private:
     void videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::string wsUrl);
     void audioCaptureLoop();
+    void binWsAcceptLoop();
+    void stopBinaryWsServer();
+    bool hasBinaryClient();
+    bool sendBinaryStreamFrame(uint8_t type, int64_t tsUs, uint8_t flags, uint16_t a, uint16_t b, const uint8_t* payload, size_t payloadLen);
     bool pushJsFast(const std::string& expr);
 
     std::atomic<bool> managerRunning_{false};
@@ -44,10 +48,17 @@ private:
     std::atomic<bool> keyframeRequested_{false};
     std::atomic<uint64_t> framesSent_{0};
     std::atomic<uint64_t> audioChunksSent_{0};
+    std::atomic<int> binWsPort_{0};
+    std::atomic<bool> binWsHasClient_{false};
 
     std::thread videoThread_;
     std::thread audioThread_;
     std::thread wsDrainThread_;
+    std::thread binWsAcceptThread_;
+
+    std::mutex binWsMtx_;
+    uintptr_t binListenSock_ = ~uintptr_t(0);
+    uintptr_t binClientSock_ = ~uintptr_t(0);
 
     std::mutex cfgMtx_;
     HdCaptureConfig activeCfg_{};

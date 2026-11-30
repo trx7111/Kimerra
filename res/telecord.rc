@@ -1,7 +1,8 @@
 #include <windows.h>
 #include "resource.h"
 
-IDI_APPICON      ICON       "telecord.ico"
+IDI_APPICON      ICON       "kimerra.ico"
+IDR_LOGO_PNG     RCDATA     "kimerra_splash.png"
 1                RT_MANIFEST "telecord.manifest"
 IDR_PAYLOAD_JS   RCDATA     "..\\dist\\telecord.js"
 IDR_PAYLOAD_CSS  RCDATA     "..\\dist\\telecord.css"
@@ -22,11 +23,15 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "YanTrixcord — Yandex Telemost Enhanced Client"
+            VALUE "FileDescription", "Kimerra \u2014 Yandex Telemost Enhanced Client"
             VALUE "FileVersion", "1.0.0.0"
-            VALUE "InternalName", "YanTrixcord"
-            VALUE "OriginalFilename", "YanTrixcord.exe"
-            VALUE "ProductName", "YanTrixcord"
+            VALUE "InternalName", "Kimerra"
+#ifdef YT_PORTABLE
+            VALUE "OriginalFilename", "KimerraPortable.exe"
+#else
+            VALUE "OriginalFilename", "Kimerra.exe"
+#endif
+            VALUE "ProductName", "Kimerra"
             VALUE "ProductVersion", "1.0.0.0"
         END
     END

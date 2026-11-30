@@ -2,6 +2,7 @@
 #include "json_util.h"
 #include <objbase.h>
 #include <oleauto.h>
+#include <shellapi.h>
 #include <UIAutomation.h>
 #include <algorithm>
 #include <cwctype>
@@ -34,10 +35,13 @@ CallWindowManager::~CallWindowManager() {
     stop();
 }
 
-void CallWindowManager::start(DWORD telemostPid, HICON appIcon) {
+void CallWindowManager::start(DWORD telemostPid, HICON appIconBig, HICON appIconSmall, std::function<void()> onQuitRequest) {
     if (running_.load()) return;
     targetPid_ = telemostPid;
-    appIcon_ = appIcon;
+    appIconBig_ = appIconBig;
+    appIconSmall_ = appIconSmall ? appIconSmall : appIconBig;
+    onQuitRequest_ = std::move(onQuitRequest);
+    startTick_ = GetTickCount();
     running_.store(true);
     worker_ = std::thread(&CallWindowManager::workerLoop, this);
 }
@@ -98,6 +102,7 @@ CallStatus CallWindowManager::getStatus() {
     st.micToggleOn = micToggleOn_.load();
     st.camToggleOn = camToggleOn_.load();
     st.participantsBadge = participantsBadge_.load();
+    st.trayMode = trayPatched_ ? "qt" : (ownTrayAdded_ ? "kimerra" : "none");
     if (st.callWindowOpen) {
         wchar_t buf[256]{};
         GetWindowTextW(ch, buf, 255);
@@ -122,11 +127,9 @@ void CallWindowManager::setAuthReady(bool ready) {
     if (ready && !prev) {
         HWND mh = mainHwnd_.load();
         if (mh && IsWindow(mh)) {
-            if (appIcon_) {
-                SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
-                SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
-            }
-            SetWindowTextW(mh, L"YanTrixcord \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+            if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
+            if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+            SetWindowTextW(mh, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
         }
     }
 }
@@ -245,7 +248,9 @@ void CallWindowManager::refreshWindows() {
     HWND foundTray = nullptr;
     for (HWND h : ctx.hwnds) {
         std::wstring clsLower = toLowerW(getWinClassW(h));
-        if (clsLower.find(L"trayiconmessagewindow") != std::wstring::npos) {
+        std::wstring ttlLower = toLowerW(getWinTextW(h));
+        if (clsLower.find(L"trayiconmessagewindow") != std::wstring::npos ||
+            ttlLower.find(L"qtrayicon") != std::wstring::npos) {
             foundTray = h;
             break;
         }
@@ -302,7 +307,7 @@ void CallWindowManager::refreshWindows() {
             GetWindowRect(h, &rc);
             if ((rc.right - rc.left) < 400 || (rc.bottom - rc.top) < 300) continue;
             if (containsAny(titleLower, {
-                    L"yantrixcord", L"telecord", L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost",
+                    L"kimerra", L"yantrixcord", L"telecord", L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost",
                     L"\u0432\u0445\u043e\u0434", L"\u0432\u043e\u0439\u0442\u0438", L"\u044f\u043d\u0434\u0435\u043a\u0441", L"yandex"
                 })) {
                 mh = h;
@@ -314,11 +319,9 @@ void CallWindowManager::refreshWindows() {
             mainSeen_ = true;
             mainMissingSince_ = 0;
             if (authReady_.load()) {
-                if (appIcon_) {
-                    SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
-                    SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
-                }
-                SetWindowTextW(mh, L"YanTrixcord \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+                if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
+                if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+                SetWindowTextW(mh, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
                 if (!mainResized_) {
                     mainResized_ = true;
                     RECT cur{};
@@ -340,11 +343,9 @@ void CallWindowManager::refreshWindows() {
             }
         }
     } else if (authReady_.load() && !mainResized_) {
-        if (appIcon_) {
-            SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
-            SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
-        }
-        SetWindowTextW(mh, L"YanTrixcord \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
+        if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+        SetWindowTextW(mh, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
         mainResized_ = true;
         RECT cur{};
         GetWindowRect(mh, &cur);
@@ -384,10 +385,122 @@ void CallWindowManager::refreshWindows() {
         measuredCropBottom_.store(0);
         lastAutoMeasureTick_ = 0;
         callHwnd_.store(foundCall);
-        if (foundCall && appIcon_) {
-            SendMessageW(foundCall, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
-            SendMessageW(foundCall, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
+        if (foundCall) {
+            if (appIconBig_) SendMessageW(foundCall, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
+            if (appIconSmall_) SendMessageW(foundCall, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
         }
+    }
+}
+
+static constexpr UINT WM_KIMERRA_TRAY = WM_APP + 77;
+static constexpr UINT ID_TRAY_OPEN = 4001;
+static constexpr UINT ID_TRAY_QUIT = 4002;
+
+LRESULT CALLBACK CallWindowManager::ownTrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* self = reinterpret_cast<CallWindowManager*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    if (msg == WM_KIMERRA_TRAY && self) {
+        UINT ev = LOWORD(lParam);
+        if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+            self->toggleMainWindowVisibility();
+        } else if (ev == WM_RBUTTONUP) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            HMENU menu = CreatePopupMenu();
+            if (menu) {
+                AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"\u041e\u0442\u043a\u0440\u044b\u0442\u044c Kimerra");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"\u0412\u044b\u0445\u043e\u0434 \u0438\u0437 Kimerra");
+                SetForegroundWindow(hwnd);
+                UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                if (cmd == ID_TRAY_OPEN) {
+                    HWND mh = self->mainHwnd_.load();
+                    if (mh && IsWindow(mh)) {
+                        ShowWindow(mh, SW_RESTORE);
+                        SetForegroundWindow(mh);
+                    }
+                } else if (cmd == ID_TRAY_QUIT) {
+                    if (self->onQuitRequest_) self->onQuitRequest_();
+                }
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void CallWindowManager::createOwnTrayIcon() {
+    if (ownTrayAdded_ || !appIconSmall_) return;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &CallWindowManager::ownTrayWndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"KimerraTrayWnd";
+    RegisterClassExW(&wc);
+    ownTrayHwnd_ = CreateWindowExW(0, wc.lpszClassName, L"Kimerra Tray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, this);
+    if (!ownTrayHwnd_) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = ownTrayHwnd_;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_KIMERRA_TRAY;
+    nid.hIcon = appIconSmall_;
+    wcsncpy_s(nid.szTip, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442", _TRUNCATE);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        ownTrayAdded_ = true;
+    }
+}
+
+void CallWindowManager::destroyOwnTrayIcon() {
+    if (ownTrayAdded_ && ownTrayHwnd_) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = ownTrayHwnd_;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        ownTrayAdded_ = false;
+    }
+    if (ownTrayHwnd_) {
+        DestroyWindow(ownTrayHwnd_);
+        ownTrayHwnd_ = nullptr;
+        UnregisterClassW(L"KimerraTrayWnd", GetModuleHandleW(nullptr));
+    }
+}
+
+void CallWindowManager::updateTrayIconState() {
+    if (!appIconSmall_) return;
+    DWORD now = GetTickCount();
+    if (now - lastTrayTryTick_ < 1500) return;
+    lastTrayTryTick_ = now;
+
+    HWND th = trayHwnd_.load();
+    if (th && IsWindow(th)) {
+        for (UINT uid : { 1u, 0u }) {
+            NOTIFYICONDATAW nid{};
+            nid.cbSize = sizeof(nid);
+            nid.hWnd = th;
+            nid.uID = uid;
+            nid.uFlags = NIF_ICON | NIF_TIP;
+            nid.hIcon = appIconSmall_;
+            wcsncpy_s(nid.szTip, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442", _TRUNCATE);
+            if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+                trayPatched_ = true;
+                if (ownTrayAdded_) destroyOwnTrayIcon();
+                return;
+            }
+        }
+    }
+
+    if (!trayPatched_ && !ownTrayAdded_ && (now - startTick_ > 6000 || (mainSeen_ && now - startTick_ > 3500))) {
+        createOwnTrayIcon();
     }
 }
 
@@ -546,6 +659,7 @@ void CallWindowManager::workerLoop() {
 
         if (!paused_.load() && !appClosing_.load()) {
             refreshWindows();
+            updateTrayIconState();
             syncDockGeometry();
             HWND chNow = callHwnd_.load();
             if (currentlyDocked_ && chNow && IsWindow(chNow) && !currentlyHidden_ && measuredCropBottom_.load() == 0) {
@@ -624,6 +738,7 @@ void CallWindowManager::workerLoop() {
         }
     }
 
+    destroyOwnTrayIcon();
     if (winEventHook_) {
         UnhookWinEvent(winEventHook_);
         winEventHook_ = nullptr;

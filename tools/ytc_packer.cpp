@@ -13,7 +13,8 @@
 namespace {
 
 bool shouldIncludeRuntimeFile(const std::string& relLower) {
-    if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe") return false;
+    if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe" ||
+        relLower == "kimerra.exe" || relLower == "kimerraportable.exe") return false;
     if (relLower == "yandextelemostupdateservice.exe") return false;
     if (relLower.size() >= 4) {
         std::string ext = relLower.substr(relLower.size() - 4);

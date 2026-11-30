@@ -217,7 +217,7 @@ void OverlayManager::ensureAvatarFetch(const std::string& url) {
             uc.dwUrlPathLength = 1023;
             std::wstring wurl = utf8ToWide(url);
                 if (WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
-                    HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+                    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
                 if (hSess) {
                     WinHttpSetTimeouts(hSess, 2500, 2500, 2500, 2500);
                     HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
@@ -441,7 +441,7 @@ void OverlayManager::renderLayered() {
             }
             Gdiplus::SolidBrush gb(Gdiplus::Color(masterAlpha, 35, 165, 90));
             g.FillEllipse(&gb, 8.0f, curY + 6.0f, 8.0f, 8.0f);
-            std::wstring wTitle = utf8ToWide(roomName.empty() ? "YanTrixcord" : roomName);
+            std::wstring wTitle = utf8ToWide(roomName.empty() ? "Kimerra" : roomName);
             Gdiplus::StringFormat sf;
             sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
             sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
@@ -539,20 +539,20 @@ void OverlayManager::renderLayered() {
             if (cfg.showIcons) {
                 Gdiplus::REAL cy = curY + pillH * 0.5f;
                 if (m.streaming || m.hdStreaming) {
-                    Gdiplus::REAL bw = m.hdStreaming ? 26.0f : 32.0f;
+                    Gdiplus::REAL bw = 32.0f;
                     rightCursor -= bw;
                     Gdiplus::GraphicsPath bp;
                     addRoundRect(bp, rightCursor, cy - 7.5f, bw, 15.0f, 6.0f);
                     Gdiplus::SolidBrush lbr(m.hdStreaming
-                        ? Gdiplus::Color(masterAlpha, 88, 101, 242)
-                        : Gdiplus::Color(masterAlpha, 218, 55, 60));
+                        ? Gdiplus::Color(masterAlpha, 255, 122, 0)
+                        : Gdiplus::Color(masterAlpha, 237, 66, 69));
                     g.FillPath(&lbr, &bp);
                     Gdiplus::SolidBrush lwt(Gdiplus::Color(masterAlpha, 255, 255, 255));
                     Gdiplus::StringFormat lsf;
                     lsf.SetAlignment(Gdiplus::StringAlignmentCenter);
                     lsf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     Gdiplus::RectF lr(rightCursor, cy - 7.5f, bw, 15.0f);
-                    g.DrawString(m.hdStreaming ? L"HD" : L"LIVE", -1, &fontSmall, lr, &lsf, &lwt);
+                    g.DrawString(L"LIVE", -1, &fontSmall, lr, &lsf, &lwt);
                     rightCursor -= 4.0f;
                 }
                 if (m.camera) {
@@ -731,13 +731,13 @@ void OverlayManager::threadLoop() {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &OverlayManager::wndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"YanTrixcordOverlayWnd";
+    wc.lpszClassName = L"KimerraOverlayWnd";
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         wc.lpszClassName,
-        L"YanTrixcord Overlay",
+        L"Kimerra Overlay",
         WS_POPUP,
         20, 20, 240, 80,
         nullptr, nullptr, wc.hInstance, this

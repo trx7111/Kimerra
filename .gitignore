@@ -4,8 +4,13 @@ dist/
 *.res
 *.pdb
 *.ilk
+*.lib
+*.exp
 *.log
 *.tmp
+probe*.json
 node_modules/
 portable-test/
 .vs/
+telecord.js
+telecord.css

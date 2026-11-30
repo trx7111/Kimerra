@@ -31,7 +31,7 @@ void CdpInjector::stop() {
 
 std::string CdpInjector::httpGetLocal(int port, const std::wstring& path) {
     std::string body;
-    HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     if (!hSess) return body;
     WinHttpSetTimeouts(hSess, 1500, 1500, 1500, 1500);
 
@@ -110,7 +110,7 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
     if (pathPos == std::string::npos) return;
     std::wstring wPath = utf8ToWide(wsUrl.substr(pathPos));
 
-    HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     if (!hSess) return;
     activeSess_.store(hSess);
 

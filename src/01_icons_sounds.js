@@ -1,7 +1,18 @@
 (function () {
   "use strict";
 
-  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+  const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
+
+  try {
+    if (NS.KIMERRA_LOGO_DATA_URL && document.head) {
+      document.querySelectorAll('link[rel*="icon"]').forEach((l) => l.remove());
+      const fav = document.createElement("link");
+      fav.rel = "icon";
+      fav.type = "image/png";
+      fav.href = NS.KIMERRA_LOGO_DATA_URL;
+      document.head.appendChild(fav);
+    }
+  } catch {}
 
   const svg = (paths, size = 18, viewBox = "0 0 24 24") =>
     `<svg width="${size}" height="${size}" viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
@@ -9,9 +20,14 @@
   const svgFill = (paths, size = 18, viewBox = "0 0 24 24") =>
     `<svg width="${size}" height="${size}" viewBox="${viewBox}" fill="currentColor" aria-hidden="true">${paths}</svg>`;
 
+  const kimerraLogoImg = (s = 24) =>
+    NS.KIMERRA_LOGO_DATA_URL
+      ? `<img class="tc-kimerra-logo" src="${NS.KIMERRA_LOGO_DATA_URL}" width="${s}" height="${s}" alt="Kimerra" draggable="false"/>`
+      : svgFill(`<circle cx="12" cy="12" r="10"/>`, s);
+
   NS.ICONS = {
-    discordLogo: (s = 24) =>
-      svgFill(`<path d="M19.73 4.87a18.2 18.2 0 0 0-4.6-1.44c-.2.36-.43.84-.59 1.22a16.8 16.8 0 0 0-5.08 0c-.16-.38-.4-.86-.6-1.22a18.2 18.2 0 0 0-4.6 1.44C1.35 9.25.56 13.52.95 17.73a18.4 18.4 0 0 0 5.63 2.86c.46-.62.87-1.29 1.22-1.99-.67-.25-1.31-.56-1.92-.92.16-.12.32-.24.47-.37 3.7 1.72 7.72 1.72 11.38 0 .15.13.31.25.47.37-.61.36-1.25.67-1.92.92.35.7.76 1.37 1.22 1.99a18.4 18.4 0 0 0 5.63-2.86c.46-4.88-.78-9.1-3.4-12.86ZM8.52 15.15c-1.1 0-2-1.01-2-2.25s.88-2.25 2-2.25 2.02 1.02 2 2.25c0 1.24-.88 2.25-2 2.25Zm6.96 0c-1.1 0-2-1.01-2-2.25s.88-2.25 2-2.25 2.02 1.02 2 2.25c0 1.24-.88 2.25-2 2.25Z"/>`, s),
+    kimerraLogo: kimerraLogoImg,
+    discordLogo: kimerraLogoImg,
     plus: (s = 18) => svg(`<path d="M12 5v14M5 12h14"/>`, s),
     speaker: (s = 16) => svg(`<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>`, s),
     mic: (s = 18) => svg(`<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>`, s),

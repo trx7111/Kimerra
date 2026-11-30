@@ -72,10 +72,44 @@ void drawSplash(SplashState* st) {
 
         Gdiplus::GraphicsPath bg;
         roundRect(bg, 2.0f, 2.0f, static_cast<float>(W - 4), static_cast<float>(H - 4), 14.0f);
-        Gdiplus::SolidBrush fill(Gdiplus::Color(246, 24, 26, 33));
+        Gdiplus::SolidBrush fill(Gdiplus::Color(246, 22, 23, 28));
         g.FillPath(&fill, &bg);
-        Gdiplus::Pen border(Gdiplus::Color(150, 88, 101, 242), 1.4f);
+        Gdiplus::Pen border(Gdiplus::Color(150, 78, 242, 137), 1.4f);
         g.DrawPath(&border, &bg);
+
+        float titleX = 24.0f;
+        HMODULE mod = GetModuleHandleW(nullptr);
+        HRSRC hr = FindResourceW(mod, MAKEINTRESOURCEW(IDR_LOGO_PNG), RT_RCDATA);
+        if (hr) {
+            HGLOBAL hg = LoadResource(mod, hr);
+            DWORD sz = hg ? SizeofResource(mod, hr) : 0;
+            const void* ptr = hg ? LockResource(hg) : nullptr;
+            if (ptr && sz > 0) {
+                HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sz);
+                if (hMem) {
+                    void* dst = GlobalLock(hMem);
+                    if (dst) {
+                        std::memcpy(dst, ptr, sz);
+                        GlobalUnlock(hMem);
+                        IStream* stm = nullptr;
+                        if (SUCCEEDED(CreateStreamOnHGlobal(hMem, TRUE, &stm)) && stm) {
+                            Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromStream(stm);
+                            if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
+                                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                                g.DrawImage(bmp, 22.0f, 20.0f, 52.0f, 52.0f);
+                                titleX = 86.0f;
+                            }
+                            delete bmp;
+                            stm->Release();
+                        } else {
+                            GlobalFree(hMem);
+                        }
+                    } else {
+                        GlobalFree(hMem);
+                    }
+                }
+            }
+        }
 
         Gdiplus::FontFamily ff(L"Segoe UI");
         Gdiplus::Font fTitle(&ff, 20.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -84,18 +118,18 @@ void drawSplash(SplashState* st) {
 
         Gdiplus::SolidBrush wb(Gdiplus::Color(255, 255, 255, 255));
         Gdiplus::SolidBrush sb(Gdiplus::Color(255, 178, 186, 198));
-        Gdiplus::SolidBrush acc(Gdiplus::Color(255, 138, 148, 255));
+        Gdiplus::SolidBrush acc(Gdiplus::Color(255, 78, 242, 137));
 
-        g.DrawString(L"YanTrixcord Portable", -1, &fTitle, Gdiplus::PointF(24.0f, 22.0f), &wb);
-        g.DrawString(L"Zero-Trace Standalone Edition", -1, &fSub, Gdiplus::PointF(25.0f, 50.0f), &acc);
+        g.DrawString(L"Kimerra Portable", -1, &fTitle, Gdiplus::PointF(titleX, 20.0f), &wb);
+        g.DrawString(L"Zero-Trace Standalone Edition", -1, &fSub, Gdiplus::PointF(titleX + 1.0f, 47.0f), &acc);
 
-        Gdiplus::RectF stRect(24.0f, 82.0f, static_cast<float>(W - 110), 22.0f);
+        Gdiplus::RectF stRect(24.0f, 84.0f, static_cast<float>(W - 110), 22.0f);
         g.DrawString(status.c_str(), -1, &fSub, stRect, nullptr, &sb);
 
         std::wstring pctTxt = std::to_wstring(pct) + L"%";
         Gdiplus::StringFormat rsf;
         rsf.SetAlignment(Gdiplus::StringAlignmentFar);
-        Gdiplus::RectF pctRect(static_cast<float>(W - 100), 82.0f, 76.0f, 22.0f);
+        Gdiplus::RectF pctRect(static_cast<float>(W - 100), 84.0f, 76.0f, 22.0f);
         g.DrawString(pctTxt.c_str(), -1, &fPct, pctRect, &rsf, &wb);
 
         Gdiplus::GraphicsPath track;
@@ -107,7 +141,12 @@ void drawSplash(SplashState* st) {
         if (pct > 0) {
             Gdiplus::GraphicsPath bar;
             roundRect(bar, 24.0f, 114.0f, barW, 10.0f, 5.0f);
-            Gdiplus::SolidBrush bb(Gdiplus::Color(255, 88, 101, 242));
+            Gdiplus::LinearGradientBrush bb(
+                Gdiplus::PointF(24.0f, 114.0f),
+                Gdiplus::PointF(24.0f + barW, 114.0f),
+                Gdiplus::Color(255, 88, 85, 246),
+                Gdiplus::Color(255, 78, 242, 137)
+            );
             g.FillPath(&bb, &bar);
         }
     }
@@ -151,10 +190,10 @@ void startSplash(SplashState& st) {
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = splashProc;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"YanTrixcordPortableSplash";
+        wc.lpszClassName = L"KimerraPortableSplash";
         RegisterClassExW(&wc);
         st.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-                                  wc.lpszClassName, L"YanTrixcord Portable", WS_POPUP,
+                                  wc.lpszClassName, L"Kimerra Portable", WS_POPUP,
                                   0, 0, 420, 156, nullptr, nullptr, wc.hInstance, &st);
         st.tid = GetCurrentThreadId();
         drawSplash(&st);
@@ -458,7 +497,7 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
     }
     extractFlushExeAndLaunch(cfgPath);
 
-    updateSplash(splash, 100, L"\u0417\u0430\u043f\u0443\u0441\u043a YanTrixcord...");
+    updateSplash(splash, 100, L"\u0417\u0430\u043f\u0443\u0441\u043a Kimerra...");
     Sleep(220);
     stopSplash(splash);
     return true;

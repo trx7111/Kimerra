@@ -2,6 +2,7 @@
 #include "json_util.h"
 #include <winhttp.h>
 #include <shellapi.h>
+#include <bcrypt.h>
 #include <algorithm>
 #include <cstdio>
 #include <vector>
@@ -60,7 +61,7 @@ bool httpGetHttps(const std::wstring& url, std::string& outBody, int& outStatus)
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -110,7 +111,7 @@ bool httpGetWebRedirectLocation(const std::wstring& url, std::string& outLocatio
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 5000, 5000, 6000, 8000);
     DWORD noRedir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -158,6 +159,83 @@ bool isDirWritable(const std::wstring& dir) {
         CloseHandle(h);
         return true;
     }
+    return false;
+}
+
+std::string sha256Hex16(const std::string& input) {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    std::string hex;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        DWORD objLen = 0, dataLen = 0;
+        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &dataLen, 0) == 0 && objLen > 0) {
+            std::vector<UCHAR> obj(objLen);
+            if (BCryptCreateHash(hAlg, &hHash, obj.data(), objLen, nullptr, 0, 0) == 0) {
+                BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(input.data())), static_cast<ULONG>(input.size()), 0);
+                UCHAR digest[32]{};
+                if (BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+                    static const char* kHex = "0123456789abcdef";
+                    for (int i = 0; i < 8; ++i) {
+                        hex.push_back(kHex[(digest[i] >> 4) & 0xF]);
+                        hex.push_back(kHex[digest[i] & 0xF]);
+                    }
+                }
+                BCryptDestroyHash(hHash);
+            }
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    if (hex.empty()) {
+        uint64_t fnv = 14695981039346656037ULL;
+        for (unsigned char c : input) {
+            fnv ^= c;
+            fnv *= 1099511628211ULL;
+        }
+        char buf[17]{};
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(fnv));
+        hex = buf;
+    }
+    return hex;
+}
+
+std::string getAnonInstallHash() {
+    std::string rawId;
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+        wchar_t buf[256]{};
+        DWORD sz = sizeof(buf), type = 0;
+        if (RegQueryValueExW(hKey, L"MachineGuid", nullptr, &type, reinterpret_cast<BYTE*>(buf), &sz) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            rawId = wideToUtf8(buf);
+        }
+        RegCloseKey(hKey);
+    }
+    if (rawId.empty()) {
+        wchar_t comp[MAX_COMPUTERNAME_LENGTH + 1]{};
+        DWORD cSz = MAX_COMPUTERNAME_LENGTH + 1;
+        GetComputerNameW(comp, &cSz);
+        DWORD serial = 0;
+        GetVolumeInformationW(L"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
+        rawId = wideToUtf8(comp) + ":" + std::to_string(serial);
+    }
+    return sha256Hex16("kimerra-v1-anon:" + rawId);
+}
+
+int64_t extractJsonInt64Loose(const std::string& json, const std::string& key, int64_t defVal = -1) {
+    size_t p = 0;
+    if (!findJsonKeyPos(json, key, p)) return defVal;
+    if (p < json.size() && json[p] == '"') ++p;
+    char* end = nullptr;
+    long long v = std::strtoll(json.c_str() + p, &end, 10);
+    if (end == json.c_str() + p) return defVal;
+    return static_cast<int64_t>(v);
+}
+
+bool isAllowedDownloadUrl(const std::string& url) {
+    const std::string prefix1 = std::string("https://github.com/") + YT_GITHUB_REPO + "/";
+    if (url.rfind(prefix1, 0) == 0) return true;
+    if (url.rfind("https://objects.githubusercontent.com/", 0) == 0) return true;
+    if (url.rfind("https://release-assets.githubusercontent.com/", 0) == 0) return true;
     return false;
 }
 
@@ -281,13 +359,88 @@ std::string UpdaterManager::getProgressJson() {
            ",\"error\":" + jsonEscape(errorMsg_) + "}";
 }
 
+std::string UpdaterManager::queryUniqueUsersJson(bool alreadyClaimed, const std::string& clientHash, bool forceRefresh) {
+    std::lock_guard<std::mutex> lk(statsMtx_);
+    if (cachedInstallHash_.empty()) {
+        cachedInstallHash_ = getAnonInstallHash();
+    }
+    const std::string installHash = cachedInstallHash_;
+    ULONGLONG now = GetTickCount64();
+
+    if (!forceRefresh && statsClaimedInProc_ && cachedTotalUsers_ >= 0 && (now - statsCacheTick_) < 300000ULL) {
+        return std::string("{\"ok\":true,\"totalUsers\":") + std::to_string(cachedTotalUsers_) +
+               ",\"installHash\":" + jsonEscape(installHash) + ",\"counted\":true}";
+    }
+
+    const std::wstring base = L"https://countapi.mileshilliard.com/api/v1/";
+    const std::string totalKey = "kimerra_total_users_v1";
+    const std::string userKey = "kimerra_u_" + installHash;
+
+    int64_t totalUsers = -1;
+    bool needClaimCheck = !statsClaimedInProc_ && (!alreadyClaimed || clientHash != installHash);
+
+    if (needClaimCheck) {
+        std::string uBody;
+        int uStatus = 0;
+        if (httpGetHttps(base + L"hit/" + utf8ToWide(userKey), uBody, uStatus)) {
+            int64_t claimVal = extractJsonInt64Loose(uBody, "value", -1);
+            if (claimVal == 1) {
+                std::string tBody;
+                int tStatus = 0;
+                if (httpGetHttps(base + L"hit/" + utf8ToWide(totalKey), tBody, tStatus)) {
+                    totalUsers = extractJsonInt64Loose(tBody, "value", -1);
+                }
+            } else if (claimVal > 1) {
+                std::string tBody;
+                int tStatus = 0;
+                if (httpGetHttps(base + L"get/" + utf8ToWide(totalKey), tBody, tStatus)) {
+                    totalUsers = extractJsonInt64Loose(tBody, "value", -1);
+                } else if (tStatus == 404) {
+                    if (httpGetHttps(base + L"hit/" + utf8ToWide(totalKey), tBody, tStatus)) {
+                        totalUsers = extractJsonInt64Loose(tBody, "value", -1);
+                    }
+                }
+            }
+            if (totalUsers >= 0) {
+                statsClaimedInProc_ = true;
+            }
+        }
+    }
+
+    if (totalUsers < 0) {
+        std::string tBody;
+        int tStatus = 0;
+        if (httpGetHttps(base + L"get/" + utf8ToWide(totalKey), tBody, tStatus)) {
+            totalUsers = extractJsonInt64Loose(tBody, "value", -1);
+            if (totalUsers >= 0 && alreadyClaimed && clientHash == installHash) {
+                statsClaimedInProc_ = true;
+            }
+        }
+    }
+
+    if (totalUsers < 0) {
+        if (cachedTotalUsers_ >= 0) {
+            return std::string("{\"ok\":true,\"totalUsers\":") + std::to_string(cachedTotalUsers_) +
+                   ",\"installHash\":" + jsonEscape(installHash) + ",\"counted\":" + (statsClaimedInProc_ ? "true" : "false") + "}";
+        }
+        return std::string("{\"ok\":false,\"totalUsers\":0,\"installHash\":") + jsonEscape(installHash) +
+               ",\"counted\":false,\"error\":\"counter_unreachable\"}";
+    }
+
+    cachedTotalUsers_ = totalUsers;
+    statsCacheTick_ = now;
+    return std::string("{\"ok\":true,\"totalUsers\":") + std::to_string(totalUsers) +
+           ",\"installHash\":" + jsonEscape(installHash) +
+           ",\"counted\":" + ((statsClaimedInProc_ || (alreadyClaimed && clientHash == installHash)) ? "true" : "false") + "}";
+}
+
 std::string UpdaterManager::startDownloadAndApply(
     const std::string& downloadUrl,
     std::function<void()> requestAppQuit,
     std::function<bool(const std::wstring&)> preparePortableUpdateFn
 ) {
-    if (downloadUrl.rfind("https://", 0) != 0) {
-        return R"({"ok":false,"error":"Invalid download URL"})";
+    if (!isAllowedDownloadUrl(downloadUrl)) {
+        return R"({"ok":false,"error":"Untrusted download URL"})";
     }
     if (busy_.exchange(true)) {
         return R"({"ok":false,"error":"Update already in progress"})";
@@ -326,9 +479,9 @@ std::string UpdaterManager::startDownloadAndApply(
         wchar_t tempDir[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tempDir);
         DWORD pid = GetCurrentProcessId();
-        std::wstring tempExe = std::wstring(tempDir) + L"YanTrixcord_upd_" + std::to_wstring(pid) + L".exe";
+        std::wstring tempExe = std::wstring(tempDir) + L"Kimerra_upd_" + std::to_wstring(pid) + L".exe";
 
-        HINTERNET hSess = WinHttpOpen(L"YanTrixcord/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
         if (!hSess) return fail("WinHttpOpen failed");
         WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
         DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;

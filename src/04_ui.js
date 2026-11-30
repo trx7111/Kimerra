@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+  const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
   const ICONS = NS.ICONS;
 
   function esc(str) {
@@ -234,6 +234,8 @@
 
       const audioPop = document.createElement("div");
       audioPop.id = "tc-audio-popover";
+      audioPop.addEventListener("click", (e) => e.stopPropagation());
+      audioPop.addEventListener("mousedown", (e) => e.stopPropagation());
       document.body.appendChild(audioPop);
 
       const modalRoot = document.createElement("div");
@@ -250,7 +252,7 @@
 
       const fab = document.createElement("button");
       fab.id = "tc-classic-fab";
-      fab.innerHTML = `${ICONS.discordLogo(16)} <span>Вернуться в YanTrixcord</span>`;
+      fab.innerHTML = `${ICONS.kimerraLogo(18)} <span>Вернуться в Kimerra</span>`;
       fab.onclick = () => this.setClassicMode(false);
       document.body.appendChild(fab);
 
@@ -304,7 +306,7 @@
       }, 1000);
 
       document.body.classList.add("tc-initialized");
-      document.title = "YanTrixcord — Яндекс Телемост";
+      document.title = "Kimerra — Яндекс Телемост";
       this.applyThemePrefs();
       this.applyShellClasses();
 
@@ -334,7 +336,7 @@
       this.toast(
         this.classicMode
           ? "Включён классический вид Яндекс Телемоста"
-          : "Возврат в интерфейс YanTrixcord",
+          : "Возврат в интерфейс Kimerra",
         "info"
       );
     }
@@ -737,9 +739,9 @@
       const inVoiceCh = NS.Sync.activeChannelId && NS.Sync.activeRoomId ? NS.Sync.activeChannelId : null;
 
       let html = `
-        <div class="tc-guild-wrap ${isHome ? "active" : ""}" title="Друзья и личные сообщения">
+        <div class="tc-guild-wrap ${isHome ? "active" : ""}" title="Kimerra • Друзья и личные сообщения">
           <div class="tc-guild-pill"></div>
-          <button class="tc-guild-btn" data-act="home">${ICONS.discordLogo(26)}</button>
+          <button class="tc-guild-btn tc-home-logo-btn" data-act="home">${ICONS.kimerraLogo(36)}</button>
         </div>
         <div class="tc-guild-sep"></div>
       `;
@@ -794,7 +796,7 @@
           <div class="tc-guild-pill"></div>
           <button class="tc-guild-btn tc-guild-neutral" data-act="classic">${ICONS.classic(19)}</button>
         </div>
-        <div class="tc-guild-wrap" title="Настройки YanTrixcord">
+        <div class="tc-guild-wrap" title="Настройки Kimerra">
           <div class="tc-guild-pill"></div>
           <button class="tc-guild-btn tc-guild-neutral" data-act="settings" style="position:relative">
             ${ICONS.settings(20)}
@@ -945,7 +947,7 @@
                       ${isOccAdmin ? `<span class="tc-admin-crown" title="Админ">${ICONS.crown(11)}</span>` : ""}
                     </div>
                     <div class="tc-voice-flags">
-                      ${occ.hdStream ? `<span class="tc-live-pill hd" title="HD 60 FPS стрим">HD 60</span>` : (occ.stream ? `<span class="tc-live-pill">LIVE</span>` : "")}
+                      ${occ.hdStream ? `<span class="tc-live-pill vdo" title="HD стрим (VDO / Kimerra)">LIVE</span>` : (occ.stream ? `<span class="tc-live-pill" title="Стандартный стрим">LIVE</span>` : "")}
                       ${occ.cam ? ICONS.cam(12) : ""}
                       ${occ.voiceFx && occ.voiceFx !== "none" ? `<span style="color:#c084fc;display:inline-flex" title="Эффект голоса">${ICONS.wand(12)}</span>` : ""}
                       ${occ.serverMuted ? `<span class="tc-flag-muted" title="Заглушён админом">${ICONS.serverMute(13)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(13)}</span>` : "")}
@@ -1110,7 +1112,7 @@
                 ${ICONS.chevronUp(11)}
               </button>
             </div>
-            <button class="tc-icon-btn" data-act="settings" title="Настройки YanTrixcord" style="position:relative">
+            <button class="tc-icon-btn" data-act="settings" title="Настройки Kimerra" style="position:relative">
               ${ICONS.settings(17)}
               ${NS.Sync.updaterState && NS.Sync.updaterState.hasUpdate ? `<span class="tc-upd-dot" style="top:3px;right:3px;width:7px;height:7px"></span>` : ""}
             </button>
@@ -1260,13 +1262,13 @@
 
       hdr.innerHTML = `
         <div class="tc-stage-title">
-          ${room ? ICONS.speaker(18) : ICONS.discordLogo(19)}
-          <span>${esc(room ? room.name : (view && view.chat && view.chat.name) || "YanTrixcord")}</span>
+          ${room ? ICONS.speaker(18) : ICONS.kimerraLogo(20)}
+          <span>${esc(room ? room.name : (view && view.chat && view.chat.name) || "Kimerra")}</span>
           ${room && NS.Sync.callStartedAt ? `<span id="tc-live-call-timer" class="tc-call-timer">${formatDuration(Date.now() - NS.Sync.callStartedAt)}</span>` : ""}
           <span class="tc-stage-subtitle">
             ${room ? esc((view && view.chat && view.chat.name) || "") : `${view ? view.rooms.length : 0}/${NS.PROTOCOL.MAX_ROOMS} комнат`}
           </span>
-          ${firstStreamer ? `<span class="tc-live-pill ${firstStreamer.hdStream ? "hd" : ""}">${firstStreamer.hdStream ? "HD 60" : "В ЭФИРЕ"} • ${esc(firstStreamerName)}</span>` : ""}
+          ${firstStreamer ? `<span class="tc-live-pill ${firstStreamer.hdStream ? "vdo" : ""}">LIVE • ${esc(firstStreamerName)}</span>` : ""}
         </div>
         <div class="tc-stage-actions">
           ${room ? `
@@ -1431,14 +1433,14 @@
           hdBannerHtml = `
             <div class="tc-hd-banner">
               <div class="tc-hd-banner-left">
-                <span class="tc-live-pill hd">HD 60 FPS</span>
-                <span>Вы ведёте HD-стрим (${esc(NS.Sync.selfHdStream.label || "FullHD 60 FPS")})</span>
+                <span class="tc-live-pill vdo">LIVE</span>
+                <span>Вы ведёте стрим (${esc(NS.Sync.selfHdStream.label || "FullHD")})</span>
               </div>
               <div class="tc-hd-banner-acts">
                 <button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="toggle-self-hd">
                   ${NS.Sync.showSelfHdInStage ? "Скрыть своё окно" : "Показать своё окно"}
                 </button>
-                <button class="tc-btn tc-btn-danger" style="height:26px;padding:0 10px;font-size:12px" data-act="stop-hd">Остановить HD</button>
+                <button class="tc-btn tc-btn-danger" style="height:26px;padding:0 10px;font-size:12px" data-act="stop-hd">Остановить</button>
               </div>
             </div>
           `;
@@ -1447,13 +1449,13 @@
           hdBannerHtml = `
             <div class="tc-hd-banner">
               <div class="tc-hd-banner-left">
-                <span class="tc-live-pill hd">HD 60 FPS</span>
-                <span>${esc(pName)} стримит в ${esc(peerHdStreamer.hdStream.label || "FullHD 60 FPS")}</span>
+                <span class="tc-live-pill vdo">LIVE</span>
+                <span>${esc(pName)} ведёт трансляцию (${esc(peerHdStreamer.hdStream.label || "HD")})</span>
               </div>
               <div class="tc-hd-banner-acts">
                 ${isWatchingPeerHd
-                  ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="unwatch-hd">Свернуть HD</button>`
-                  : `<button class="tc-btn tc-btn-primary" style="height:26px;padding:0 10px;font-size:12px" data-act="watch-hd" data-hd-guid="${esc(peerHdStreamer.guid)}">Смотреть в HD 60 FPS</button>`}
+                  ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="unwatch-hd">Свернуть</button>`
+                  : `<button class="tc-btn tc-btn-primary" style="height:26px;padding:0 10px;font-size:12px" data-act="watch-hd" data-hd-guid="${esc(peerHdStreamer.guid)}">Смотреть</button>`}
               </div>
             </div>
           `;
@@ -1485,7 +1487,7 @@
               <div class="tc-tile-footer">
                 <span class="tc-tile-name">${isAdm ? "👑 " : ""}${esc(dName)}</span>
                 <div class="tc-voice-flags">
-                  ${occ.stream ? (occ.hdStream ? `<span class="tc-live-pill hd">HD 60</span>` : `<span class="tc-live-pill">LIVE</span>`) : ""}
+                  ${occ.stream ? (occ.hdStream ? `<span class="tc-live-pill vdo">LIVE</span>` : `<span class="tc-live-pill">LIVE</span>`) : ""}
                   ${occ.serverMuted ? `<span class="tc-flag-muted" title="Заглушён админом">${ICONS.serverMute(14)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(14)}</span>` : "")}
                   ${occ.deafened ? `<span class="tc-flag-muted">${ICONS.headphonesOff(14)}</span>` : ""}
                 </div>
@@ -1495,8 +1497,9 @@
         }
         gridHtml += `</div>`;
 
-        const hdP = (NS.HdRtc && NS.HdRtc.prefs) || { sharpness: 20, contrast: 100, saturation: 105, showStats: true };
-        const viewerPct = peerHdStreamer && NS.Sync.watchingHdStream ? NS.Sync.getUserVolume(peerHdStreamer.guid) : { vol: 100, muted: false };
+        const hdP = (NS.HdRtc && NS.HdRtc.prefs) || { sharpness: 0, brightness: 0, contrast: 0, saturation: 0, streamVolume: 100, showStats: true };
+        const signedStr = (v) => (v > 0 ? `+${v}` : String(v || 0));
+        const stVolPct = NS.HdRtc && NS.HdRtc.viewerMuted ? 0 : Math.round(Number(hdP.streamVolume ?? 100));
         const hdPlayerHtml = `
           <div id="tc-hd-player" class="tc-hd-player">
             <svg width="0" height="0" style="position:absolute">
@@ -1508,34 +1511,43 @@
             </svg>
             <video id="tc-hd-video" autoplay playsinline muted></video>
             <div class="tc-hd-overlay-top" style="${hdP.showStats ? "" : "display:none"}">
-              <span class="tc-live-pill hd">${isSelfHd ? "МОЙ СТРИМ" : "HD 60 P2P"}</span>
+              <span class="tc-live-pill vdo">LIVE</span>
               <span id="tc-hd-stats" class="tc-hd-stats-pill">Запуск потока...</span>
             </div>
             <div class="tc-hd-enh-pop ${this.hdEnhancerOpen ? "open" : ""}" id="tc-hd-enh-pop">
-              <div style="font-weight:700;color:#fff;font-size:12px">Улучшайзер изображения</div>
+              <div style="font-weight:700;color:#fff;font-size:12px">Улучшайзер и громкость стрима</div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Резкость</span><span id="tc-enh-s-val">${hdP.sharpness || 0}%</span></div>
-                <input id="tc-enh-s" type="range" min="0" max="100" value="${hdP.sharpness || 0}" style="width:100%"/>
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Резкость</span><span id="tc-enh-s-val">${hdP.sharpness ?? 0}%</span></div>
+                <input id="tc-enh-s" type="range" min="0" max="100" value="${hdP.sharpness ?? 0}" style="width:100%"/>
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Контрастность</span><span id="tc-enh-c-val">${hdP.contrast || 100}%</span></div>
-                <input id="tc-enh-c" type="range" min="80" max="130" value="${hdP.contrast || 100}" style="width:100%"/>
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Яркость</span><span id="tc-enh-b-val">${signedStr(hdP.brightness ?? 0)}</span></div>
+                <input id="tc-enh-b" type="range" min="-100" max="100" value="${hdP.brightness ?? 0}" style="width:100%"/>
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Насыщенность</span><span id="tc-enh-sat-val">${hdP.saturation || 105}%</span></div>
-                <input id="tc-enh-sat" type="range" min="80" max="140" value="${hdP.saturation || 105}" style="width:100%"/>
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Контрастность</span><span id="tc-enh-c-val">${signedStr(hdP.contrast ?? 0)}</span></div>
+                <input id="tc-enh-c" type="range" min="-100" max="100" value="${hdP.contrast ?? 0}" style="width:100%"/>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Насыщенность</span><span id="tc-enh-sat-val">${signedStr(hdP.saturation ?? 0)}</span></div>
+                <input id="tc-enh-sat" type="range" min="-100" max="100" value="${hdP.saturation ?? 0}" style="width:100%"/>
+              </div>
+              <div style="border-top:1px solid var(--tc-border);padding-top:6px">
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Громкость стрима</span><span id="tc-enh-v-val">${stVolPct}%</span></div>
+                <input id="tc-enh-vol" type="range" min="0" max="200" step="5" value="${stVolPct}" style="width:100%"/>
               </div>
               <button id="tc-enh-reset" class="tc-btn tc-btn-ghost" style="height:26px;font-size:11px">Сбросить фильтры</button>
             </div>
             <div class="tc-hd-overlay-bot ${this.hdEnhancerOpen ? "pinned" : ""}">
               <div style="display:flex;align-items:center;gap:8px">
                 ${isWatchingPeerHd ? `
-                  <button class="tc-mini-ctl-btn" data-act="hd-mute" title="Звук стрима">${viewerPct.muted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
-                  <input id="tc-hd-pvol" type="range" min="0" max="200" value="${viewerPct.muted ? 0 : viewerPct.vol}" style="width:86px"/>
+                  <button class="tc-mini-ctl-btn" data-act="hd-mute" title="Звук стрима">${NS.HdRtc && NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
+                  <input id="tc-hd-pvol" type="range" min="0" max="200" step="5" value="${stVolPct}" style="width:92px" title="Громкость стрима (0–200%)"/>
+                  <span id="tc-hd-pvol-lbl" style="font-size:11px;color:#d1d5db;min-width:34px">${stVolPct}%</span>
                 ` : `<span style="font-size:11px;color:#b5bac1">Локальное превью без эха</span>`}
               </div>
               <div style="display:flex;align-items:center;gap:6px">
-                <button class="tc-mini-ctl-btn ${this.hdEnhancerOpen ? "active" : ""}" data-act="hd-enh-btn" title="Улучшайзер (резкость, контраст, цвет)">${ICONS.sparkles(15)}</button>
+                <button class="tc-mini-ctl-btn ${this.hdEnhancerOpen ? "active" : ""}" data-act="hd-enh-btn" title="Улучшайзер (резкость, яркость, контраст, цвет, громкость)">${ICONS.sparkles(15)}</button>
                 <button class="tc-mini-ctl-btn" data-act="fs-btn" title="На весь экран">${ICONS.fullscreen(15)}</button>
                 <button class="tc-btn tc-btn-danger" style="height:26px;padding:0 10px;font-size:11px" data-act="${isSelfHd ? "stop-hd" : "unwatch-hd"}">${isSelfHd ? "Стоп" : "Закрыть"}</button>
               </div>
@@ -1605,7 +1617,7 @@
             <div class="tc-room-card" data-tc-ctx="room" data-room-id="${esc(r.id)}">
               <div class="tc-room-card-head">
                 <div class="tc-room-card-title">${this.roomIconHtml(r, 18)}<span>${esc(r.name)}</span></div>
-                ${hasHdLive ? `<span class="tc-live-pill hd">HD 60</span>` : (hasLive ? `<span class="tc-live-pill">LIVE</span>` : `<span class="tc-room-count">${occs.length} в звонке</span>`)}
+                ${hasHdLive ? `<span class="tc-live-pill vdo">LIVE</span>` : (hasLive ? `<span class="tc-live-pill">LIVE</span>` : `<span class="tc-room-count">${occs.length} в звонке</span>`)}
               </div>
               <div class="tc-room-card-users">
                 ${occs.length === 0
@@ -1646,7 +1658,7 @@
           <div class="tc-lobby tc-scroll">
             <div class="tc-lobby-hero">
               <div>
-                <h2>Добро пожаловать в YanTrixcord</h2>
+                <h2>Добро пожаловать в Kimerra</h2>
                 <p>Discord-оболочка поверх Яндекс Телемоста. Создайте свой канал или вступите по приглашению.</p>
               </div>
               <div class="tc-hero-btns">
@@ -1760,47 +1772,69 @@
         };
       }
       const enhS = stg.querySelector("#tc-enh-s");
+      const enhB = stg.querySelector("#tc-enh-b");
       const enhC = stg.querySelector("#tc-enh-c");
       const enhSat = stg.querySelector("#tc-enh-sat");
-      const bindEnh = (inp, key, lblId, suffix) => {
+      const enhVol = stg.querySelector("#tc-enh-vol");
+      const bindEnh = (inp, key, lblId, suffix = "", signed = false) => {
         if (!inp || !NS.HdRtc) return;
         inp.oninput = () => {
-          const val = parseInt(inp.value, 10);
+          const val = parseInt(inp.value, 10) || 0;
           NS.HdRtc.updatePrefs({ [key]: val });
           const lbl = stg.querySelector(lblId);
-          if (lbl) lbl.textContent = val + suffix;
+          if (lbl) lbl.textContent = (signed && val > 0 ? `+${val}` : String(val)) + suffix;
           this.applyHdVisualFilters();
         };
       };
-      bindEnh(enhS, "sharpness", "#tc-enh-s-val", "%");
-      bindEnh(enhC, "contrast", "#tc-enh-c-val", "%");
-      bindEnh(enhSat, "saturation", "#tc-enh-sat-val", "%");
+      bindEnh(enhS, "sharpness", "#tc-enh-s-val", "%", false);
+      bindEnh(enhB, "brightness", "#tc-enh-b-val", "", true);
+      bindEnh(enhC, "contrast", "#tc-enh-c-val", "", true);
+      bindEnh(enhSat, "saturation", "#tc-enh-sat-val", "", true);
+
+      const hdPvol = stg.querySelector("#tc-hd-pvol");
+      const hdPvolLbl = stg.querySelector("#tc-hd-pvol-lbl");
+      const syncStreamVolUi = (v) => {
+        if (enhVol) enhVol.value = v;
+        const lVol = stg.querySelector("#tc-enh-v-val");
+        if (lVol) lVol.textContent = v + "%";
+        if (hdPvol) hdPvol.value = v;
+        if (hdPvolLbl) hdPvolLbl.textContent = v + "%";
+        if (NS.HdRtc) {
+          NS.HdRtc.viewerMuted = (v === 0);
+          NS.HdRtc.setViewerMasterVolume(v / 100);
+        }
+      };
+      if (enhVol) {
+        enhVol.oninput = () => syncStreamVolUi(parseInt(enhVol.value, 10) || 0);
+        enhVol.ondblclick = () => syncStreamVolUi(100);
+      }
+      if (hdPvol) {
+        hdPvol.oninput = () => syncStreamVolUi(parseInt(hdPvol.value, 10) || 0);
+        hdPvol.ondblclick = () => syncStreamVolUi(100);
+      }
+
       const enhRst = stg.querySelector("#tc-enh-reset");
       if (enhRst && NS.HdRtc) {
         enhRst.onclick = () => {
-          NS.HdRtc.updatePrefs({ sharpness: 20, contrast: 100, saturation: 105 });
-          if (enhS) enhS.value = 20;
-          if (enhC) enhC.value = 100;
-          if (enhSat) enhSat.value = 105;
-          const l1 = stg.querySelector("#tc-enh-s-val"); if (l1) l1.textContent = "20%";
-          const l2 = stg.querySelector("#tc-enh-c-val"); if (l2) l2.textContent = "100%";
-          const l3 = stg.querySelector("#tc-enh-sat-val"); if (l3) l3.textContent = "105%";
+          NS.HdRtc.updatePrefs({ sharpness: 0, brightness: 0, contrast: 0, saturation: 0 });
+          if (enhS) enhS.value = 0;
+          if (enhB) enhB.value = 0;
+          if (enhC) enhC.value = 0;
+          if (enhSat) enhSat.value = 0;
+          const l1 = stg.querySelector("#tc-enh-s-val"); if (l1) l1.textContent = "0%";
+          const l2 = stg.querySelector("#tc-enh-b-val"); if (l2) l2.textContent = "0";
+          const l3 = stg.querySelector("#tc-enh-c-val"); if (l3) l3.textContent = "0";
+          const l4 = stg.querySelector("#tc-enh-sat-val"); if (l4) l4.textContent = "0";
           this.applyHdVisualFilters();
         };
       }
-      const hdPvol = stg.querySelector("#tc-hd-pvol");
       const hdMuteBtn = stg.querySelector("[data-act='hd-mute']");
-      const watchingStreamer = NS.Sync.watchingHdStream && NS.Sync.watchingHdStream.streamerGuid;
-      if (hdPvol && watchingStreamer) {
-        hdPvol.oninput = () => {
-          const v = parseInt(hdPvol.value, 10);
-          NS.Sync.setUserVolume(watchingStreamer, v, v === 0);
-        };
-      }
-      if (hdMuteBtn && watchingStreamer) {
+      if (hdMuteBtn && NS.HdRtc) {
         hdMuteBtn.onclick = () => {
-          const cur = NS.Sync.getUserVolume(watchingStreamer);
-          NS.Sync.setUserVolume(watchingStreamer, cur.vol, !cur.muted);
+          const nextMuted = !NS.HdRtc.viewerMuted;
+          NS.HdRtc.viewerMuted = nextMuted;
+          NS.HdRtc.setViewerMasterVolume(nextMuted ? 0 : (Number(NS.HdRtc.prefs.streamVolume ?? 100) / 100));
+          this.renderStage();
         };
       }
     }
@@ -1809,9 +1843,10 @@
       const vid = document.getElementById("tc-hd-video");
       if (!vid || !NS.HdRtc) return;
       const p = NS.HdRtc.prefs || {};
-      const sharp = Math.max(0, Math.min(100, Number(p.sharpness ?? 20)));
-      const cont = Math.max(80, Math.min(130, Number(p.contrast ?? 100)));
-      const sat = Math.max(80, Math.min(140, Number(p.saturation ?? 105)));
+      const sharp = Math.max(0, Math.min(100, Number(p.sharpness ?? 0)));
+      const bright = Math.max(-100, Math.min(100, Number(p.brightness ?? 0)));
+      const cont = Math.max(-100, Math.min(100, Number(p.contrast ?? 0)));
+      const sat = Math.max(-100, Math.min(100, Number(p.saturation ?? 0)));
       const conv = document.getElementById("tc-hd-conv");
       if (conv) {
         const k = (sharp / 100) * 1.4;
@@ -1819,7 +1854,16 @@
         const center = (1 + k).toFixed(3);
         conv.setAttribute("kernelMatrix", `0 ${side} 0 ${side} ${center} ${side} 0 ${side} 0`);
       }
-      vid.style.filter = `${sharp > 0 ? "url(#tc-hd-sharpen) " : ""}contrast(${cont}%) saturate(${sat}%)`;
+      if (sharp === 0 && bright === 0 && cont === 0 && sat === 0) {
+        vid.style.filter = "";
+        return;
+      }
+      const parts = [];
+      if (sharp > 0) parts.push("url(#tc-hd-sharpen)");
+      if (bright !== 0) parts.push(`brightness(${Math.round(100 + bright * 0.75)}%)`);
+      if (cont !== 0) parts.push(`contrast(${Math.round(100 + cont * 0.75)}%)`);
+      if (sat !== 0) parts.push(`saturate(${Math.round(100 + sat)}%)`);
+      vid.style.filter = parts.join(" ");
     }
 
     updateHdHud() {
@@ -2029,20 +2073,29 @@
           const shownPct = cur.muted ? 0 : cur.vol;
           wrap.innerHTML = `
             <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--tc-text-secondary)">
-              <span>Громкость</span>
+              <span>Громкость голоса</span>
               <span data-tc-vol-pct>${cur.muted ? "Заглушён" : shownPct + "%"}</span>
             </div>
             <div class="tc-ctx-vol-row">
               <button type="button" class="tc-ctx-vol-mute ${cur.muted ? "muted" : ""}" data-tc-vol-mute title="${cur.muted ? "Включить участника" : "Заглушить участника"}">
                 ${cur.muted ? ICONS.volumeOff(14) : ICONS.volume(14)}
               </button>
-              <input type="range" min="0" max="200" step="5" value="${shownPct}" data-tc-vol-slider style="flex:1;accent-color:var(--tc-blurple);cursor:pointer"/>
+              <input type="range" min="0" max="200" step="5" value="${shownPct}" data-tc-vol-slider title="От 0% до 200% (двойной клик — 100%)" style="flex:1;accent-color:var(--tc-blurple);cursor:pointer"/>
             </div>
           `;
           const slider = wrap.querySelector("[data-tc-vol-slider]");
           const mBtn = wrap.querySelector("[data-tc-vol-mute]");
           const pctEl = wrap.querySelector("[data-tc-vol-pct]");
           let lastVol = cur.vol > 0 ? cur.vol : 100;
+          slider.ondblclick = (ev) => {
+            ev.stopPropagation();
+            lastVol = 100;
+            slider.value = 100;
+            pctEl.textContent = "100%";
+            mBtn.classList.remove("muted");
+            mBtn.innerHTML = ICONS.volume(14);
+            NS.Sync.setUserVolume(item.guid, 100, false);
+          };
           slider.oninput = (ev) => {
             ev.stopPropagation();
             const v = parseInt(slider.value, 10);
@@ -2296,10 +2349,10 @@
     }
 
     // ---------- Modals ----------
-    openModal(title, bodyHtml, footerHtml, onBind) {
+    openModal(title, bodyHtml, footerHtml, onBind, modalClass = "") {
       const root = this.els.modalRoot;
       root.innerHTML = `
-        <div class="tc-modal" role="dialog" aria-modal="true">
+        <div class="tc-modal ${modalClass}" role="dialog" aria-modal="true">
           <div class="tc-modal-head">
             <div class="tc-modal-title">${esc(title)}</div>
             <button class="tc-icon-btn" data-m-close>${ICONS.close(16)}</button>
@@ -2351,7 +2404,7 @@
           </div>
         </div>
       `;
-      this.openModal("Канал YanTrixcord", body, `<button class="tc-btn tc-btn-ghost" data-m-close>Закрыть</button>`, (root) => {
+      this.openModal("Канал Kimerra", body, `<button class="tc-btn tc-btn-ghost" data-m-close>Закрыть</button>`, (root) => {
         const nameIn = root.querySelector("#tc-new-ch-name");
         const joinIn = root.querySelector("#tc-join-link");
         const hintEl = root.querySelector("#tc-join-autofill-hint");
@@ -2382,7 +2435,7 @@
           const btn = root.querySelector("#tc-btn-create-ch");
           btn.disabled = true;
           try {
-            const chat = await NS.Api.createGroupChannel(name, "Канал YanTrixcord");
+            const chat = await NS.Api.createGroupChannel(name, "Канал Kimerra");
             this.closeModal();
             NS.Sync.setActiveChannel(chat.chat_id);
             if (pickedEmoji) {
@@ -2769,7 +2822,7 @@
 
       const body = `
         <div style="font-size:13px;color:var(--tc-text-secondary)">
-          Аватарка для участника <strong>${esc(dName)}</strong> на канале (видна всем с YanTrixcord).
+          Аватарка для участника <strong>${esc(dName)}</strong> на канале (видна всем с Kimerra).
         </div>
         <div class="tc-av-editor">
           <div class="tc-av-preview-wrap" id="tc-mav-prev"></div>
@@ -2854,31 +2907,50 @@
 
     async openStreamPickerModal() {
       const prefs = (NS.HdRtc && NS.HdRtc.prefs) || {
-        preset: "fhd60", fps: 60, bitrate: 14000, codec: "auto", contentHint: "motion", audio: true, showCursor: true
+        streamMode: "hd", sourceId: "", preset: "fhd60", fps: 60, bitrate: 14000, codec: "auto", contentHint: "motion", audio: true, showCursor: true
       };
-      let selectedSourceId = "mon:0";
+      let activeMode = prefs.streamMode === "telemost" ? "telemost" : "hd";
       let sources = [];
       try {
         const res = await NS.Api.nativeHdSources();
         if (res && Array.isArray(res.sources)) sources = res.sources;
       } catch {}
-      if (sources.length > 0) selectedSourceId = sources[0].id;
+      let selectedSourceId = (prefs.sourceId && sources.some((s) => s.id === prefs.sourceId))
+        ? prefs.sourceId
+        : (sources[0]?.id || "mon:0");
+
+      const saveLive = (patch) => {
+        if (NS.HdRtc) NS.HdRtc.updatePrefs(patch);
+      };
 
       const body = `
-        <div class="tc-stream-opt-card">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <strong style="color:#ffffff;font-size:14px">HD / 2K 60 FPS (Встроенный DXGI • Без браузера)</strong>
-            <span class="tc-live-pill hd">РЕКОМЕНДУЕМЫЙ</span>
-          </div>
-          <div style="font-size:12px;color:var(--tc-text-secondary);line-height:1.4">
-            Прямой захват экрана без розовой рамки и без сторонних браузеров. Воспроизводится прямо в окне YanTrixcord у всех участников с патчем.
-          </div>
+        <div class="tc-stream-mode-tabs">
+          <button type="button" class="tc-stream-mode-tab ${activeMode === "hd" ? "active" : ""}" data-st-mode="hd">
+            <span style="display:flex;align-items:center;gap:7px">
+              <span>Kimerra HD / 2K</span>
+              <span class="tc-live-pill vdo">LIVE</span>
+            </span>
+            <span class="tc-help-tip" title="Прямой захват экрана (DXGI) с кодированием H.264 до 2K 60 FPS, без сторонних браузеров и без розовой рамки. Воспроизводится прямо в окне Kimerra у участников.">?</span>
+          </button>
+          <button type="button" class="tc-stream-mode-tab ${activeMode === "telemost" ? "active" : ""}" data-st-mode="telemost">
+            <span style="display:flex;align-items:center;gap:7px">
+              <span>Телемост (Стандарт)</span>
+              <span class="tc-live-pill">LIVE</span>
+            </span>
+            <span class="tc-help-tip" title="Встроенная демонстрация экрана самого Яндекс Телемоста. Видна всем, включая участников в браузере без Kimerra (ограничена сервером до 30 FPS).">?</span>
+          </button>
+        </div>
+
+        <div id="tc-st-hd-pane" style="display:${activeMode === "hd" ? "flex" : "none"};flex-direction:column;gap:10px">
           <div>
-            <label class="tc-field-label">Выберите экран или окно</label>
-            <div id="tc-st-src-grid" class="tc-src-grid tc-scroll">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
+              <label class="tc-field-label" style="margin:0">Выберите экран или окно</label>
+              <span class="tc-help-tip" title="Выберите монитор или конкретное окно приложения для трансляции">?</span>
+            </div>
+            <div id="tc-st-src-grid" class="tc-src-grid-3 tc-scroll">
               ${sources.length === 0
                 ? `<div style="grid-column:1/-1;font-size:12px;color:var(--tc-text-muted)">Основной экран будет выбран автоматически</div>`
-                : sources.map((s) => `
+                : sources.slice(0, 9).map((s) => `
                     <button type="button" class="tc-src-card ${s.id === selectedSourceId ? "selected" : ""}" data-src-id="${esc(s.id)}">
                       ${s.thumb ? `<img class="tc-src-thumb" src="${esc(s.thumb)}" alt=""/>` : `<div class="tc-src-thumb"></div>`}
                       <div class="tc-src-name">${s.kind === "monitor" ? "🖥️" : "🗔"} ${esc(s.name)}</div>
@@ -2886,116 +2958,155 @@
                   `).join("")}
             </div>
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+
+          <div style="display:grid;grid-template-columns:1.2fr 0.7fr 0.9fr 1.1fr;gap:8px">
             <div>
               <label class="tc-field-label">Разрешение</label>
-              <select id="tc-st-preset" class="tc-input" style="height:34px;font-size:12px">
+              <select id="tc-st-preset" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
                 <option value="hd60" ${prefs.preset === "hd60" ? "selected" : ""}>HD 720p</option>
                 <option value="fhd60" ${prefs.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
                 <option value="qhd60" ${prefs.preset === "qhd60" ? "selected" : ""}>2K 1440p</option>
-                <option value="native60" ${prefs.preset === "native60" ? "selected" : ""}>Нативное разрешение</option>
+                <option value="native60" ${prefs.preset === "native60" ? "selected" : ""}>Нативное</option>
               </select>
             </div>
             <div>
-              <label class="tc-field-label">Частота кадров и кодек</label>
-              <div style="display:flex;gap:6px">
-                <select id="tc-st-fps" class="tc-input" style="height:34px;font-size:12px;width:90px">
-                  <option value="60" ${Number(prefs.fps) === 60 ? "selected" : ""}>60 FPS</option>
-                  <option value="30" ${Number(prefs.fps) === 30 ? "selected" : ""}>30 FPS</option>
-                </select>
-                <select id="tc-st-codec" class="tc-input" style="height:34px;font-size:12px;flex:1">
-                  <option value="auto" ${prefs.codec === "auto" ? "selected" : ""}>Авто</option>
-                  <option value="H264" ${prefs.codec === "H264" ? "selected" : ""}>H.264</option>
-                  <option value="VP9" ${prefs.codec === "VP9" ? "selected" : ""}>VP9</option>
-                  <option value="AV1" ${prefs.codec === "AV1" ? "selected" : ""}>AV1</option>
-                </select>
-              </div>
+              <label class="tc-field-label">FPS</label>
+              <select id="tc-st-fps" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
+                <option value="60" ${Number(prefs.fps) === 60 ? "selected" : ""}>60</option>
+                <option value="30" ${Number(prefs.fps) === 30 ? "selected" : ""}>30</option>
+              </select>
+            </div>
+            <div>
+              <label class="tc-field-label">Кодек</label>
+              <select id="tc-st-codec" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
+                <option value="auto" ${prefs.codec === "auto" ? "selected" : ""}>Авто</option>
+                <option value="H264" ${prefs.codec === "H264" ? "selected" : ""}>H.264</option>
+                <option value="VP9" ${prefs.codec === "VP9" ? "selected" : ""}>VP9</option>
+                <option value="AV1" ${prefs.codec === "AV1" ? "selected" : ""}>AV1</option>
+              </select>
+            </div>
+            <div>
+              <label class="tc-field-label">Режим <span class="tc-help-tip" title="Плавность сохраняет 60 FPS в играх; Чёткость сохраняет резкость мелкого текста и кода">?</span></label>
+              <select id="tc-st-hint" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
+                <option value="motion" ${prefs.contentHint === "motion" ? "selected" : ""}>Плавность (Игры)</option>
+                <option value="detail" ${prefs.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст)</option>
+              </select>
             </div>
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:center">
-            <div>
-              <label class="tc-field-label">Битрейт: <span id="tc-st-br-lbl">${Math.round((prefs.bitrate || 14000) / 1000)}</span> Мбит/с</label>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding-top:2px">
+            <div style="flex:1;min-width:200px">
+              <label class="tc-field-label" style="margin-bottom:3px">Битрейт: <span id="tc-st-br-lbl">${Math.round((prefs.bitrate || 14000) / 1000)}</span> Мбит/с</label>
               <input id="tc-st-br" type="range" min="4000" max="35000" step="1000" value="${prefs.bitrate || 14000}" style="width:100%"/>
             </div>
-            <div>
-              <label class="tc-field-label">Оптимизация</label>
-              <select id="tc-st-hint" class="tc-input" style="height:32px;font-size:12px">
-                <option value="motion" ${prefs.contentHint === "motion" ? "selected" : ""}>Плавность (Игры)</option>
-                <option value="detail" ${prefs.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст/Код)</option>
-              </select>
-            </div>
-          </div>
-          <div style="display:flex;gap:16px;flex-wrap:wrap">
-            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap">
               <input id="tc-st-audio" type="checkbox" ${prefs.audio !== false ? "checked" : ""}/>
-              <span>Звук системы / игры</span>
+              <span>Звук системы</span>
             </label>
-            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap">
               <input id="tc-st-cursor" type="checkbox" ${prefs.showCursor !== false ? "checked" : ""}/>
-              <span>Показывать курсор</span>
+              <span>Курсор</span>
             </label>
           </div>
-          <button id="tc-st-hd-go" class="tc-btn tc-btn-primary">Запустить HD 60 FPS стрим</button>
         </div>
 
-        <div class="tc-stream-opt-card">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <strong style="color:#ffffff;font-size:14px">Стандартный стрим Яндекс Телемоста</strong>
-            <span class="tc-live-pill">СТАНДАРТ</span>
+        <div id="tc-st-tm-pane" style="display:${activeMode === "telemost" ? "flex" : "none"};flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;background:rgba(0,0,0,0.22);border:1px solid var(--tc-border)">
+          <div style="font-size:13px;color:var(--tc-text-primary);font-weight:600">
+            Будет открыт стандартный выбор экрана Яндекс Телемоста.
           </div>
-          <div style="font-size:12px;color:var(--tc-text-secondary);line-height:1.4">
-            Встроенная демонстрация экрана самого Телемоста (видна даже тем, кто без YanTrixcord).
+          <div style="font-size:12px;color:var(--tc-text-muted)">
+            Подходит, если в комнате есть зрители в обычном браузере. Рядом с вашим ником загорится красный значок LIVE.
           </div>
-          <button id="tc-st-tm-go" class="tc-btn tc-btn-ghost">Запустить стандартный стрим</button>
         </div>
       `;
-      const foot = `<button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>`;
-      this.openModal("Запустить демонстрацию экрана", body, foot, (root) => {
-        const hdBtn = root.querySelector("#tc-st-hd-go");
-        const tmBtn = root.querySelector("#tc-st-tm-go");
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-st-launch" class="tc-btn tc-btn-primary">Запустить стрим</button>
+      `;
+      this.openModal("Демонстрация экрана", body, foot, (root) => {
+        const launchBtn = root.querySelector("#tc-st-launch");
+        const hdPane = root.querySelector("#tc-st-hd-pane");
+        const tmPane = root.querySelector("#tc-st-tm-pane");
+        const presetIn = root.querySelector("#tc-st-preset");
+        const fpsIn = root.querySelector("#tc-st-fps");
+        const codecIn = root.querySelector("#tc-st-codec");
+        const hintIn = root.querySelector("#tc-st-hint");
         const brIn = root.querySelector("#tc-st-br");
         const brLbl = root.querySelector("#tc-st-br-lbl");
-        if (brIn && brLbl) {
-          brIn.oninput = () => { brLbl.textContent = String(Math.round(parseInt(brIn.value, 10) / 1000)); };
-        }
+        const audioIn = root.querySelector("#tc-st-audio");
+        const cursorIn = root.querySelector("#tc-st-cursor");
+
+        root.querySelectorAll("[data-st-mode]").forEach((tab) => {
+          tab.onclick = () => {
+            activeMode = tab.dataset.stMode === "telemost" ? "telemost" : "hd";
+            root.querySelectorAll("[data-st-mode]").forEach((t) => t.classList.toggle("active", t === tab));
+            hdPane.style.display = activeMode === "hd" ? "flex" : "none";
+            tmPane.style.display = activeMode === "telemost" ? "flex" : "none";
+            saveLive({ streamMode: activeMode });
+          };
+        });
+
         root.querySelectorAll("[data-src-id]").forEach((card) => {
           card.onclick = () => {
             selectedSourceId = card.dataset.srcId;
             root.querySelectorAll("[data-src-id]").forEach((c) => c.classList.remove("selected"));
             card.classList.add("selected");
+            saveLive({ sourceId: selectedSourceId });
           };
         });
-        hdBtn.onclick = async () => {
-          const preset = root.querySelector("#tc-st-preset").value;
-          const fps = parseInt(root.querySelector("#tc-st-fps").value, 10) || 60;
-          const codec = root.querySelector("#tc-st-codec").value;
-          const bitrate = parseInt(root.querySelector("#tc-st-br").value, 10) || 14000;
-          const contentHint = root.querySelector("#tc-st-hint").value;
-          const audio = !!root.querySelector("#tc-st-audio").checked;
-          const showCursor = !!root.querySelector("#tc-st-cursor").checked;
-          hdBtn.disabled = true;
-          hdBtn.textContent = "Запуск захвата...";
+
+        presetIn.onchange = () => saveLive({ preset: presetIn.value });
+        fpsIn.onchange = () => saveLive({ fps: parseInt(fpsIn.value, 10) || 60 });
+        codecIn.onchange = () => saveLive({ codec: codecIn.value });
+        hintIn.onchange = () => saveLive({ contentHint: hintIn.value });
+        audioIn.onchange = () => saveLive({ audio: !!audioIn.checked });
+        cursorIn.onchange = () => saveLive({ showCursor: !!cursorIn.checked });
+        brIn.oninput = () => {
+          const v = parseInt(brIn.value, 10) || 14000;
+          if (brLbl) brLbl.textContent = String(Math.round(v / 1000));
+          saveLive({ bitrate: v });
+        };
+
+        launchBtn.onclick = async () => {
+          if (activeMode === "telemost") {
+            launchBtn.disabled = true;
+            launchBtn.textContent = "Запуск...";
+            try {
+              saveLive({ streamMode: "telemost" });
+              await NS.Sync.startTelemostStream();
+              this.closeModal();
+            } catch (err) {
+              launchBtn.disabled = false;
+              launchBtn.textContent = "Запустить стрим";
+              this.toast("Ошибка запуска стрима Телемоста", "error");
+            }
+            return;
+          }
+          const payload = {
+            streamMode: "hd",
+            sourceId: selectedSourceId,
+            preset: presetIn.value,
+            fps: parseInt(fpsIn.value, 10) || 60,
+            codec: codecIn.value,
+            bitrate: parseInt(brIn.value, 10) || 14000,
+            contentHint: hintIn.value,
+            audio: !!audioIn.checked,
+            showCursor: !!cursorIn.checked
+          };
+          saveLive(payload);
+          launchBtn.disabled = true;
+          launchBtn.textContent = "Запуск...";
           try {
-            await NS.Sync.startHdStream({ sourceId: selectedSourceId, preset, fps, codec, bitrate, contentHint, audio, showCursor });
+            await NS.Sync.startHdStream(payload);
             this.closeModal();
-            this.toast(`HD-стрим (${fps} FPS) запущен!`, "success");
+            this.toast(`Стрим (${payload.fps} FPS) запущен!`, "success");
           } catch (err) {
-            hdBtn.disabled = false;
-            hdBtn.textContent = "Запустить HD 60 FPS стрим";
-            this.toast((err && err.message) || "Ошибка запуска HD-стрима", "error");
+            launchBtn.disabled = false;
+            launchBtn.textContent = "Запустить стрим";
+            this.toast((err && err.message) || "Ошибка запуска стрима", "error");
           }
         };
-        tmBtn.onclick = async () => {
-          tmBtn.disabled = true;
-          try {
-            await NS.Sync.startTelemostStream();
-            this.closeModal();
-          } catch (err) {
-            tmBtn.disabled = false;
-            this.toast("Ошибка запуска стрима Телемоста", "error");
-          }
-        };
-      });
+      }, "tc-modal-wide");
     }
 
     async openAudioPopover(mode, anchorEl) {
@@ -3022,13 +3133,14 @@
       if (mode === "mic") {
         const inputs = Array.isArray(devRes.inputs) ? devRes.inputs : [];
         const profs = [
-          { id: "standard", label: "Стандартный" },
-          { id: "voice_isolation", label: "Изоляция\nголоса" },
-          { id: "studio", label: "Студия" },
-          { id: "always_on", label: "Постоянный\nзвук" }
+          { id: "standard", label: "Стандартный", tip: "Стандартное шумоподавление и эхоподавление Телемоста" },
+          { id: "voice_isolation", label: "Изоляция\nголоса", tip: "Фильтрация фонового шума, клавиатуры и интеллектуальный Noise Gate" },
+          { id: "studio", label: "Студия", tip: "Тёплый студийный тембр 48 кГц без обрезки частот, 128 кбит/с Opus" },
+          { id: "always_on", label: "Постоянный\nзвук", tip: "Без порога срабатывания — голос передаётся непрерывно" }
         ];
         const vfxList = NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }];
         const curFx = ap.voiceEffect || "none";
+        const curFxMeta = vfxList.find((x) => x.id === curFx) || vfxList[0];
         const selfMon = !!(NS.VoiceFx && NS.VoiceFx.selfMonitor);
         pop.innerHTML = `
           <div>
@@ -3048,7 +3160,7 @@
             <div class="tc-ap-title">Голосовой профиль</div>
             <div class="tc-ap-profile-grid">
               ${profs.map((p) => `
-                <button type="button" class="tc-ap-prof-btn ${ap.voiceProfile === p.id ? "active" : ""}" data-vprof="${p.id}">
+                <button type="button" class="tc-ap-prof-btn ${ap.voiceProfile === p.id ? "active" : ""}" data-vprof="${p.id}" title="${esc(p.tip)}">
                   ${esc(p.label).replace("\n", "<br>")}
                 </button>
               `).join("")}
@@ -3056,12 +3168,23 @@
           </div>
           <div>
             <div class="tc-ap-title">Эффекты</div>
-            <select id="tc-ap-vfx" class="tc-input" style="height:30px;font-size:12px;margin-bottom:6px">
-              ${vfxList.map((ef) => `<option value="${esc(ef.id)}" ${ef.id === curFx ? "selected" : ""}>${esc(ef.name)}</option>`).join("")}
-            </select>
+            <div class="tc-vfx-dd" id="tc-ap-vfx-dd">
+              <button type="button" class="tc-vfx-dd-btn" id="tc-ap-vfx-btn">
+                <span id="tc-ap-vfx-lbl">${esc(curFxMeta ? curFxMeta.name : "Без эффекта")}</span>
+                ${ICONS.chevronDown(13)}
+              </button>
+              <div class="tc-vfx-dd-list tc-scroll" id="tc-ap-vfx-list">
+                ${vfxList.map((ef) => `
+                  <button type="button" class="tc-vfx-dd-item ${ef.id === curFx ? "active" : ""}" data-vfx-opt="${esc(ef.id)}">
+                    <span>${esc(ef.name)}</span>
+                    <span>${ef.id === curFx ? "✓" : ""}</span>
+                  </button>
+                `).join("")}
+              </div>
+            </div>
             <label style="display:flex;align-items:center;gap:7px;font-size:11px;color:var(--tc-text-secondary);cursor:pointer">
               <input id="tc-ap-vfx-mon" type="checkbox" ${selfMon ? "checked" : ""}/>
-              <span>Прослушать себя (тест эффекта)</span>
+              <span>Прослушать себя (тест профиля и эффекта)</span>
             </label>
           </div>
           <div>
@@ -3144,13 +3267,30 @@
           this.toast(`Профиль: ${b.textContent.replace(/\s+/g, " ").trim()}`, "info");
         };
       });
-      const apVfxSel = pop.querySelector("#tc-ap-vfx");
-      if (apVfxSel) {
-        apVfxSel.onchange = async () => {
-          await NS.Sync.setVoiceEffect(apVfxSel.value);
-          const meta = NS.VoiceFx && NS.VoiceFx.getEffectMeta(apVfxSel.value);
-          this.toast(apVfxSel.value === "none" ? "Эффекты голоса выключены" : `Эффект голоса: ${meta ? meta.name : apVfxSel.value}`, "success");
+      const apVfxDd = pop.querySelector("#tc-ap-vfx-dd");
+      const apVfxBtn = pop.querySelector("#tc-ap-vfx-btn");
+      const apVfxLbl = pop.querySelector("#tc-ap-vfx-lbl");
+      if (apVfxDd && apVfxBtn) {
+        apVfxBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          apVfxDd.classList.toggle("open");
         };
+        pop.querySelectorAll("[data-vfx-opt]").forEach((optBtn) => {
+          optBtn.onclick = async (ev) => {
+            ev.stopPropagation();
+            const chosenId = optBtn.dataset.vfxOpt;
+            await NS.Sync.setVoiceEffect(chosenId);
+            const meta = NS.VoiceFx && NS.VoiceFx.getEffectMeta(chosenId);
+            if (apVfxLbl) apVfxLbl.textContent = meta ? meta.name : chosenId;
+            pop.querySelectorAll("[data-vfx-opt]").forEach((x) => {
+              const act = x === optBtn;
+              x.classList.toggle("active", act);
+              if (x.lastElementChild) x.lastElementChild.textContent = act ? "✓" : "";
+            });
+            apVfxDd.classList.remove("open");
+            this.toast(chosenId === "none" ? "Эффекты голоса выключены" : `Эффект голоса: ${meta ? meta.name : chosenId}`, "success");
+          };
+        });
       }
       const apVfxMon = pop.querySelector("#tc-ap-vfx-mon");
       if (apVfxMon && NS.VoiceFx) {
@@ -3382,7 +3522,7 @@
         { id: "appearance", label: "Внешний вид", icon: ICONS.palette(16) },
         { id: "sounds", label: "Звуки и уведомления", icon: ICONS.bell(16) },
         { id: "updates", label: "Обновления" + (NS.Sync.updaterState?.hasUpdate ? " •" : ""), icon: ICONS.download(16) },
-        { id: "about", label: "О YanTrixcord", icon: ICONS.shield(16) }
+        { id: "about", label: "О Kimerra", icon: ICONS.shield(16) }
       ];
 
       NS.Sync.setHotkeysPaused(this.settingsTab === "hotkeys");
@@ -3473,12 +3613,12 @@
               <label class="tc-field-label">Голосовой профиль</label>
               <div class="tc-ap-profile-grid">
                 ${[
-                  { id: "standard", label: "Стандартный" },
-                  { id: "voice_isolation", label: "Изоляция голоса" },
-                  { id: "studio", label: "Студия" },
-                  { id: "always_on", label: "Постоянный звук" }
+                  { id: "standard", label: "Стандартный", tip: "Обычная фильтрация Телемоста" },
+                  { id: "voice_isolation", label: "Изоляция голоса", tip: "Срезает фон, клавиатуру и включает плавный Noise Gate" },
+                  { id: "studio", label: "Студия", tip: "Чистый студийный тембр 48 кГц без обрезки голоса (128 кбит/с)" },
+                  { id: "always_on", label: "Постоянный звук", tip: "Постоянная передача без порога чувствительности" }
                 ].map((p) => `
-                  <button type="button" class="tc-ap-prof-btn ${NS.Sync.audioPrefs.voiceProfile === p.id ? "active" : ""}" data-set-vprof="${p.id}">
+                  <button type="button" class="tc-ap-prof-btn ${NS.Sync.audioPrefs.voiceProfile === p.id ? "active" : ""}" data-set-vprof="${p.id}" title="${esc(p.tip)}">
                     ${esc(p.label)}
                   </button>
                 `).join("")}
@@ -3486,15 +3626,24 @@
             </div>
             <div>
               <label class="tc-field-label">Эффекты</label>
-              <select id="tc-set-vfx" class="tc-input">
-                ${(NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }]).map((ef) => `
-                  <option value="${esc(ef.id)}" ${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "selected" : ""}>${esc(ef.name)}</option>
-                `).join("")}
-              </select>
+              <div class="tc-vfx-dd" id="tc-set-vfx-dd">
+                <button type="button" class="tc-vfx-dd-btn" id="tc-set-vfx-btn">
+                  <span id="tc-set-vfx-lbl">${esc((NS.VoiceFx && NS.VoiceFx.getEffectMeta(NS.Sync.audioPrefs.voiceEffect || "none")?.name) || "Без эффекта")}</span>
+                  ${ICONS.chevronDown(13)}
+                </button>
+                <div class="tc-vfx-dd-list tc-scroll" id="tc-set-vfx-list">
+                  ${(NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }]).map((ef) => `
+                    <button type="button" class="tc-vfx-dd-item ${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "active" : ""}" data-set-vfx-opt="${esc(ef.id)}">
+                      <span>${esc(ef.name)}</span>
+                      <span>${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "✓" : ""}</span>
+                    </button>
+                  `).join("")}
+                </div>
+              </div>
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
-                <div class="tc-setting-row-title">Прослушать свой голос с эффектом</div>
+                <div class="tc-setting-row-title">Прослушать свой голос (тест профиля и эффекта)</div>
                 <div class="tc-setting-row-desc">Выводит обработанный голос вам в наушники для проверки</div>
               </div>
               <label class="tc-switch tc-switch-blurple"><input id="tc-set-vfx-mon" type="checkbox" ${NS.VoiceFx && NS.VoiceFx.selfMonitor ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
@@ -3550,7 +3699,7 @@
           { action: "toggle_overlay", label: "Активировать оверлей участников", desc: "Показывает или скрывает игровой оверлей поверх окон." },
           { action: "toggle_overlay_lock", label: "Закрепить / перетащить оверлей", desc: "Разблокирует или фиксирует позицию оверлея на экране." },
           { action: "toggle_chat", label: "Свернуть / развернуть чат канала", desc: "Скрывает или раскрывает правую боковую панель чата." },
-          { action: "toggle_window", label: "Показать / свернуть окно YanTrixcord", desc: "Быстрое переключение окна поверх или из полноэкранной игры." },
+          { action: "toggle_window", label: "Показать / свернуть окно Kimerra", desc: "Быстрое переключение окна поверх или из полноэкранной игры." },
           { action: "leave_call", label: "Отключиться от комнаты", desc: "Мгновенно завершает текущий звонок." }
         ];
         const curHks = NS.Sync.getHotkeys();
@@ -3735,7 +3884,7 @@
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
-                <div class="tc-setting-row-title">Встраивать окно звонка внутрь YanTrixcord</div>
+                <div class="tc-setting-row-title">Встраивать окно звонка внутрь Kimerra</div>
                 <div class="tc-setting-row-desc">Если выключено — окно звонка открывается поверх</div>
               </div>
               <label class="tc-switch"><input id="tc-set-dock" type="checkbox" ${this.docked ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
@@ -3748,7 +3897,7 @@
           <h2>Настройки HD-стрима и улучшайзеры</h2>
           <div class="tc-settings-card">
             <div style="font-size:13px;color:var(--tc-text-secondary);line-height:1.45">
-              Захват работает напрямую через DXGI / Media Foundation H.264 внутри YanTrixcord — сторонний браузер не требуется, розовой рамки вокруг экрана нет.
+              Захват работает напрямую через DXGI / Media Foundation H.264 внутри Kimerra — сторонний браузер не требуется, розовой рамки вокруг экрана нет.
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <div>
@@ -3812,18 +3961,26 @@
           </div>
 
           <div class="tc-settings-card">
-            <div style="font-weight:700;font-size:14px;color:#fff">Улучшайзеры изображения зрителя (GPU)</div>
+            <div style="font-weight:700;font-size:14px;color:#fff">Улучшайзеры изображения и звук стрима (0–200%)</div>
             <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Резкость картинки (<span id="tc-hdset-sh-v">${hp.sharpness ?? 20}</span>%)</div></div>
-              <input id="tc-hdset-sh" type="range" min="0" max="100" value="${hp.sharpness ?? 20}"/>
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Резкость картинки (<span id="tc-hdset-sh-v">${hp.sharpness ?? 0}</span>%)</div></div>
+              <input id="tc-hdset-sh" type="range" min="0" max="100" value="${hp.sharpness ?? 0}"/>
             </div>
             <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Контрастность (<span id="tc-hdset-ct-v">${hp.contrast ?? 100}</span>%)</div></div>
-              <input id="tc-hdset-ct" type="range" min="80" max="130" value="${hp.contrast ?? 100}"/>
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Яркость (<span id="tc-hdset-brt-v">${(hp.brightness ?? 0) > 0 ? "+" + hp.brightness : (hp.brightness ?? 0)}</span>)</div></div>
+              <input id="tc-hdset-brt" type="range" min="-100" max="100" value="${hp.brightness ?? 0}"/>
             </div>
             <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Насыщенность цветов (<span id="tc-hdset-sat-v">${hp.saturation ?? 105}</span>%)</div></div>
-              <input id="tc-hdset-sat" type="range" min="80" max="140" value="${hp.saturation ?? 105}"/>
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Контрастность (<span id="tc-hdset-ct-v">${(hp.contrast ?? 0) > 0 ? "+" + hp.contrast : (hp.contrast ?? 0)}</span>)</div></div>
+              <input id="tc-hdset-ct" type="range" min="-100" max="100" value="${hp.contrast ?? 0}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Насыщенность цветов (<span id="tc-hdset-sat-v">${(hp.saturation ?? 0) > 0 ? "+" + hp.saturation : (hp.saturation ?? 0)}</span>)</div></div>
+              <input id="tc-hdset-sat" type="range" min="-100" max="100" value="${hp.saturation ?? 0}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Громкость просмотра стрима (<span id="tc-hdset-svol-v">${hp.streamVolume ?? 100}</span>%)</div></div>
+              <input id="tc-hdset-svol" type="range" min="0" max="200" step="5" value="${hp.streamVolume ?? 100}"/>
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text"><div class="tc-setting-row-title">Показывать телеметрию потока (FPS, Мбит/с, мс)</div></div>
@@ -3891,16 +4048,16 @@
         const up = NS.Sync.updaterState || {};
         const pr = up.progress || {};
         const pct = Math.max(0, Math.min(100, pr.percent || 0));
-        const modeLabel = up.isPortable ? "Portable (Единый файл PortableYanTrixcord.exe)" : "Патч (YanTrixcord.exe)";
+        const modeLabel = up.isPortable ? "Portable (Единый файл KimerraPortable.exe)" : "Патч (Kimerra.exe)";
         const sizeMb = up.assetSize ? (up.assetSize / (1024 * 1024)).toFixed(1) + " МБ" : "";
         paneHtml += `
-          <h2>Обновления YanTrixcord</h2>
+          <h2>Обновления Kimerra</h2>
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
                 <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.0")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
-                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/YanTrixcord/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/YanTrixcord</a></div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button id="tc-upd-check" class="tc-btn tc-btn-ghost" ${up.checking || up.installing ? "disabled" : ""}>
@@ -3920,7 +4077,7 @@
                   ${up.error
                     ? `<div style="color:#f87171">${esc(up.error)}</div>`
                     : up.hasUpdate
-                    ? `<div style="color:#4ade80;font-weight:700">Доступна новая версия YanTrixcord v${esc(up.latestVersion)}!</div>`
+                    ? `<div style="color:#4ade80;font-weight:700">Доступна новая версия Kimerra v${esc(up.latestVersion)}!</div>`
                     : `<div style="color:#4ade80">У вас установлена последняя версия (v${esc(up.latestVersion || up.currentVersion)}).</div>`}
                   ${up.changelog ? `<pre style="margin:6px 0 0;white-space:pre-wrap;font-family:inherit;font-size:12px;color:var(--tc-text-secondary)">${esc(up.changelog.slice(0, 600))}</pre>` : ""}
                 </div>
@@ -3955,18 +4112,50 @@
         `;
       } else if (this.settingsTab === "about") {
         const st = await NS.Api.nativeStatus();
+        if (!NS.Sync.uniqueUsersState.ok && !NS.Sync.uniqueUsersState.loading) {
+          NS.Sync.fetchUniqueUsersCount(false).catch(() => {});
+        }
+        const uStats = NS.Sync.uniqueUsersState || {};
+        const countLabel = uStats.loading
+          ? "Загрузка..."
+          : (uStats.ok && typeof uStats.totalUsers === "number")
+          ? `${uStats.totalUsers.toLocaleString("ru-RU")} уник. чел.`
+          : "Нет связи со счётчиком";
         paneHtml += `
-          <h2>О YanTrixcord и диагностика</h2>
+          <h2>О Kimerra</h2>
           <div class="tc-settings-card">
-            <div style="font-size:13px;line-height:1.6">
-              <b>YanTrixcord v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.0")}</b> — расширенный клиент Яндекс Телемоста в стиле Discord (патч и Portable-сборка без следов в системе).
+            <div class="tc-about-hero">
+              ${ICONS.kimerraLogo(64)}
+              <div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.0")}</div>
+                <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
+                  ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
+                </div>
+              </div>
             </div>
-            <div style="font-size:12px;color:var(--tc-text-muted);font-family:monospace">
-              store=${!!NS.Api.store} api=${!!NS.Api.apiClient} msg=${!!NS.Api.msgClient} cloud=${!!NS.Api.cloudApi} nav=${!!NS.Api.navFn} online=${!!NS.Api.onlineService} native=${!!(st && st.ok)} portable=${!!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable)}
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:6px">
+              <div>
+                <div style="font-size:13px;font-weight:700;color:#fff">Пользователей Kimerra</div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Анонимный счётчик установок (защищён от накрутки перезаходами и сменой аккаунта)</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px">
+                <span id="tc-about-users-count" class="tc-stats-badge">${ICONS.friends(16)} <span>${esc(countLabel)}</span></span>
+                <button id="tc-about-refresh-stats" class="tc-btn tc-btn-ghost" style="height:34px;padding:0 10px" title="Обновить счётчик">${ICONS.refresh(14)}</button>
+              </div>
+            </div>
+            <div class="tc-info-banner">
+              ${ICONS.shield(18)}
+              <div>
+                <div><b>Приватность и хранение данных:</b> Kimerra не собирает и не отправляет ваши личные данные.</div>
+                <div style="color:var(--tc-text-muted);font-size:12px;margin-top:2px">Все каналы, комнаты, роли, баны, аватарки и сообщения хранятся исключительно на серверах Яндекс Телемоста — при переустановке ПК или смене устройства всё сохраняется автоматически.</div>
+              </div>
+            </div>
+            <div style="font-size:11px;color:var(--tc-text-muted);font-family:monospace">
+              store=${!!NS.Api.store} api=${!!NS.Api.apiClient} msg=${!!NS.Api.msgClient} online=${!!NS.Api.onlineService} native=${!!(st && st.ok)} tray=${esc((st && st.trayMode) || "none")} portable=${!!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable)}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button id="tc-set-classic" class="tc-btn tc-btn-ghost">Переключиться в классический Телемост</button>
-              <button id="tc-set-quit" class="tc-btn tc-btn-danger">Выйти из YanTrixcord</button>
+              <button id="tc-set-quit" class="tc-btn tc-btn-danger">Выйти из Kimerra</button>
             </div>
           </div>
         `;
@@ -4021,13 +4210,26 @@
           this.toast(`Профиль: ${b.textContent.trim()}`, "info");
         };
       });
-      const setVfx = root.querySelector("#tc-set-vfx");
-      if (setVfx) {
-        setVfx.onchange = async () => {
-          await NS.Sync.setVoiceEffect(setVfx.value);
-          const meta = NS.VoiceFx && NS.VoiceFx.getEffectMeta(setVfx.value);
-          this.toast(setVfx.value === "none" ? "Эффекты голоса выключены" : `Эффект: ${meta ? meta.name : setVfx.value}`, "success");
-        };
+      const setVfxDd = root.querySelector("#tc-set-vfx-dd");
+      const setVfxBtn = root.querySelector("#tc-set-vfx-btn");
+      const setVfxLbl = root.querySelector("#tc-set-vfx-lbl");
+      if (setVfxDd && setVfxBtn) {
+        setVfxBtn.onclick = () => setVfxDd.classList.toggle("open");
+        root.querySelectorAll("[data-set-vfx-opt]").forEach((optBtn) => {
+          optBtn.onclick = async () => {
+            const chosenId = optBtn.dataset.setVfxOpt;
+            await NS.Sync.setVoiceEffect(chosenId);
+            const meta = NS.VoiceFx && NS.VoiceFx.getEffectMeta(chosenId);
+            if (setVfxLbl) setVfxLbl.textContent = meta ? meta.name : chosenId;
+            root.querySelectorAll("[data-set-vfx-opt]").forEach((x) => {
+              const act = x === optBtn;
+              x.classList.toggle("active", act);
+              if (x.lastElementChild) x.lastElementChild.textContent = act ? "✓" : "";
+            });
+            setVfxDd.classList.remove("open");
+            this.toast(chosenId === "none" ? "Эффекты голоса выключены" : `Эффект: ${meta ? meta.name : chosenId}`, "success");
+          };
+        });
       }
       const setVfxMon = root.querySelector("#tc-set-vfx-mon");
       if (setVfxMon && NS.VoiceFx) {
@@ -4271,13 +4473,14 @@
           const el = root.querySelector(sel);
           if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: el.checked });
         };
-        const bindRng = (sel, valSel, key, div = 1) => {
+        const bindRng = (sel, valSel, key, div = 1, signed = false) => {
           const el = root.querySelector(sel);
           if (el) el.oninput = () => {
-            const v = parseInt(el.value, 10);
+            const v = parseInt(el.value, 10) || 0;
             NS.HdRtc.updatePrefs({ [key]: v });
             const lbl = root.querySelector(valSel);
-            if (lbl) lbl.textContent = String(div > 1 ? Math.round(v / div) : v);
+            const disp = div > 1 ? Math.round(v / div) : v;
+            if (lbl) lbl.textContent = (signed && disp > 0 ? `+${disp}` : String(disp));
             this.applyHdVisualFilters();
           };
         };
@@ -4289,10 +4492,21 @@
         bindChk("#tc-hdset-cursor", "showCursor");
         bindChk("#tc-hdset-audio", "audio");
         bindChk("#tc-hdset-stats", "showStats");
-        bindRng("#tc-hdset-br", "#tc-hdset-br-v", "bitrate", 1000);
-        bindRng("#tc-hdset-sh", "#tc-hdset-sh-v", "sharpness");
-        bindRng("#tc-hdset-ct", "#tc-hdset-ct-v", "contrast");
-        bindRng("#tc-hdset-sat", "#tc-hdset-sat-v", "saturation");
+        bindRng("#tc-hdset-br", "#tc-hdset-br-v", "bitrate", 1000, false);
+        bindRng("#tc-hdset-sh", "#tc-hdset-sh-v", "sharpness", 1, false);
+        bindRng("#tc-hdset-brt", "#tc-hdset-brt-v", "brightness", 1, true);
+        bindRng("#tc-hdset-ct", "#tc-hdset-ct-v", "contrast", 1, true);
+        bindRng("#tc-hdset-sat", "#tc-hdset-sat-v", "saturation", 1, true);
+        bindRng("#tc-hdset-svol", "#tc-hdset-svol-v", "streamVolume", 1, false);
+        const svolEl = root.querySelector("#tc-hdset-svol");
+        if (svolEl) {
+          svolEl.ondblclick = () => {
+            svolEl.value = 100;
+            NS.HdRtc.updatePrefs({ streamVolume: 100 });
+            const lbl = root.querySelector("#tc-hdset-svol-v");
+            if (lbl) lbl.textContent = "100";
+          };
+        }
         const bindTxt = (sel, key) => {
           const el = root.querySelector(sel);
           if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: el.value.trim() });
@@ -4300,6 +4514,14 @@
         bindTxt("#tc-hdset-turn", "customTurnUrl");
         bindTxt("#tc-hdset-turnu", "customTurnUser");
         bindTxt("#tc-hdset-turnp", "customTurnPass");
+      }
+
+      const refStats = root.querySelector("#tc-about-refresh-stats");
+      if (refStats) {
+        refStats.onclick = async () => {
+          await NS.Sync.fetchUniqueUsersCount(true);
+          this.renderSettings();
+        };
       }
 
       const clBtn = root.querySelector("#tc-set-classic");

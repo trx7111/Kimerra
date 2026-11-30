@@ -1,34 +1,36 @@
 (function () {
   "use strict";
 
-  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+  const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
 
   const EFFECTS = [
     { id: "none",       name: "Без эффекта",        pitchSt: 0 },
-    { id: "echo",       name: "Эхо",                 pitchSt: 0,    delayMs: 220, feedback: 0.42, wet: 0.58 },
-    { id: "muffled",    name: "Глухой звук",         pitchSt: 0,    lp: 520, lowBoostDb: 5 },
-    { id: "robot",      name: "Роботизированный",    pitchSt: 0,    ringHz: 68, combMs: 12, combFb: 0.55 },
-    { id: "demon",      name: "Демонический",        pitchSt: -6.5, lp: 1500, lowBoostDb: 8, drive: 0.28, delayMs: 135, feedback: 0.32, wet: 0.35 },
-    { id: "female",     name: "Женский",             pitchSt: 4.5,  hp: 150, peakHz: 2800, peakDb: 5 },
-    { id: "child",      name: "Детский",             pitchSt: 7.5,  hp: 210, peakHz: 3300, peakDb: 6 },
-    { id: "helium",     name: "Гелий",               pitchSt: 11.0, hp: 260, peakHz: 3600, peakDb: 4 },
-    { id: "giant",      name: "Гигант",              pitchSt: -9.0, lp: 1100, lowBoostDb: 9, delayMs: 180, feedback: 0.30, wet: 0.28 },
-    { id: "phone",      name: "Телефон",             pitchSt: 0,    hp: 380, lp: 2650, peakHz: 1400, peakDb: 6, drive: 0.18 },
-    { id: "walkie",     name: "Рация",               pitchSt: 0,    hp: 620, lp: 2350, peakHz: 1550, peakDb: 8, drive: 0.45, noiseLevel: 0.008 },
-    { id: "megaphone",  name: "Мегафон",             pitchSt: 0,    hp: 500, lp: 3100, peakHz: 1650, peakDb: 11, drive: 0.52 },
-    { id: "cave",       name: "Пещера",              pitchSt: 0,    lp: 2100, delayMs: 310, feedback: 0.58, wet: 0.65, slapMs: 95 },
-    { id: "space",      name: "Космос",              pitchSt: 0.5,  delayMs: 280, feedback: 0.56, wet: 0.62, lfoHz: 0.45, lfoDepth: 550, lp: 2800 },
-    { id: "stadium",    name: "Стадион",             pitchSt: 0,    hp: 180, lp: 3200, delayMs: 430, feedback: 0.52, wet: 0.65, slapMs: 125 },
-    { id: "bassboost",  name: "Бас-буст",            pitchSt: 0,    lowBoostDb: 14, drive: 0.22 },
-    { id: "underwater", name: "Под водой",           pitchSt: -1.5, lp: 400, lpQ: 3.4, lfoHz: 1.8, lfoDepth: 220 },
-    { id: "radio1940",  name: "Радио 1940-х",        pitchSt: 0,    hp: 520, lp: 1950, peakHz: 1200, peakDb: 7, drive: 0.36, noiseLevel: 0.012 },
-    { id: "cyborg",     name: "Киборг",              pitchSt: -2.0, ringHz: 96, combMs: 18, combFb: 0.62, drive: 0.25 },
-    { id: "alien",      name: "Пришелец",            pitchSt: 3.5,  tremHz: 18, combMs: 24, combFb: 0.52, ringHz: 42 },
-    { id: "ghost",      name: "Призрак / Хоррор",    pitchSt: -4.2, hp: 160, lp: 2200, delayMs: 350, feedback: 0.60, wet: 0.68, tremHz: 7 }
+    { id: "echo",       name: "Эхо",                 pitchSt: 0,    delayMs: 240, feedback: 0.48, wet: 0.65, slapMs: 110 },
+    { id: "muffled",    name: "Глухой (Из-за стены)", pitchSt: 0,   lp: 380, lpQ: 1.3, lowBoostDb: 7, wallResHz: 120 },
+    { id: "robot",      name: "Роботизированный",    pitchSt: 0,    ringHz: 74, ringWet: 0.92, combMs: 11, combFb: 0.62, bits: 6, crushHold: 3 },
+    { id: "demon",      name: "Демонический",        pitchSt: -5.5, subPitchSt: -11.0, subMix: 0.55, lp: 1550, lowBoostDb: 9, drive: 0.36, reverbSec: 1.4, reverbDecay: 2.8, reverbWet: 0.38 },
+    { id: "female",     name: "Женский",             pitchSt: 4.8,  hp: 165, peakHz: 2950, peakDb: 6.5 },
+    { id: "child",      name: "Детский",             pitchSt: 7.8,  hp: 225, peakHz: 3450, peakDb: 7.0 },
+    { id: "helium",     name: "Гелий",               pitchSt: 11.5, hp: 280, peakHz: 3750, peakDb: 5.5 },
+    { id: "giant",      name: "Гигант",              pitchSt: -8.5, lp: 980, lowBoostDb: 11, drive: 0.16, delayMs: 170, feedback: 0.28, wet: 0.28, reverbSec: 1.6, reverbDecay: 2.5, reverbWet: 0.34 },
+    { id: "phone",      name: "Телефон",             pitchSt: 0,    hp: 420, lp: 2400, peakHz: 1450, peakDb: 8, drive: 0.28, bits: 7, crushHold: 4 },
+    { id: "walkie",     name: "Рация",               pitchSt: 0,    hp: 650, lp: 2250, peakHz: 1600, peakDb: 9, drive: 0.52, bits: 6, crushHold: 5, noiseLevel: 0.012 },
+    { id: "megaphone",  name: "Мегафон",             pitchSt: 0,    hp: 520, lp: 3150, peakHz: 1750, peakDb: 12, drive: 0.60, reverbSec: 0.7, reverbDecay: 3.6, reverbWet: 0.25 },
+    { id: "cave",       name: "Пещера",              pitchSt: 0,    lp: 2100, delayMs: 290, feedback: 0.54, wet: 0.52, slapMs: 95, reverbSec: 2.6, reverbDecay: 2.1, reverbWet: 0.72 },
+    { id: "space",      name: "Космос",              pitchSt: 0.5,  subPitchSt: 12.0, subMix: 0.32, delayMs: 280, feedback: 0.56, wet: 0.55, lfoHz: 0.38, lfoDepth: 650, lp: 2900, reverbSec: 3.1, reverbDecay: 1.9, reverbWet: 0.68 },
+    { id: "stadium",    name: "Стадион",             pitchSt: 0,    hp: 210, lp: 3100, delayMs: 410, feedback: 0.48, wet: 0.58, slapMs: 135, reverbSec: 2.3, reverbDecay: 2.2, reverbWet: 0.62 },
+    { id: "bassboost",  name: "Бас-буст",            pitchSt: 0,    lowBoostDb: 18, drive: 0.32 },
+    { id: "underwater", name: "Под водой",           pitchSt: -1.8, lp: 360, lpQ: 4.2, lfoHz: 2.1, lfoDepth: 230, combMs: 22, combFb: 0.45 },
+    { id: "radio1940",  name: "Радио 1940-х",        pitchSt: 0,    hp: 560, lp: 1850, peakHz: 1180, peakDb: 8.5, drive: 0.42, bits: 6, crushHold: 6, noiseLevel: 0.016 },
+    { id: "cyborg",     name: "Киборг",              pitchSt: -2.5, ringHz: 92, ringWet: 0.88, combMs: 16, combFb: 0.68, drive: 0.32 },
+    { id: "alien",      name: "Пришелец",            pitchSt: 3.8,  tremHz: 16, combMs: 24, combFb: 0.56, ringHz: 46, ringWet: 0.72, reverbSec: 1.2, reverbDecay: 2.8, reverbWet: 0.32 },
+    { id: "ghost",      name: "Призрак / Хоррор",    pitchSt: -3.5, subPitchSt: 3.0, subMix: 0.42, hp: 170, lp: 2200, delayMs: 340, feedback: 0.56, wet: 0.52, tremHz: 6.5, reverbSec: 2.8, reverbDecay: 1.9, reverbWet: 0.65 }
   ];
 
+  const PROFILES = ["standard", "voice_isolation", "studio", "always_on"];
+
   function makeDistortionCurve(amount) {
-    const k = Math.max(0, amount) * 120;
+    const k = Math.max(0, amount) * 140;
     const n = 2048;
     const curve = new Float32Array(n);
     const deg = Math.PI / 180;
@@ -39,42 +41,93 @@
     return curve;
   }
 
-  function compactAudioSdp(sdp) {
+  function compactAudioSdp(sdp, bitrateKbps = 96, studioMode = false) {
     const lines = String(sdp || "").split(/\r?\n/).filter(Boolean);
     const out = [];
     for (let line of lines) {
       if (line.startsWith("a=extmap:")) continue;
       if (line.startsWith("a=msid-semantic:")) continue;
       if (line.startsWith("a=fmtp:111 ")) {
-        if (!line.includes("maxaveragebitrate=")) line += ";maxaveragebitrate=64000";
+        if (!line.includes("maxaveragebitrate=")) line += `;maxaveragebitrate=${bitrateKbps * 1000}`;
+        if (studioMode && !line.includes("usedtx=")) line += ";usedtx=0";
       }
       out.push(line);
     }
     return out.join("\r\n") + "\r\n";
   }
 
-  // Dual-head Hann-windowed granular pitch shifter state (works smoothly at 48kHz)
+  function createReverbImpulse(ctx, durSec = 1.8, decay = 2.4, lpHz = 3200) {
+    const sr = ctx.sampleRate || 48000;
+    const len = Math.max(2048, Math.floor(sr * durSec));
+    const buf = ctx.createBuffer(2, len, sr);
+    const lpfAlpha = Math.min(0.95, Math.max(0.05, (2 * Math.PI * lpHz) / (sr + 2 * Math.PI * lpHz)));
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      let prev = 0;
+      for (let i = 0; i < len; i++) {
+        const env = Math.pow(1 - i / len, decay);
+        const white = Math.random() * 2 - 1;
+        prev = prev + lpfAlpha * (white - prev);
+        data[i] = prev * env;
+      }
+    }
+    return buf;
+  }
+
+  function createBitcrusher(ctx, bits = 7, crushHold = 4) {
+    const node = ctx.createScriptProcessor(1024, 1, 1);
+    const step = Math.pow(0.5, Math.max(3, Math.min(12, bits)));
+    let hold = 0;
+    let held = 0;
+    node.onaudioprocess = (ev) => {
+      const inp = ev.inputBuffer.getChannelData(0);
+      const out = ev.outputBuffer.getChannelData(0);
+      for (let i = 0; i < inp.length; i++) {
+        if (hold <= 0) {
+          held = Math.round(inp[i] / step) * step;
+          hold = crushHold;
+        }
+        hold--;
+        out[i] = held;
+      }
+    };
+    return node;
+  }
+
+  // Hermite cubic interpolation helper
+  function readHermite(ring, bufSize, idx) {
+    const base = Math.floor(idx);
+    const t = idx - base;
+    const wrap = (k) => {
+      let m = k % bufSize;
+      return m < 0 ? m + bufSize : m;
+    };
+    const xm1 = ring[wrap(base - 1)];
+    const x0 = ring[wrap(base)];
+    const x1 = ring[wrap(base + 1)];
+    const x2 = ring[wrap(base + 2)];
+    const c = (x1 - xm1) * 0.5;
+    const v = x0 - x1;
+    const w = c + v;
+    const a = w + v + (x2 - x0) * 0.5;
+    const bNeg = w + a;
+    return (((a * t) - bNeg) * t + c) * t + x0;
+  }
+
+  // Dual-head Hann-windowed granular pitch shifter with Hermite interpolation
   function createPitchShifter(ctx, pitchSemitones) {
-    const bufSize = 8192;
+    const bufSize = 16384;
     const ring = new Float32Array(bufSize);
     let writeIdx = 0;
     let phase = 0;
-    const grainLen = 2048;
+    const grainLen = pitchSemitones < 0 ? 3072 : 1600;
     const ratio = Math.pow(2, pitchSemitones / 12);
     const node = ctx.createScriptProcessor(1024, 1, 1);
-
-    const readLinear = (idx) => {
-      let i0 = Math.floor(idx) % bufSize;
-      if (i0 < 0) i0 += bufSize;
-      const i1 = (i0 + 1) % bufSize;
-      const frac = idx - Math.floor(idx);
-      return ring[i0] * (1 - frac) + ring[i1] * frac;
-    };
 
     node.onaudioprocess = (ev) => {
       const inp = ev.inputBuffer.getChannelData(0);
       const out = ev.outputBuffer.getChannelData(0);
-      const speed = 1 - ratio; // Delay drift per sample
+      const speed = 1 - ratio;
       for (let i = 0; i < inp.length; i++) {
         ring[writeIdx] = inp[i];
         phase += speed / grainLen;
@@ -85,8 +138,8 @@
         const pB = (phase + 0.5) % 1;
         const dA = pA * grainLen;
         const dB = pB * grainLen;
-        const sA = readLinear(writeIdx - dA);
-        const sB = readLinear(writeIdx - dB);
+        const sA = readHermite(ring, bufSize, writeIdx - dA);
+        const sB = readHermite(ring, bufSize, writeIdx - dB);
         const wA = 0.5 * (1 - Math.cos(2 * Math.PI * pA));
         const wB = 0.5 * (1 - Math.cos(2 * Math.PI * pB));
         out[i] = sA * wA + sB * wB;
@@ -97,10 +150,405 @@
     return node;
   }
 
+  const PITCH_WORKLET_CODE = `
+class KimerraPitchProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [{ name: "pitch", defaultValue: 0, minValue: -24, maxValue: 24, automationRate: "k-rate" }];
+  }
+  constructor() {
+    super();
+    this.bufSize = 16384;
+    this.ring = new Float32Array(this.bufSize);
+    this.w = 0;
+    this.ph = 0;
+  }
+  readH(idx) {
+    const b = Math.floor(idx), t = idx - b, n = this.bufSize;
+    const g = (k) => { let m = k % n; return this.ring[m < 0 ? m + n : m]; };
+    const xm1 = g(b - 1), x0 = g(b), x1 = g(b + 1), x2 = g(b + 2);
+    const c = (x1 - xm1) * 0.5, v = x0 - x1, w = c + v, a = w + v + (x2 - x0) * 0.5;
+    return (((a * t) - (w + a)) * t + c) * t + x0;
+  }
+  process(inputs, outputs, params) {
+    const inp = inputs[0] && inputs[0][0];
+    const out = outputs[0] && outputs[0][0];
+    if (!inp || !out) return true;
+    const st = params.pitch[0] || 0;
+    const ratio = Math.pow(2, st / 12);
+    const grain = st < 0 ? 3072 : 1600;
+    const speed = 1 - ratio;
+    for (let i = 0; i < inp.length; i++) {
+      this.ring[this.w] = inp[i];
+      this.ph += speed / grain;
+      if (this.ph >= 1) this.ph -= 1;
+      if (this.ph < 0) this.ph += 1;
+      const pA = this.ph, pB = (this.ph + 0.5) % 1;
+      const sA = this.readH(this.w - pA * grain);
+      const sB = this.readH(this.w - pB * grain);
+      const wA = 0.5 * (1 - Math.cos(6.28318530718 * pA));
+      const wB = 0.5 * (1 - Math.cos(6.28318530718 * pB));
+      out[i] = sA * wA + sB * wB;
+      this.w = (this.w + 1) % this.bufSize;
+    }
+    return true;
+  }
+}
+registerProcessor("kimerra-pitch", KimerraPitchProcessor);
+`;
+
+  async function buildPitchNode(ctx, pitchSemitones) {
+    if (ctx.audioWorklet && typeof AudioWorkletNode === "function" && typeof Blob === "function") {
+      try {
+        if (!ctx.__kimerraWorkletReady) {
+          const blob = new Blob([PITCH_WORKLET_CODE], { type: "application/javascript" });
+          const url = URL.createObjectURL(blob);
+          await ctx.audioWorklet.addModule(url);
+          URL.revokeObjectURL(url);
+          ctx.__kimerraWorkletReady = true;
+        }
+        const aw = new AudioWorkletNode(ctx, "kimerra-pitch", { parameterData: { pitch: pitchSemitones } });
+        return aw;
+      } catch {}
+    }
+    return createPitchShifter(ctx, pitchSemitones);
+  }
+
+  async function applyProfileChain(ctx, tail, prof, vadThreshold, fxNodes, timers) {
+    if (prof === "voice_isolation") {
+      // 2x cascaded 115 Hz HPF + 7.2 kHz LPF + +3.5 dB presence + smooth Noise Gate
+      const hp1 = ctx.createBiquadFilter();
+      hp1.type = "highpass";
+      hp1.frequency.value = 115;
+      const hp2 = ctx.createBiquadFilter();
+      hp2.type = "highpass";
+      hp2.frequency.value = 115;
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 7200;
+      const pres = ctx.createBiquadFilter();
+      pres.type = "peaking";
+      pres.frequency.value = 2800;
+      pres.Q.value = 1.2;
+      pres.gain.value = 3.5;
+
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -20;
+      comp.ratio.value = 4;
+
+      tail.connect(hp1);
+      hp1.connect(hp2);
+      hp2.connect(lp);
+      lp.connect(pres);
+      pres.connect(comp);
+      fxNodes.push(hp1, hp2, lp, pres, comp);
+      tail = comp;
+
+      // LiveNoiseGate only if AnalyserNode can inspect live input (skip static ramp during OfflineAudioContext)
+      if (timers) {
+        const an = ctx.createAnalyser();
+        an.fftSize = 256;
+        const gateGain = ctx.createGain();
+        gateGain.gain.value = 0.004; // -48 dB idle floor
+        tail.connect(an);
+        tail.connect(gateGain);
+        fxNodes.push(an, gateGain);
+        const buf = new Float32Array(an.fftSize);
+        let holdUntil = 0;
+        let isOpen = false;
+        const getThr = () => Math.max(0.006, ((typeof vadThreshold === "function" ? vadThreshold() : vadThreshold) || 22) / 350);
+        const tid = setInterval(() => {
+          if (!ctx || ctx.state === "closed") return;
+          an.getFloatTimeDomainData(buf);
+          let sumSq = 0;
+          for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
+          const rms = Math.sqrt(sumSq / buf.length);
+          const nowMs = Date.now();
+          const now = ctx.currentTime;
+          if (rms >= getThr()) {
+            holdUntil = nowMs + 220;
+            if (!isOpen) {
+              isOpen = true;
+              gateGain.gain.cancelScheduledValues(now);
+              gateGain.gain.setTargetAtTime(1.0, now, 0.006); // fast 12ms attack
+            }
+          } else if (isOpen && nowMs > holdUntil) {
+            isOpen = false;
+            gateGain.gain.cancelScheduledValues(now);
+            gateGain.gain.setTargetAtTime(0.004, now, 0.06); // smooth ~180ms release
+          }
+        }, 25);
+        timers.push(tid);
+        tail = gateGain;
+      }
+      return tail;
+    }
+
+    if (prof === "studio") {
+      // Gentle 65 Hz HPF + warm chest +4.5 dB @ 140 Hz + cut mud -2.5 dB @ 380 Hz + air +4.0 dB @ 6.5 kHz + studio compressor +3 dB makeup
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.value = 65;
+      const warm = ctx.createBiquadFilter();
+      warm.type = "peaking";
+      warm.frequency.value = 140;
+      warm.Q.value = 1.0;
+      warm.gain.value = 4.5;
+      const mud = ctx.createBiquadFilter();
+      mud.type = "peaking";
+      mud.frequency.value = 380;
+      mud.Q.value = 1.3;
+      mud.gain.value = -2.5;
+      const air = ctx.createBiquadFilter();
+      air.type = "highshelf";
+      air.frequency.value = 6500;
+      air.gain.value = 4.0;
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -18;
+      comp.ratio.value = 3.5;
+      comp.attack.value = 0.004;
+      comp.release.value = 0.14;
+      const makeup = ctx.createGain();
+      makeup.gain.value = 1.41; // +3 dB studio presence
+
+      tail.connect(hp);
+      hp.connect(warm);
+      warm.connect(mud);
+      mud.connect(air);
+      air.connect(comp);
+      comp.connect(makeup);
+      fxNodes.push(hp, warm, mud, air, comp, makeup);
+      return makeup;
+    }
+
+    if (prof === "always_on") {
+      // Transparent compressor keeping start of words unclipped
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.ratio.value = 2.5;
+      tail.connect(comp);
+      fxNodes.push(comp);
+      return comp;
+    }
+
+    // "standard"
+    return tail;
+  }
+
+  async function applyEffectChain(ctx, tail, eff, fxNodes, pitchBuilderFn) {
+    if (!eff || eff.id === "none") return tail;
+
+    // 1. Primary pitch + optional dual-voice layer
+    if (eff.pitchSt && Math.abs(eff.pitchSt) > 0.05) {
+      if (eff.subPitchSt && Math.abs(eff.subPitchSt) > 0.05) {
+        const sumPitch = ctx.createGain();
+        const pMain = await pitchBuilderFn(ctx, eff.pitchSt);
+        const pSub = await pitchBuilderFn(ctx, eff.subPitchSt);
+        const subGain = ctx.createGain();
+        subGain.gain.value = eff.subMix || 0.45;
+        tail.connect(pMain);
+        tail.connect(pSub);
+        pMain.connect(sumPitch);
+        pSub.connect(subGain);
+        subGain.connect(sumPitch);
+        fxNodes.push(sumPitch, pMain, pSub, subGain);
+        tail = sumPitch;
+      } else {
+        const ps = await pitchBuilderFn(ctx, eff.pitchSt);
+        tail.connect(ps);
+        fxNodes.push(ps);
+        tail = ps;
+      }
+    }
+
+    // 2. EQ / Filters / Wall resonance
+    if (eff.hp) {
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.value = eff.hp;
+      tail.connect(hp);
+      fxNodes.push(hp);
+      tail = hp;
+    }
+    if (eff.wallResHz) {
+      const wr = ctx.createBiquadFilter();
+      wr.type = "peaking";
+      wr.frequency.value = eff.wallResHz;
+      wr.Q.value = 2.5;
+      wr.gain.value = 9;
+      tail.connect(wr);
+      fxNodes.push(wr);
+      tail = wr;
+    }
+    if (eff.lowBoostDb) {
+      const ls = ctx.createBiquadFilter();
+      ls.type = "lowshelf";
+      ls.frequency.value = 125;
+      ls.gain.value = eff.lowBoostDb;
+      tail.connect(ls);
+      fxNodes.push(ls);
+      tail = ls;
+    }
+    if (eff.lp) {
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = eff.lp;
+      lp.Q.value = eff.lpQ || 0.9;
+      if (eff.lfoHz && eff.lfoDepth) {
+        const lfo = ctx.createOscillator();
+        const lfoG = ctx.createGain();
+        lfo.frequency.value = eff.lfoHz;
+        lfoG.gain.value = eff.lfoDepth;
+        lfo.connect(lfoG);
+        lfoG.connect(lp.frequency);
+        lfo.start();
+        fxNodes.push(lfo, lfoG);
+      }
+      tail.connect(lp);
+      fxNodes.push(lp);
+      tail = lp;
+    }
+    if (eff.peakHz && eff.peakDb) {
+      const pk = ctx.createBiquadFilter();
+      pk.type = "peaking";
+      pk.frequency.value = eff.peakHz;
+      pk.Q.value = 1.4;
+      pk.gain.value = eff.peakDb;
+      tail.connect(pk);
+      fxNodes.push(pk);
+      tail = pk;
+    }
+
+    // 3. Bitcrusher (Robot / Phone / Walkie / Radio 1940s)
+    if (eff.bits) {
+      const bc = createBitcrusher(ctx, eff.bits, eff.crushHold || 4);
+      tail.connect(bc);
+      fxNodes.push(bc);
+      tail = bc;
+    }
+
+    // 4. Drive / Saturation
+    if (eff.drive) {
+      const ws = ctx.createWaveShaper();
+      ws.curve = makeDistortionCurve(eff.drive);
+      ws.oversample = "2x";
+      tail.connect(ws);
+      fxNodes.push(ws);
+      tail = ws;
+    }
+
+    // 5. Ring modulation / Tremolo (100% configurable carrier wet blend)
+    if (eff.ringHz || eff.tremHz) {
+      const dryWetMix = ctx.createGain();
+      const ringWet = typeof eff.ringWet === "number" ? eff.ringWet : 0.75;
+      const dryG = ctx.createGain();
+      dryG.gain.value = Math.max(0, 1 - ringWet);
+      const modGain = ctx.createGain();
+      modGain.gain.value = 0.0;
+      const osc = ctx.createOscillator();
+      osc.type = eff.ringHz ? "sine" : "triangle";
+      osc.frequency.value = eff.ringHz || eff.tremHz;
+      const depth = ctx.createGain();
+      depth.gain.value = ringWet;
+      osc.connect(depth);
+      depth.connect(modGain.gain);
+      osc.start();
+      tail.connect(dryG);
+      tail.connect(modGain);
+      dryG.connect(dryWetMix);
+      modGain.connect(dryWetMix);
+      fxNodes.push(dryWetMix, dryG, modGain, osc, depth);
+      tail = dryWetMix;
+    }
+
+    // 6. Comb metallic delay
+    if (eff.combMs) {
+      const mix = ctx.createGain();
+      const dl = ctx.createDelay(0.2);
+      dl.delayTime.value = eff.combMs / 1000;
+      const fb = ctx.createGain();
+      fb.gain.value = eff.combFb || 0.5;
+      tail.connect(mix);
+      tail.connect(dl);
+      dl.connect(fb);
+      fb.connect(dl);
+      dl.connect(mix);
+      fxNodes.push(mix, dl, fb);
+      tail = mix;
+    }
+
+    // 7. Echo / Slapback delay network
+    if (eff.delayMs) {
+      const sum = ctx.createGain();
+      const dl = ctx.createDelay(1.0);
+      dl.delayTime.value = eff.delayMs / 1000;
+      const fb = ctx.createGain();
+      fb.gain.value = eff.feedback || 0.4;
+      const wet = ctx.createGain();
+      wet.gain.value = eff.wet || 0.5;
+      tail.connect(sum);
+      tail.connect(dl);
+      dl.connect(fb);
+      fb.connect(dl);
+      dl.connect(wet);
+      wet.connect(sum);
+      if (eff.slapMs) {
+        const sl = ctx.createDelay(0.5);
+        sl.delayTime.value = eff.slapMs / 1000;
+        const sw = ctx.createGain();
+        sw.gain.value = 0.42;
+        tail.connect(sl);
+        sl.connect(sw);
+        sw.connect(sum);
+        fxNodes.push(sl, sw);
+      }
+      fxNodes.push(sum, dl, fb, wet);
+      tail = sum;
+    }
+
+    // 8. Convolution Reverb (Cave / Stadium / Space / Demon / Giant / Ghost)
+    if (eff.reverbSec) {
+      const revSum = ctx.createGain();
+      const dryG = ctx.createGain();
+      dryG.gain.value = Math.max(0.35, 1 - (eff.reverbWet || 0.4) * 0.5);
+      const conv = ctx.createConvolver();
+      conv.buffer = createReverbImpulse(ctx, eff.reverbSec, eff.reverbDecay || 2.3, eff.lp || 3600);
+      const wetG = ctx.createGain();
+      wetG.gain.value = eff.reverbWet || 0.5;
+      tail.connect(dryG);
+      tail.connect(conv);
+      conv.connect(wetG);
+      dryG.connect(revSum);
+      wetG.connect(revSum);
+      fxNodes.push(revSum, dryG, conv, wetG);
+      tail = revSum;
+    }
+
+    // 9. Static radio hiss
+    if (eff.noiseLevel) {
+      const sum = ctx.createGain();
+      const nb = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+      const ch = nb.getChannelData(0);
+      for (let i = 0; i < ch.length; i++) ch[i] = (Math.random() * 2 - 1) * eff.noiseLevel;
+      const nSrc = ctx.createBufferSource();
+      nSrc.buffer = nb;
+      nSrc.loop = true;
+      nSrc.start();
+      tail.connect(sum);
+      nSrc.connect(sum);
+      fxNodes.push(sum, nSrc);
+      tail = sum;
+    }
+
+    return tail;
+  }
+
   class VoiceFxManager {
     constructor() {
       this.effectId = localStorage.getItem("tc_vfx_id") || "none";
       if (!EFFECTS.some((e) => e.id === this.effectId)) this.effectId = "none";
+      this.profile = "standard";
+      this.vadThreshold = 22;
+      this.inputDeviceId = "";
       this.selfMonitor = false;
       this.active = false;
       this.ctx = null;
@@ -109,16 +557,16 @@
       this.monitorGain = null;
       this.outStream = null;
       this.fxNodes = [];
+      this._timers = [];
       this.vfxId = null;
 
       this._signalSender = null;
       this._chatId = null;
       this._roomId = null;
-      this._outPeers = new Map();   // targetGuid -> { pc, connected }
-      this._inPeers = new Map();    // senderGuid -> { pc, gain, audioEl, stream }
+      this._outPeers = new Map();
+      this._inPeers = new Map(); // senderGuid -> { pc, audioEl, audioCtx, srcNode, gainNode, compNode }
       this._sentOffersTo = new Set();
       this._micGainValue = 1.0;
-      this._vfxMuteApplied = false;
     }
 
     getEffectsList() {
@@ -129,13 +577,21 @@
       return EFFECTS.find((e) => e.id === id) || EFFECTS[0];
     }
 
+    getProfilesList() {
+      return PROFILES;
+    }
+
+    needsWebRtcRelay() {
+      return this.effectId !== "none" || this.profile === "voice_isolation" || this.profile === "studio";
+    }
+
     setSignalSender(fn) {
       this._signalSender = fn;
     }
 
     getIceConfig() {
-      if (NS.HdRtc && typeof NS.HdRtc.getIceConfig === "function") {
-        return NS.HdRtc.getIceConfig();
+      if (NS.HdRtc && typeof NS.HdRtc._getIceConfig === "function") {
+        return NS.HdRtc._getIceConfig();
       }
       return {
         iceServers: [
@@ -145,8 +601,38 @@
       };
     }
 
+    setInputDeviceId(devId) {
+      this.inputDeviceId = devId || "";
+      if (this.active) {
+        this._ensureGraph().catch(() => {});
+      }
+    }
+
+    setVadThreshold(pct) {
+      this.vadThreshold = Math.max(0, Math.min(100, Number(pct) ?? 22));
+    }
+
+    async setProfile(profileId, opts = {}) {
+      this.profile = PROFILES.includes(profileId) ? profileId : "standard";
+      const needGraph = this.needsWebRtcRelay() || this.selfMonitor;
+      if (!needGraph) {
+        this._teardownGraph();
+        this._closeOutgoingPeers();
+        return false;
+      }
+      await this._ensureGraph();
+      if (opts.inRoom && opts.canTransmit) {
+        await this.syncRoomState(opts.chatId, opts.roomId, opts.peerGuids || [], true);
+      } else if (opts.inRoom && !opts.canTransmit) {
+        this._closeOutgoingPeers();
+      }
+      return true;
+    }
+
     _teardownGraph() {
       this.active = false;
+      for (const tid of this._timers) clearInterval(tid);
+      this._timers = [];
       for (const n of this.fxNodes) {
         try { if (typeof n.stop === "function") n.stop(); } catch {}
         try { n.disconnect(); } catch {}
@@ -165,9 +651,32 @@
       }
     }
 
+    async _resolveMicConstraint() {
+      const isStudio = this.profile === "studio";
+      const isIso = this.profile === "voice_isolation";
+      const baseAudio = {
+        echoCancellation: !isStudio,
+        noiseSuppression: isIso || (this.profile === "standard"),
+        autoGainControl: !isStudio,
+        channelCount: 1,
+        sampleRate: 48000
+      };
+      if (this.inputDeviceId && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+        try {
+          const devs = await navigator.mediaDevices.enumerateDevices();
+          const audioIns = devs.filter((d) => d.kind === "audioinput" && d.deviceId);
+          const exact = audioIns.find((d) => d.deviceId === this.inputDeviceId);
+          if (exact) {
+            baseAudio.deviceId = { exact: exact.deviceId };
+          }
+        } catch {}
+      }
+      return { audio: baseAudio };
+    }
+
     async _ensureGraph() {
       const eff = this.getEffectMeta(this.effectId);
-      const needGraph = (eff.id !== "none") || this.selfMonitor;
+      const needGraph = this.needsWebRtcRelay() || this.selfMonitor;
       if (!needGraph) {
         this._teardownGraph();
         return null;
@@ -178,10 +687,17 @@
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      });
-      const ctx = new AC({ sampleRate: 48000 });
+      const constraints = await this._resolveMicConstraint();
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch {
+        // Retry without strict deviceId constraint
+        delete constraints.audio.deviceId;
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+      }
+
+      const ctx = new AC({ sampleRate: 48000, latencyHint: "interactive" });
       if (ctx.state === "suspended") await ctx.resume().catch(() => {});
 
       const src = ctx.createMediaStreamSource(stream);
@@ -192,155 +708,13 @@
       this.ctx = ctx;
       this.micStream = stream;
       this.fxNodes = [src, inGain];
-      let tail = inGain;
 
-      // 1. Granular pitch shift if requested
-      if (eff.pitchSt && Math.abs(eff.pitchSt) > 0.05) {
-        const ps = createPitchShifter(ctx, eff.pitchSt);
-        tail.connect(ps);
-        this.fxNodes.push(ps);
-        tail = ps;
-      }
+      let tail = await applyProfileChain(ctx, inGain, this.profile, () => this.vadThreshold, this.fxNodes, this._timers);
+      tail = await applyEffectChain(ctx, tail, eff, this.fxNodes, buildPitchNode);
 
-      // 2. EQ / Filters
-      if (eff.hp) {
-        const hp = ctx.createBiquadFilter();
-        hp.type = "highpass";
-        hp.frequency.value = eff.hp;
-        tail.connect(hp);
-        this.fxNodes.push(hp);
-        tail = hp;
-      }
-      if (eff.lowBoostDb) {
-        const ls = ctx.createBiquadFilter();
-        ls.type = "lowshelf";
-        ls.frequency.value = 150;
-        ls.gain.value = eff.lowBoostDb;
-        tail.connect(ls);
-        this.fxNodes.push(ls);
-        tail = ls;
-      }
-      if (eff.lp) {
-        const lp = ctx.createBiquadFilter();
-        lp.type = "lowpass";
-        lp.frequency.value = eff.lp;
-        lp.Q.value = eff.lpQ || 0.8;
-        if (eff.lfoHz && eff.lfoDepth) {
-          const lfo = ctx.createOscillator();
-          const lfoG = ctx.createGain();
-          lfo.frequency.value = eff.lfoHz;
-          lfoG.gain.value = eff.lfoDepth;
-          lfo.connect(lfoG);
-          lfoG.connect(lp.frequency);
-          lfo.start();
-          this.fxNodes.push(lfo, lfoG);
-        }
-        tail.connect(lp);
-        this.fxNodes.push(lp);
-        tail = lp;
-      }
-      if (eff.peakHz && eff.peakDb) {
-        const pk = ctx.createBiquadFilter();
-        pk.type = "peaking";
-        pk.frequency.value = eff.peakHz;
-        pk.Q.value = 1.4;
-        pk.gain.value = eff.peakDb;
-        tail.connect(pk);
-        this.fxNodes.push(pk);
-        tail = pk;
-      }
-
-      // 3. Drive / Saturation
-      if (eff.drive) {
-        const ws = ctx.createWaveShaper();
-        ws.curve = makeDistortionCurve(eff.drive);
-        ws.oversample = "2x";
-        tail.connect(ws);
-        this.fxNodes.push(ws);
-        tail = ws;
-      }
-
-      // 4. Ring modulation / Tremolo
-      if (eff.ringHz || eff.tremHz) {
-        const modGain = ctx.createGain();
-        modGain.gain.value = 0.55;
-        const osc = ctx.createOscillator();
-        osc.type = eff.ringHz ? "sine" : "triangle";
-        osc.frequency.value = eff.ringHz || eff.tremHz;
-        const depth = ctx.createGain();
-        depth.gain.value = eff.ringHz ? 0.55 : 0.35;
-        osc.connect(depth);
-        depth.connect(modGain.gain);
-        osc.start();
-        tail.connect(modGain);
-        this.fxNodes.push(modGain, osc, depth);
-        tail = modGain;
-      }
-
-      // 5. Comb metallic delay (Robot / Cyborg / Alien)
-      if (eff.combMs) {
-        const mix = ctx.createGain();
-        const dl = ctx.createDelay(0.2);
-        dl.delayTime.value = eff.combMs / 1000;
-        const fb = ctx.createGain();
-        fb.gain.value = eff.combFb || 0.5;
-        tail.connect(mix);
-        tail.connect(dl);
-        dl.connect(fb);
-        fb.connect(dl);
-        dl.connect(mix);
-        this.fxNodes.push(mix, dl, fb);
-        tail = mix;
-      }
-
-      // 6. Echo / Cave / Stadium delay network
-      if (eff.delayMs) {
-        const sum = ctx.createGain();
-        const dl = ctx.createDelay(1.0);
-        dl.delayTime.value = eff.delayMs / 1000;
-        const fb = ctx.createGain();
-        fb.gain.value = eff.feedback || 0.4;
-        const wet = ctx.createGain();
-        wet.gain.value = eff.wet || 0.5;
-        tail.connect(sum);
-        tail.connect(dl);
-        dl.connect(fb);
-        fb.connect(dl);
-        dl.connect(wet);
-        wet.connect(sum);
-        if (eff.slapMs) {
-          const sl = ctx.createDelay(0.5);
-          sl.delayTime.value = eff.slapMs / 1000;
-          const sw = ctx.createGain();
-          sw.gain.value = 0.38;
-          tail.connect(sl);
-          sl.connect(sw);
-          sw.connect(sum);
-          this.fxNodes.push(sl, sw);
-        }
-        this.fxNodes.push(sum, dl, fb, wet);
-        tail = sum;
-      }
-
-      // 7. Walkie / Radio static subtle noise bed
-      if (eff.noiseLevel) {
-        const sum = ctx.createGain();
-        const nb = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
-        const ch = nb.getChannelData(0);
-        for (let i = 0; i < ch.length; i++) ch[i] = (Math.random() * 2 - 1) * eff.noiseLevel;
-        const nSrc = ctx.createBufferSource();
-        nSrc.buffer = nb;
-        nSrc.loop = true;
-        nSrc.start();
-        tail.connect(sum);
-        nSrc.connect(sum);
-        this.fxNodes.push(sum, nSrc);
-        tail = sum;
-      }
-
-      // 8. Safety limiter + output destination
+      // Final broadcast safety limiter
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -10;
+      comp.threshold.value = -8;
       comp.ratio.value = 6;
       tail.connect(comp);
 
@@ -348,7 +722,7 @@
       comp.connect(dest);
 
       const mon = ctx.createGain();
-      mon.gain.value = this.selfMonitor ? 0.9 : 0.0;
+      mon.gain.value = this.selfMonitor ? 0.95 : 0.0;
       comp.connect(mon);
       mon.connect(ctx.destination);
 
@@ -359,7 +733,6 @@
       this.active = true;
       this.vfxId = "vfx-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
 
-      // Replace track on any existing outgoing peer connections
       const newTrack = this.outStream.getAudioTracks()[0];
       if (newTrack) {
         for (const entry of this._outPeers.values()) {
@@ -371,7 +744,7 @@
     }
 
     setMicVolume(percent) {
-      this._micGainValue = Math.max(0, Math.min(2.0, (Number(percent) || 100) / 100));
+      this._micGainValue = Math.max(0, Math.min(2.0, (Number(percent) ?? 100) / 100));
       if (this.fxNodes[1] && this.ctx) {
         this.fxNodes[1].gain.setValueAtTime(this._micGainValue, this.ctx.currentTime);
       }
@@ -380,10 +753,10 @@
     async setSelfMonitor(enabled) {
       this.selfMonitor = !!enabled;
       if (this.monitorGain && this.ctx) {
-        this.monitorGain.gain.setValueAtTime(this.selfMonitor ? 0.9 : 0.0, this.ctx.currentTime);
+        this.monitorGain.gain.setValueAtTime(this.selfMonitor ? 0.95 : 0.0, this.ctx.currentTime);
         return;
       }
-      if (this.selfMonitor || this.effectId !== "none") {
+      if (this.selfMonitor || this.needsWebRtcRelay()) {
         await this._ensureGraph().catch(() => {});
       }
     }
@@ -393,7 +766,7 @@
       this.effectId = valid;
       localStorage.setItem("tc_vfx_id", valid);
 
-      if (valid === "none" && !this.selfMonitor) {
+      if (!this.needsWebRtcRelay() && !this.selfMonitor) {
         this._teardownGraph();
         this._closeOutgoingPeers();
         return false;
@@ -401,6 +774,8 @@
       await this._ensureGraph();
       if (opts.inRoom && opts.canTransmit) {
         await this.syncRoomState(opts.chatId, opts.roomId, opts.peerGuids || [], true);
+      } else if (opts.inRoom && !opts.canTransmit) {
+        this._closeOutgoingPeers();
       }
       return true;
     }
@@ -417,6 +792,10 @@
       const entry = this._inPeers.get(guid);
       if (!entry) return;
       try { entry.pc.close(); } catch {}
+      try { if (entry.srcNode) entry.srcNode.disconnect(); } catch {}
+      try { if (entry.gainNode) entry.gainNode.disconnect(); } catch {}
+      try { if (entry.compNode) entry.compNode.disconnect(); } catch {}
+      try { if (entry.audioCtx) entry.audioCtx.close(); } catch {}
       try { if (entry.audioEl) { entry.audioEl.srcObject = null; entry.audioEl.remove(); } } catch {}
       this._inPeers.delete(guid);
     }
@@ -431,10 +810,14 @@
 
     applyUserVolume(guid, volPercent, muted, globalDeafened) {
       const entry = this._inPeers.get(guid);
-      if (!entry || !entry.audioEl) return;
-      const v = (muted || globalDeafened) ? 0 : Math.max(0, Math.min(1, (volPercent || 100) / 100));
-      entry.audioEl.volume = v;
-      entry.audioEl.muted = (v === 0);
+      if (!entry) return;
+      const v02 = (muted || globalDeafened) ? 0 : Math.max(0, Math.min(2.0, (Number(volPercent) ?? 100) / 100));
+      if (entry.gainNode && entry.audioCtx) {
+        entry.gainNode.gain.setValueAtTime(v02, entry.audioCtx.currentTime);
+      } else if (entry.audioEl) {
+        entry.audioEl.volume = Math.min(1, v02);
+        entry.audioEl.muted = (v02 === 0);
+      }
     }
 
     async syncRoomState(chatId, roomId, remotePeerGuids = [], canTransmit = false) {
@@ -458,7 +841,7 @@
         if (!activeSet.has(g)) this._closeIncomingPeer(g);
       }
 
-      if (this.effectId === "none" || !canTransmit) {
+      if (!this.needsWebRtcRelay() || !canTransmit) {
         this._closeOutgoingPeers();
         return;
       }
@@ -494,6 +877,7 @@
         }
       };
 
+      const isStudio = this.profile === "studio";
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       if (this._signalSender) {
@@ -502,7 +886,7 @@
           t: "offer",
           id: this.vfxId,
           to: targetGuid,
-          sdp: compactAudioSdp(offer.sdp)
+          sdp: compactAudioSdp(offer.sdp, isStudio ? 128 : 96, isStudio)
         });
       }
     }
@@ -514,19 +898,41 @@
         const pc = new RTCPeerConnection(this.getIceConfig());
         const audioEl = document.createElement("audio");
         audioEl.autoplay = true;
+        audioEl.muted = true; // Keep muted here; WebAudio GainNode drives 0..200% amplification
         audioEl.style.display = "none";
         document.body.appendChild(audioEl);
-        const entry = { pc, audioEl, id: pkt.id };
+        const entry = { pc, audioEl, audioCtx: null, srcNode: null, gainNode: null, compNode: null, id: pkt.id };
         this._inPeers.set(fromGuid, entry);
 
         pc.ontrack = (ev) => {
           const st = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
           audioEl.srcObject = st;
+          audioEl.play().catch(() => {});
+
+          try {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (AC) {
+              const ctx = new AC();
+              if (ctx.state === "suspended") ctx.resume().catch(() => {});
+              const srcNode = ctx.createMediaStreamSource(st);
+              const gainNode = ctx.createGain();
+              const compNode = ctx.createDynamicsCompressor();
+              compNode.threshold.value = -3;
+              compNode.ratio.value = 10;
+              srcNode.connect(gainNode);
+              gainNode.connect(compNode);
+              compNode.connect(ctx.destination);
+              entry.audioCtx = ctx;
+              entry.srcNode = srcNode;
+              entry.gainNode = gainNode;
+              entry.compNode = compNode;
+            }
+          } catch {}
+
           if (NS.Sync) {
             const uv = NS.Sync.getUserVolume(fromGuid);
             this.applyUserVolume(fromGuid, uv.vol, uv.muted, NS.Sync.selfDeafened);
           }
-          audioEl.play().catch(() => {});
         };
         pc.onicecandidate = (e) => {
           if (e.candidate && this._signalSender) {
@@ -549,7 +955,7 @@
             t: "answer",
             id: pkt.id,
             to: fromGuid,
-            sdp: compactAudioSdp(ans.sdp)
+            sdp: compactAudioSdp(ans.sdp, 128, this.profile === "studio")
           });
         }
       } else if (pkt.t === "answer") {
@@ -570,99 +976,21 @@
       }
     }
 
-    // Offline DSP self-test (verifies every preset processes synthetic 48kHz voice without errors & produces distinct energy)
-    async testEffectDsp(effectId) {
+    // Offline DSP self-test (verifies every preset & voice profile renders distinct 48kHz audio cleanly)
+    async testEffectDsp(effectId, profileId = "standard") {
       const eff = this.getEffectMeta(effectId);
+      const prof = PROFILES.includes(profileId) ? profileId : "standard";
       const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
       if (!OC) return { ok: false, error: "OfflineAudioContext missing" };
       const sr = 48000;
-      const len = sr / 2; // 0.5 sec
+      const len = sr / 2;
       const oac = new OC(1, len, sr);
       const osc = oac.createOscillator();
       osc.type = "sawtooth";
       osc.frequency.value = 180;
-      let tail = osc;
-
-      if (eff.pitchSt && Math.abs(eff.pitchSt) > 0.05) {
-        const ps = createPitchShifter(oac, eff.pitchSt);
-        tail.connect(ps);
-        tail = ps;
-      }
-      if (eff.hp) {
-        const hp = oac.createBiquadFilter();
-        hp.type = "highpass";
-        hp.frequency.value = eff.hp;
-        tail.connect(hp);
-        tail = hp;
-      }
-      if (eff.lowBoostDb) {
-        const ls = oac.createBiquadFilter();
-        ls.type = "lowshelf";
-        ls.frequency.value = 150;
-        ls.gain.value = eff.lowBoostDb;
-        tail.connect(ls);
-        tail = ls;
-      }
-      if (eff.lp) {
-        const lp = oac.createBiquadFilter();
-        lp.type = "lowpass";
-        lp.frequency.value = eff.lp;
-        lp.Q.value = eff.lpQ || 0.8;
-        tail.connect(lp);
-        tail = lp;
-      }
-      if (eff.peakHz && eff.peakDb) {
-        const pk = oac.createBiquadFilter();
-        pk.type = "peaking";
-        pk.frequency.value = eff.peakHz;
-        pk.gain.value = eff.peakDb;
-        tail.connect(pk);
-        tail = pk;
-      }
-      if (eff.drive) {
-        const ws = oac.createWaveShaper();
-        ws.curve = makeDistortionCurve(eff.drive);
-        tail.connect(ws);
-        tail = ws;
-      }
-      if (eff.ringHz || eff.tremHz) {
-        const mg = oac.createGain();
-        mg.gain.value = 0.55;
-        const mo = oac.createOscillator();
-        mo.frequency.value = eff.ringHz || eff.tremHz;
-        const dp = oac.createGain();
-        dp.gain.value = eff.ringHz ? 0.55 : 0.35;
-        mo.connect(dp);
-        dp.connect(mg.gain);
-        mo.start();
-        tail.connect(mg);
-        tail = mg;
-      }
-      if (eff.combMs) {
-        const mx = oac.createGain();
-        const dl = oac.createDelay(0.2);
-        dl.delayTime.value = eff.combMs / 1000;
-        const fb = oac.createGain();
-        fb.gain.value = eff.combFb || 0.5;
-        tail.connect(mx);
-        tail.connect(dl);
-        dl.connect(fb);
-        fb.connect(dl);
-        dl.connect(mx);
-        tail = mx;
-      }
-      if (eff.delayMs) {
-        const sm = oac.createGain();
-        const dl = oac.createDelay(1.0);
-        dl.delayTime.value = eff.delayMs / 1000;
-        const wet = oac.createGain();
-        wet.gain.value = eff.wet || 0.5;
-        tail.connect(sm);
-        tail.connect(dl);
-        dl.connect(wet);
-        wet.connect(sm);
-        tail = sm;
-      }
+      const fxNodes = [osc];
+      let tail = await applyProfileChain(oac, osc, prof, 22, fxNodes, null);
+      tail = await applyEffectChain(oac, tail, eff, fxNodes, (c, st) => Promise.resolve(createPitchShifter(c, st)));
       tail.connect(oac.destination);
       osc.start();
       const rendered = await oac.startRendering();
@@ -670,7 +998,7 @@
       let sq = 0;
       for (let i = 0; i < data.length; i++) sq += data[i] * data[i];
       const rms = Math.sqrt(sq / data.length);
-      return { ok: rms > 0.01, id: eff.id, name: eff.name, rms: Number(rms.toFixed(4)) };
+      return { ok: rms > 0.01, id: eff.id, name: eff.name, profile: prof, rms: Number(rms.toFixed(4)) };
     }
   }
 

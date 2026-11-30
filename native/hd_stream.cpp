@@ -1,6 +1,9 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "hd_stream.h"
 #include "json_util.h"
 
+#include <bcrypt.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
@@ -18,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <vector>
 
@@ -225,7 +229,28 @@ std::string captureWindowThumb(HWND h) {
     return out;
 }
 
-void compositeCursorBgra(uint8_t* bgra, int w, int h, int originX, int originY) {
+struct CursorPatchBackup {
+    bool valid = false;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    int strideBytes = 0;
+    std::vector<uint8_t> saved;
+};
+
+void restoreCursorPatch(uint8_t* bgra, CursorPatchBackup& bkp) {
+    if (!bkp.valid || !bgra) return;
+    size_t rowBytes = static_cast<size_t>(bkp.w) * 4;
+    for (int r = 0; r < bkp.h; ++r) {
+        std::memcpy(bgra + static_cast<size_t>(bkp.y + r) * bkp.strideBytes + static_cast<size_t>(bkp.x) * 4,
+                    bkp.saved.data() + static_cast<size_t>(r) * rowBytes,
+                    rowBytes);
+    }
+    bkp.valid = false;
+}
+
+void compositeCursorBgra(uint8_t* bgra, int w, int h, int originX, int originY, CursorPatchBackup* outBackup = nullptr) {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || !ci.hCursor) return;
@@ -248,6 +273,30 @@ void compositeCursorBgra(uint8_t* bgra, int w, int h, int originX, int originY) 
     if (ii.hbmColor) DeleteObject(ii.hbmColor);
 
     if (cx + cw <= 0 || cy + ch <= 0 || cx >= w || cy >= h) return;
+
+    if (outBackup) {
+        int bx0 = std::max(0, cx);
+        int by0 = std::max(0, cy);
+        int bx1 = std::min(w, cx + cw);
+        int by1 = std::min(h, cy + ch);
+        int bw = bx1 - bx0;
+        int bh = by1 - by0;
+        if (bw > 0 && bh > 0) {
+            outBackup->x = bx0;
+            outBackup->y = by0;
+            outBackup->w = bw;
+            outBackup->h = bh;
+            outBackup->strideBytes = w * 4;
+            size_t rowBytes = static_cast<size_t>(bw) * 4;
+            outBackup->saved.resize(rowBytes * bh);
+            for (int r = 0; r < bh; ++r) {
+                std::memcpy(outBackup->saved.data() + static_cast<size_t>(r) * rowBytes,
+                            bgra + static_cast<size_t>(by0 + r) * (w * 4) + static_cast<size_t>(bx0) * 4,
+                            rowBytes);
+            }
+            outBackup->valid = true;
+        }
+    }
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -313,14 +362,14 @@ void compositeCursorBgra(uint8_t* bgra, int w, int h, int originX, int originY) 
     ReleaseDC(nullptr, scr);
 }
 
-void scaleBgraToNv12(const uint8_t* src, int sw, int sh, int srcStride, uint8_t* nv12, int dw, int dh) {
+void scaleBgraToNv12Slice(const uint8_t* src, int sw, int sh, int srcStride, uint8_t* nv12, int dw, int dh, int yStart, int yEnd) {
     uint8_t* yPlane = nv12;
     uint8_t* uvPlane = nv12 + static_cast<size_t>(dw) * dh;
     const uint32_t stepX = (static_cast<uint32_t>(sw) << 16) / static_cast<uint32_t>(dw);
     const uint32_t stepY = (static_cast<uint32_t>(sh) << 16) / static_cast<uint32_t>(dh);
 
-    uint32_t fy = 0;
-    for (int y = 0; y < dh; ++y, fy += stepY) {
+    uint32_t fy = static_cast<uint32_t>(yStart) * stepY;
+    for (int y = yStart; y < yEnd; ++y, fy += stepY) {
         int sy = std::min(sh - 1, static_cast<int>(fy >> 16));
         const uint8_t* row = src + static_cast<size_t>(sy) * srcStride;
         uint8_t* yRow = yPlane + static_cast<size_t>(y) * dw;
@@ -357,6 +406,79 @@ void scaleBgraToNv12(const uint8_t* src, int sw, int sh, int srcStride, uint8_t*
         }
     }
 }
+
+class ParallelScalerPool {
+public:
+    ParallelScalerPool() {
+        for (int i = 0; i < 3; ++i) {
+            workers_[i] = std::thread([this, i]() { loop(i); });
+        }
+    }
+    ~ParallelScalerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+            ++gen_;
+        }
+        cvStart_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+    void scale(const uint8_t* src, int sw, int sh, int srcStride, uint8_t* nv12, int dw, int dh) {
+        if (dh < 240) {
+            scaleBgraToNv12Slice(src, sw, sh, srcStride, nv12, dw, dh, 0, dh);
+            return;
+        }
+        int q1 = (dh / 4) & ~1;
+        int q2 = (dh / 2) & ~1;
+        int q3 = ((dh * 3) / 4) & ~1;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            src_ = src; sw_ = sw; sh_ = sh; stride_ = srcStride; nv12_ = nv12; dw_ = dw; dh_ = dh;
+            slices_[0][0] = q1; slices_[0][1] = q2;
+            slices_[1][0] = q2; slices_[1][1] = q3;
+            slices_[2][0] = q3; slices_[2][1] = dh;
+            pending_ = 3;
+            ++gen_;
+        }
+        cvStart_.notify_all();
+        scaleBgraToNv12Slice(src, sw, sh, srcStride, nv12, dw, dh, 0, q1);
+        std::unique_lock<std::mutex> lk(mtx_);
+        cvDone_.wait(lk, [&]() { return pending_ == 0; });
+    }
+private:
+    void loop(int idx) {
+        uint64_t myGen = 0;
+        while (true) {
+            int y0 = 0, y1 = 0;
+            const uint8_t* s = nullptr;
+            uint8_t* d = nullptr;
+            int sw = 0, sh = 0, st = 0, dw = 0, dh = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cvStart_.wait(lk, [&]() { return gen_ != myGen || stop_; });
+                if (stop_) return;
+                myGen = gen_;
+                s = src_; d = nv12_; sw = sw_; sh = sh_; st = stride_; dw = dw_; dh = dh_;
+                y0 = slices_[idx][0]; y1 = slices_[idx][1];
+            }
+            scaleBgraToNv12Slice(s, sw, sh, st, d, dw, dh, y0, y1);
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (--pending_ == 0) cvDone_.notify_one();
+        }
+    }
+    std::mutex mtx_;
+    std::condition_variable cvStart_, cvDone_;
+    std::thread workers_[3];
+    bool stop_ = false;
+    uint64_t gen_ = 0;
+    int pending_ = 0;
+    const uint8_t* src_ = nullptr;
+    uint8_t* nv12_ = nullptr;
+    int sw_ = 0, sh_ = 0, stride_ = 0, dw_ = 0, dh_ = 0;
+    int slices_[3][2]{};
+};
 
 void computeOutputDims(int sw, int sh, int reqW, int reqH, int& outW, int& outH) {
     if (sw <= 0 || sh <= 0) {
@@ -526,19 +648,27 @@ public:
     }
 
     // Returns: 1 = new frame, 0 = timeout (reuse frameBuf_), -1 = lost/error
-    int acquire(std::vector<uint8_t>& outBgra) {
+    int acquire(uint8_t*& outPtr, int& outW, int& outH) {
         if (!dup_ || !staging_) return -1;
+        outW = width_;
+        outH = height_;
         DXGI_OUTDUPL_FRAME_INFO fi{};
         IDXGIResource* res = nullptr;
-        HRESULT hr = dup_->AcquireNextFrame(12, &fi, &res);
+        HRESULT hr = dup_->AcquireNextFrame(hasFirst_ ? 10 : 48, &fi, &res);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             if (!hasFirst_) return 0;
-            outBgra = frameBuf_;
+            outPtr = frameBuf_.data();
             return 0;
         }
         if (FAILED(hr)) {
             if (res) res->Release();
             return -1;
+        }
+        if (fi.LastPresentTime.QuadPart == 0 && fi.AccumulatedFrames == 0 && hasFirst_) {
+            if (res) res->Release();
+            dup_->ReleaseFrame();
+            outPtr = frameBuf_.data();
+            return 0;
         }
         ID3D11Texture2D* tex = nullptr;
         if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
@@ -559,7 +689,7 @@ public:
             }
             ctx_->Unmap(staging_, 0);
             hasFirst_ = true;
-            outBgra = frameBuf_;
+            outPtr = frameBuf_.data();
             return 1;
         }
         return -1;
@@ -642,6 +772,21 @@ public:
             vBr.vt = VT_UI4;
             vBr.ulVal = static_cast<ULONG>(std::clamp(bitrateBps, 2000000, 45000000));
             api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &vBr);
+
+            VARIANT vMaxBr{};
+            vMaxBr.vt = VT_UI4;
+            vMaxBr.ulVal = static_cast<ULONG>(std::clamp(static_cast<int>(bitrateBps * 1.35), 2500000, 50000000));
+            api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &vMaxBr);
+
+            VARIANT vBFrames{};
+            vBFrames.vt = VT_UI4;
+            vBFrames.ulVal = 0;
+            api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &vBFrames);
+
+            VARIANT vQvS{};
+            vQvS.vt = VT_UI4;
+            vQvS.ulVal = 30;
+            api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &vQvS);
 
             VARIANT vGop{};
             vGop.vt = VT_UI4;
@@ -806,6 +951,54 @@ private:
     int w_ = 0, h_ = 0, fps_ = 60;
 };
 
+std::string computeWsAccept(const std::string& clientKey) {
+    std::string combined = clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    UCHAR digest[20]{};
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA1_ALGORITHM, nullptr, 0) == 0) {
+        DWORD objLen = 0, dataLen = 0;
+        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &dataLen, 0) == 0 && objLen > 0) {
+            std::vector<UCHAR> obj(objLen);
+            if (BCryptCreateHash(hAlg, &hHash, obj.data(), objLen, nullptr, 0, 0) == 0) {
+                BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(combined.data())), static_cast<ULONG>(combined.size()), 0);
+                BCryptFinishHash(hHash, digest, sizeof(digest), 0);
+                BCryptDestroyHash(hHash);
+            }
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    return base64EncodeBytes(digest, sizeof(digest));
+}
+
+bool sendAllSock(SOCKET s, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, reinterpret_cast<const char*>(data + sent), static_cast<int>(std::min<size_t>(len - sent, 1 << 20)), 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool isBlockedSsrfHost(std::wstring hostW) {
+    if (hostW.empty()) return true;
+    CharLowerBuffW(&hostW[0], static_cast<DWORD>(hostW.size()));
+    std::string h = wideToUtf8(hostW);
+    if (h == "localhost" || h == "0.0.0.0" || h == "::1" || h == "[::1]" || h == "localhost.localdomain") return true;
+    if (h.size() >= 6 && h.compare(h.size() - 6, 6, ".local") == 0) return true;
+    if (h.size() >= 9 && h.compare(h.size() - 9, 9, ".internal") == 0) return true;
+    int a = -1, b = -1, c = -1, d = -1;
+    if (std::sscanf(h.c_str(), "%d.%d.%d.%d", &a, &b, &c, &d) == 4) {
+        if (a == 127 || a == 10 || a == 0) return true;
+        if (a == 192 && b == 168) return true;
+        if (a == 169 && b == 254) return true;
+        if (a == 172 && b >= 16 && b <= 31) return true;
+        if (a == 100 && b >= 64 && b <= 127) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 HdStreamManager::~HdStreamManager() {
@@ -907,10 +1100,165 @@ bool HdStreamManager::pushJsFast(const std::string& expr) {
     }
 }
 
+bool HdStreamManager::hasBinaryClient() {
+    return binWsHasClient_.load();
+}
+
+bool HdStreamManager::sendBinaryStreamFrame(uint8_t type, int64_t tsUs, uint8_t flags, uint16_t a, uint16_t b, const uint8_t* payload, size_t payloadLen) {
+    std::lock_guard<std::mutex> lk(binWsMtx_);
+    SOCKET cs = static_cast<SOCKET>(binClientSock_);
+    if (cs == INVALID_SOCKET) {
+        binWsHasClient_.store(false);
+        return false;
+    }
+    const size_t totalPayload = 14 + payloadLen;
+    uint8_t wsHdr[10]{};
+    size_t wsHdrLen = 0;
+    wsHdr[0] = 0x82; // FIN + Binary frame
+    if (totalPayload <= 125) {
+        wsHdr[1] = static_cast<uint8_t>(totalPayload);
+        wsHdrLen = 2;
+    } else if (totalPayload <= 65535) {
+        wsHdr[1] = 126;
+        wsHdr[2] = static_cast<uint8_t>((totalPayload >> 8) & 0xFF);
+        wsHdr[3] = static_cast<uint8_t>(totalPayload & 0xFF);
+        wsHdrLen = 4;
+    } else {
+        wsHdr[1] = 127;
+        uint64_t l64 = static_cast<uint64_t>(totalPayload);
+        for (int i = 0; i < 8; ++i) wsHdr[2 + i] = static_cast<uint8_t>((l64 >> ((7 - i) * 8)) & 0xFF);
+        wsHdrLen = 10;
+    }
+
+    uint8_t pktHdr[14]{};
+    pktHdr[0] = type;
+    std::memcpy(pktHdr + 1, &tsUs, 8);
+    pktHdr[9] = flags;
+    std::memcpy(pktHdr + 10, &a, 2);
+    std::memcpy(pktHdr + 12, &b, 2);
+
+    bool ok = sendAllSock(cs, wsHdr, wsHdrLen) &&
+              sendAllSock(cs, pktHdr, sizeof(pktHdr)) &&
+              (payloadLen == 0 || sendAllSock(cs, payload, payloadLen));
+    if (!ok) {
+        closesocket(cs);
+        binClientSock_ = static_cast<uintptr_t>(INVALID_SOCKET);
+        binWsHasClient_.store(false);
+    }
+    return ok;
+}
+
+void HdStreamManager::binWsAcceptLoop() {
+    while (capturing_.load()) {
+        SOCKET ls = static_cast<SOCKET>(binListenSock_);
+        if (ls == INVALID_SOCKET) break;
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(ls, &fds);
+        timeval tv{0, 150000};
+        int sel = select(0, &fds, nullptr, nullptr, &tv);
+        if (sel <= 0 || !capturing_.load()) continue;
+
+        SOCKET cs = accept(ls, nullptr, nullptr);
+        if (cs == INVALID_SOCKET) continue;
+
+        BOOL nodelay = TRUE;
+        setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        int sndBuf = 2 * 1024 * 1024;
+        setsockopt(cs, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
+
+        std::string req;
+        char buf[2048];
+        DWORD start = GetTickCount();
+        while (GetTickCount() - start < 1500) {
+            int n = recv(cs, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, n);
+            if (req.find("\r\n\r\n") != std::string::npos || req.size() > 8192) break;
+        }
+
+        std::string key;
+        size_t kp = req.find("Sec-WebSocket-Key:");
+        if (kp == std::string::npos) kp = req.find("sec-websocket-key:");
+        if (kp != std::string::npos) {
+            size_t vs = kp + 18;
+            while (vs < req.size() && (req[vs] == ' ' || req[vs] == '\t')) ++vs;
+            size_t ve = req.find("\r\n", vs);
+            if (ve != std::string::npos) key = req.substr(vs, ve - vs);
+            while (!key.empty() && (key.back() == ' ' || key.back() == '\r')) key.pop_back();
+        }
+        if (key.empty()) {
+            closesocket(cs);
+            continue;
+        }
+
+        std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + computeWsAccept(key) + "\r\n\r\n";
+        if (!sendAllSock(cs, reinterpret_cast<const uint8_t*>(resp.data()), resp.size())) {
+            closesocket(cs);
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(binWsMtx_);
+            if (static_cast<SOCKET>(binClientSock_) != INVALID_SOCKET) {
+                closesocket(static_cast<SOCKET>(binClientSock_));
+            }
+            binClientSock_ = static_cast<uintptr_t>(cs);
+            binWsHasClient_.store(true);
+        }
+        keyframeRequested_.store(true);
+    }
+}
+
+void HdStreamManager::stopBinaryWsServer() {
+    {
+        std::lock_guard<std::mutex> lk(binWsMtx_);
+        if (static_cast<SOCKET>(binClientSock_) != INVALID_SOCKET) {
+            closesocket(static_cast<SOCKET>(binClientSock_));
+            binClientSock_ = static_cast<uintptr_t>(INVALID_SOCKET);
+        }
+        if (static_cast<SOCKET>(binListenSock_) != INVALID_SOCKET) {
+            closesocket(static_cast<SOCKET>(binListenSock_));
+            binListenSock_ = static_cast<uintptr_t>(INVALID_SOCKET);
+        }
+        binWsPort_.store(0);
+        binWsHasClient_.store(false);
+    }
+    if (binWsAcceptThread_.joinable()) binWsAcceptThread_.join();
+}
+
 std::string HdStreamManager::startCapture(const HdCaptureConfig& cfg, int cdpPort, const std::string& wsUrl) {
     stopCapture();
     if (cdpPort <= 0 || wsUrl.empty()) {
         return R"({"ok":false,"error":"cdp_not_ready"})";
+    }
+
+    int wsPort = 0;
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (ls != INVALID_SOCKET) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && listen(ls, 4) == 0) {
+                int len = sizeof(addr);
+                if (getsockname(ls, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+                    wsPort = ntohs(addr.sin_port);
+                    std::lock_guard<std::mutex> lk(binWsMtx_);
+                    binListenSock_ = static_cast<uintptr_t>(ls);
+                    binWsPort_.store(wsPort);
+                } else {
+                    closesocket(ls);
+                }
+            } else {
+                closesocket(ls);
+            }
+        }
     }
 
     {
@@ -926,15 +1274,19 @@ std::string HdStreamManager::startCapture(const HdCaptureConfig& cfg, int cdpPor
     keyframeRequested_.store(true);
     capturing_.store(true);
 
+    if (wsPort > 0) {
+        binWsAcceptThread_ = std::thread(&HdStreamManager::binWsAcceptLoop, this);
+    }
     videoThread_ = std::thread(&HdStreamManager::videoCaptureLoop, this, cfg, cdpPort, wsUrl);
     if (cfg.audio) {
         audioThread_ = std::thread(&HdStreamManager::audioCaptureLoop, this);
     }
-    return R"({"ok":true,"active":true})";
+    return std::string("{\"ok\":true,\"active\":true,\"wsPort\":") + std::to_string(wsPort) + "}";
 }
 
 std::string HdStreamManager::stopCapture() {
     capturing_.store(false);
+    stopBinaryWsServer();
     {
         std::lock_guard<std::mutex> lk(wsMtx_);
         if (wsHandle_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsHandle_)); wsHandle_ = nullptr; }
@@ -974,7 +1326,7 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
         return;
     }
     std::wstring wPath = utf8ToWide(wsUrl.substr(pathPos));
-    HINTERNET hSess = WinHttpOpen(L"TeleCord/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     HINTERNET hConn = hSess ? WinHttpConnect(hSess, L"127.0.0.1", static_cast<INTERNET_PORT>(cdpPort), 0) : nullptr;
     HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", wPath.c_str(), nullptr, nullptr, nullptr, 0) : nullptr;
     HINTERNET hWs = nullptr;
@@ -1067,8 +1419,7 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
     }
 
     MfH264Encoder enc;
-    // Encode slightly richer locally so Chrome's WebRTC RTCPeerConnection has clean input
-    int mfBitrate = std::max(cfg.bitrateKbps, 12000) * 1000;
+    int mfBitrate = std::clamp(cfg.bitrateKbps, 2000, 35000) * 1000;
     if (!enc.init(outW, outH, fps, mfBitrate)) {
         dxgi.release();
         capturing_.store(false);
@@ -1099,9 +1450,11 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
         return dibBmp != nullptr && dibBits != nullptr;
     };
 
+    ParallelScalerPool scalerPool;
     std::vector<uint8_t> bgraBuf;
     std::vector<uint8_t> nv12Buf(static_cast<size_t>(outW) * outH * 3 / 2);
     std::vector<uint8_t> auBuf;
+    DWORD lastDxgiRetryTick = 0;
 
     LARGE_INTEGER freq{}, tStart{}, tNow{};
     QueryPerformanceFrequency(&freq);
@@ -1111,7 +1464,8 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
 
     while (capturing_.load()) {
         int capW = srcW, capH = srcH;
-        bool gotBgra = false;
+        uint8_t* framePtr = nullptr;
+        CursorPatchBackup cursorBkp{};
 
         if (isWin) {
             if (!IsWindow(targetHwnd)) break;
@@ -1129,26 +1483,28 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
                 bgraBuf.resize(static_cast<size_t>(capW) * capH * 4);
                 std::memcpy(bgraBuf.data(), dibBits, bgraBuf.size());
                 if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, wr.left, wr.top);
-                gotBgra = true;
+                framePtr = bgraBuf.data();
             }
         } else if (useDxgi) {
-            int ar = dxgi.acquire(bgraBuf);
+            int ar = dxgi.acquire(framePtr, capW, capH);
             if (ar < 0) {
                 dxgi.release();
-                useDxgi = dxgi.init(targetHMon);
+                framePtr = nullptr;
+                DWORD nowTick = GetTickCount();
+                if (nowTick - lastDxgiRetryTick > 250) {
+                    lastDxgiRetryTick = nowTick;
+                    useDxgi = dxgi.init(targetHMon);
+                }
                 {
                     std::lock_guard<std::mutex> lk(cfgMtx_);
                     captureMode_ = useDxgi ? "DXGI" : "BitBlt";
                 }
-            } else if (!bgraBuf.empty()) {
-                capW = dxgi.width();
-                capH = dxgi.height();
-                if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, monRect.left, monRect.top);
-                gotBgra = true;
+            } else if (framePtr && capW > 0 && capH > 0) {
+                if (cfg.showCursor) compositeCursorBgra(framePtr, capW, capH, monRect.left, monRect.top, &cursorBkp);
             }
         }
 
-        if (!gotBgra && !isWin) {
+        if (!framePtr && !isWin) {
             capW = monRect.right - monRect.left;
             capH = monRect.bottom - monRect.top;
             if (ensureDib(capW, capH)) {
@@ -1159,24 +1515,31 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
                 bgraBuf.resize(static_cast<size_t>(capW) * capH * 4);
                 std::memcpy(bgraBuf.data(), dibBits, bgraBuf.size());
                 if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, monRect.left, monRect.top);
-                gotBgra = true;
+                framePtr = bgraBuf.data();
             }
         }
 
-        if (gotBgra && bgraBuf.size() >= static_cast<size_t>(capW) * capH * 4) {
-            scaleBgraToNv12(bgraBuf.data(), capW, capH, capW * 4, nv12Buf.data(), outW, outH);
+        if (framePtr && capW > 0 && capH > 0) {
+            scalerPool.scale(framePtr, capW, capH, capW * 4, nv12Buf.data(), outW, outH);
+            restoreCursorPatch(framePtr, cursorBkp);
             QueryPerformanceCounter(&tNow);
             int64_t tsUs = ((tNow.QuadPart - tStart.QuadPart) * 1000000LL) / freq.QuadPart;
             LONGLONG ptsHns = tsUs * 10LL;
             bool forceKey = keyframeRequested_.exchange(false) || (frameIdx % (fps * 2) == 0);
             bool isKey = false;
             if (enc.encodeFrame(nv12Buf.data(), nv12Buf.size(), ptsHns, forceKey, auBuf, isKey)) {
-                std::string b64 = base64EncodeBytes(auBuf.data(), auBuf.size());
-                std::string js = "window.__tcHdOnVideo&&window.__tcHdOnVideo(\"" + b64 + "\"," +
-                                 std::to_string(tsUs) + "," + (isKey ? "true" : "false") + "," +
-                                 std::to_string(outW) + "," + std::to_string(outH) + ")";
-                if (!pushJsFast(js)) break;
-                framesSent_.fetch_add(1);
+                bool sent = false;
+                if (hasBinaryClient()) {
+                    sent = sendBinaryStreamFrame(1, tsUs, isKey ? 1 : 0, static_cast<uint16_t>(outW), static_cast<uint16_t>(outH), auBuf.data(), auBuf.size());
+                }
+                if (!sent) {
+                    std::string b64 = base64EncodeBytes(auBuf.data(), auBuf.size());
+                    std::string js = "window.__tcHdOnVideo&&window.__tcHdOnVideo(\"" + b64 + "\"," +
+                                     std::to_string(tsUs) + "," + (isKey ? "true" : "false") + "," +
+                                     std::to_string(outW) + "," + std::to_string(outH) + ")";
+                    sent = pushJsFast(js);
+                }
+                if (sent) framesSent_.fetch_add(1);
             }
         }
 
@@ -1188,7 +1551,6 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
         if (waitMs > 1.0 && capturing_.load()) {
             Sleep(static_cast<DWORD>(std::min(waitMs, 40.0)));
         } else if (actualElapsedUs - targetElapsedUs > frameDurUs * 4.0) {
-            // Re-sync clock if CPU stalled briefly
             frameIdx = static_cast<int64_t>(actualElapsedUs / frameDurUs);
         }
     }
@@ -1267,10 +1629,7 @@ void HdStreamManager::audioCaptureLoop() {
     std::vector<int16_t> outPcm;
     outPcm.reserve(960 * 2 * 2);
     const size_t chunkSamples = 960 * 2; // 20ms @ 48kHz stereo
-
-    LARGE_INTEGER freq{}, tStart{}, tNow{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&tStart);
+    uint64_t totalAudioFramesSent = 0;
 
     while (capturing_.load()) {
         Sleep(10);
@@ -1317,12 +1676,26 @@ void HdStreamManager::audioCaptureLoop() {
             cap->ReleaseBuffer(frames);
 
             while (outPcm.size() >= chunkSamples && capturing_.load()) {
-                QueryPerformanceCounter(&tNow);
-                int64_t tsUs = ((tNow.QuadPart - tStart.QuadPart) * 1000000LL) / freq.QuadPart;
-                std::string b64 = base64EncodeBytes(reinterpret_cast<const uint8_t*>(outPcm.data()), chunkSamples * sizeof(int16_t));
-                std::string js = "window.__tcHdOnAudio&&window.__tcHdOnAudio(\"" + b64 + "\"," +
-                                 std::to_string(tsUs) + ",48000,2)";
-                pushJsFast(js);
+                int64_t tsUs = static_cast<int64_t>((totalAudioFramesSent * 1000000ULL) / 48000ULL);
+                bool sent = false;
+                if (hasBinaryClient()) {
+                    sent = sendBinaryStreamFrame(
+                        2,
+                        tsUs,
+                        0,
+                        2,
+                        48000,
+                        reinterpret_cast<const uint8_t*>(outPcm.data()),
+                        chunkSamples * sizeof(int16_t)
+                    );
+                }
+                if (!sent) {
+                    std::string b64 = base64EncodeBytes(reinterpret_cast<const uint8_t*>(outPcm.data()), chunkSamples * sizeof(int16_t));
+                    std::string js = "window.__tcHdOnAudio&&window.__tcHdOnAudio(\"" + b64 + "\"," +
+                                     std::to_string(tsUs) + ",48000,2)";
+                    pushJsFast(js);
+                }
+                totalAudioFramesSent += 960ULL;
                 audioChunksSent_.fetch_add(1);
                 outPcm.erase(outPcm.begin(), outPcm.begin() + chunkSamples);
             }
@@ -1354,12 +1727,15 @@ std::string fetchUrlAsImageDataUrlJson(const std::string& url) {
     if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
         return R"({"ok":false,"error":"invalid_url"})";
     }
+    if (isBlockedSsrfHost(host)) {
+        return R"({"ok":false,"error":"blocked_host"})";
+    }
 
     std::string bytes;
     std::string mime = "image/jpeg";
     DWORD statusCode = 0;
 
-    HINTERNET hSess = WinHttpOpen(L"TeleCord/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (hSess) {
         WinHttpSetTimeouts(hSess, 4000, 4000, 5000, 5000);
         HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);

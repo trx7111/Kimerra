@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+  const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
 
   const TELEMOST_APP_VERSION = "3.6.4.10616";
   let wreq = null;
@@ -490,7 +490,7 @@
       } catch {}
     }
 
-    async fetchChatHistory(chatId, limit = 80) {
+    async fetchChatHistory(chatId, limit = 200) {
       if (!this.msgClient) return null;
       try {
         const res = await this.msgClient.requestChatHistory({
@@ -1148,6 +1148,7 @@
       return "";
     }
     nativeUpdaterCheck() { return this.nativeCall("/api/updater/check", "GET", null, 12000); }
+    nativeStatsUsers(payload) { return this.nativeCall("/api/stats/users", "POST", payload || {}, 10000); }
     nativeUpdaterInstall(downloadUrl) { return this.nativeCall("/api/updater/install", "POST", { downloadUrl }, 6000); }
     nativeUpdaterProgress() { return this.nativeCall("/api/updater/progress", "GET", null, 3000); }
     nativeQuit() { return this.nativeCall("/api/app/quit", "POST", {}); }

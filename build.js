@@ -8,6 +8,7 @@ const distDir = path.join(root, "dist");
 fs.mkdirSync(distDir, { recursive: true });
 
 const jsParts = [
+  "00_kimerra_logo.js",
   "01_icons_sounds.js",
   "02_yandex_api.js",
   "03_hd_rtc.js",
