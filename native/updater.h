@@ -1,0 +1,45 @@
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace tc {
+
+static constexpr const char* YT_APP_VERSION = "1.0.0";
+static constexpr const char* YT_GITHUB_REPO = "trx7111/YanTrixcord";
+#ifdef YT_PORTABLE
+static constexpr bool YT_IS_PORTABLE = true;
+static constexpr const char* YT_ASSET_NAME = "PortableYanTrixcord.exe";
+#else
+static constexpr bool YT_IS_PORTABLE = false;
+static constexpr const char* YT_ASSET_NAME = "YanTrixcord.exe";
+#endif
+
+class UpdaterManager {
+public:
+    ~UpdaterManager();
+
+    std::string checkLatestJson();
+    std::string startDownloadAndApply(
+        const std::string& downloadUrl,
+        std::function<void()> requestAppQuit,
+        std::function<bool(const std::wstring&)> preparePortableUpdateFn = nullptr
+    );
+    std::string getProgressJson();
+
+private:
+    std::mutex mtx_;
+    std::string state_ = "idle"; // idle | downloading | applying | error
+    uint64_t downloadedBytes_ = 0;
+    uint64_t totalBytes_ = 0;
+    int percent_ = 0;
+    std::string errorMsg_;
+    std::atomic<bool> busy_{false};
+    std::thread worker_;
+};
+
+} // namespace tc

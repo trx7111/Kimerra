@@ -1,0 +1,4349 @@
+(function () {
+  "use strict";
+
+  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+  const ICONS = NS.ICONS;
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function initials(name) {
+    const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return (parts[0] || "?").slice(0, 2).toUpperCase();
+  }
+
+  function hashColor(seed) {
+    const palette = [
+      ["#5865f2", "#4752c4"],
+      ["#23a55a", "#1a7d43"],
+      ["#eb459e", "#b82d76"],
+      ["#f0b232", "#c48b1b"],
+      ["#00a8fc", "#007bb8"],
+      ["#9b59b6", "#71368a"]
+    ];
+    let h = 0;
+    const s = String(seed || "tc");
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+    return palette[Math.abs(h) % palette.length];
+  }
+
+  function avatarHtml(user, displayName, sizeCls = "tc-avatar-sm", extraCls = "", overrideUrl = null) {
+    const url = overrideUrl || NS.Api.getAvatarUrl(user);
+    const seed = (user && (user.guid || user.chat_id)) || displayName;
+    const [c1, c2] = hashColor(seed);
+    const ini = esc(initials(displayName));
+    const inner = url
+      ? `<img src="${esc(url)}" alt="" onerror="this.parentNode.textContent='${ini}'"/>`
+      : ini;
+    return `<div class="${sizeCls} ${extraCls}" style="background:linear-gradient(135deg,${c1},${c2})">${inner}</div>`;
+  }
+
+  function formatDuration(ms) {
+    if (!ms || ms < 0) return "00:00";
+    const sec = Math.floor(ms / 1000);
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+
+  function darkenHex(hex, amt = 18) {
+    const h = hex.replace("#", "");
+    if (h.length !== 6) return hex;
+    const num = parseInt(h, 16);
+    const r = Math.max(0, (num >> 16) - amt);
+    const g = Math.max(0, ((num >> 8) & 0xff) - amt);
+    const b = Math.max(0, (num & 0xff) - amt);
+    return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`;
+  }
+
+  function statusLabel(st) {
+    if (st === "online") return "В сети";
+    if (st === "away") return "Отошёл";
+    if (st === "dnd") return "Не беспокоить";
+    return "Не в сети";
+  }
+
+  function statusBadgeHtml(st, size = 12, extraCls = "") {
+    const fn =
+      st === "online" ? ICONS.statusOnline :
+      st === "away" ? ICONS.statusAway :
+      st === "dnd" ? ICONS.statusDnd :
+      ICONS.statusOffline;
+    return `<span class="tc-status-badge ${esc(st || "offline")} ${extraCls}" title="${esc(statusLabel(st))}">${fn(size)}</span>`;
+  }
+
+  class TeleCordUI {
+    constructor() {
+      const savedMode = localStorage.getItem("tc_stage_mode_v5");
+      if (savedMode === "embedded" || savedMode === "fullscreen" || savedMode === "popout") {
+        this.stageMode = savedMode;
+      } else {
+        this.stageMode = localStorage.getItem("tc_docked_v3") === "0" ? "popout" : "embedded";
+      }
+      this.previewHwnd = null;
+      this.previewEnabled = false;
+      this.chatCollapsed = localStorage.getItem("tc_chat_collapsed") === "1";
+      this.theme = localStorage.getItem("tc_theme") || "dark";
+      this.accent = localStorage.getItem("tc_accent") || "#5865f2";
+      this.chatWidth = parseInt(localStorage.getItem("tc_chat_width") || "356", 10) || 356;
+      this.classicMode = false;
+      this.roomsExpanded = true;
+      this.membersExpanded = true;
+      this.bannedExpanded = true;
+      this.friendsTab = "online"; // online | all | add
+      this.friendsSearch = "";
+      this.modalOpen = false;
+      this.settingsOpen = false;
+      this.settingsTab = "account";
+      this.popoutOpen = false;
+      this.ctxOpen = false;
+      this.audioPopoverOpen = false;
+      this.audioPopoverMode = "mic";
+      this._micLevelUnsub = null;
+      this.hdEnhancerOpen = false;
+      this.els = {};
+      this._dockTimer = null;
+      this._chatObserver = null;
+      this._scanChatDom = null;
+      this._lastDockKey = "";
+      this._lastPreviewKey = "";
+      this._lastHdDockKey = "off";
+      this._callTimerHandle = null;
+      this._vuStream = null;
+      this._vuRaf = null;
+      this._camStream = null;
+    }
+
+    get docked() {
+      return this.stageMode !== "popout";
+    }
+
+    installFocusTrapShield() {
+      if (this._shieldInstalled) return;
+      this._shieldInstalled = true;
+
+      const selfUi = this;
+      const tcOverlaySel = "#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu";
+      const tcAnySel = "#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu";
+      let lastYandexPointerAt = 0;
+
+      const isTeleCordField = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.closest(tcOverlaySel)) return true;
+        if (el.closest("#tc-center-stage, #tc-channel-sidebar") && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
+        return false;
+      };
+
+      // Track genuine user clicks inside Yandex right-hand chat so deliberate clicks still focus .yamb-message-editor
+      for (const evName of ["mousedown", "pointerdown"]) {
+        window.addEventListener(
+          evName,
+          (e) => {
+            const t = e.target;
+            if (t && t.nodeType === 1 && !t.closest(tcAnySel)) {
+              lastYandexPointerAt = Date.now();
+            } else if (t && t.closest && t.closest(tcOverlaySel)) {
+              e.stopPropagation();
+            }
+          },
+          true
+        );
+      }
+
+      // Guard HTMLElement.prototype.focus against Yandex Messenger's global FocusScope stealer
+      if (!HTMLElement.prototype.__tcFocusPatched) {
+        const origFocus = HTMLElement.prototype.focus;
+        HTMLElement.prototype.__tcOrigFocus = origFocus;
+        HTMLElement.prototype.focus = function (opts) {
+          if (this && this.nodeType === 1 && !this.closest(tcAnySel)) {
+            if (selfUi.modalOpen || selfUi.settingsOpen || selfUi.popoutOpen || selfUi.ctxOpen) {
+              return;
+            }
+            if (isTeleCordField(document.activeElement) && Date.now() - lastYandexPointerAt > 350) {
+              return;
+            }
+          }
+          return origFocus.apply(this, arguments);
+        };
+        HTMLElement.prototype.__tcFocusPatched = true;
+      }
+
+      // Stop Yandex Messenger's window/document focus & keyboard hijackers in capture phase
+      for (const evName of ["focus", "blur", "focusin", "focusout", "keydown", "keyup", "keypress"]) {
+        window.addEventListener(
+          evName,
+          (e) => {
+            if (isTeleCordField(e.target) || isTeleCordField(document.activeElement)) {
+              if (evName === "keydown" && e.key === "Escape") {
+                if (this.ctxOpen) this.closeContextMenu();
+                else if (this.popoutOpen) this.closePopout();
+                else if (this.modalOpen) this.closeModal();
+                else if (this.settingsOpen) this.closeSettings();
+              }
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      }
+    }
+
+    mount() {
+      if (document.getElementById("tc-guild-rail")) return;
+
+      this.installFocusTrapShield();
+
+      if (window.__TC_CSS__ && !document.getElementById("tc-styles")) {
+        const st = document.createElement("style");
+        st.id = "tc-styles";
+        st.textContent = window.__TC_CSS__;
+        document.head.appendChild(st);
+      }
+
+      const layout = document.querySelector(".yamb-root__layout");
+      if (!layout) return;
+
+      const rail = document.createElement("aside");
+      rail.id = "tc-guild-rail";
+      rail.className = "tc-scroll";
+
+      const sidebar = document.createElement("aside");
+      sidebar.id = "tc-channel-sidebar";
+
+      const stage = document.createElement("section");
+      stage.id = "tc-center-stage";
+
+      layout.appendChild(rail);
+      layout.appendChild(sidebar);
+      layout.appendChild(stage);
+
+      const ctx = document.createElement("div");
+      ctx.id = "tc-context-menu";
+      document.body.appendChild(ctx);
+
+      const popout = document.createElement("div");
+      popout.id = "tc-popout-card";
+      document.body.appendChild(popout);
+
+      const audioPop = document.createElement("div");
+      audioPop.id = "tc-audio-popover";
+      document.body.appendChild(audioPop);
+
+      const modalRoot = document.createElement("div");
+      modalRoot.id = "tc-modal-root";
+      document.body.appendChild(modalRoot);
+
+      const settingsRoot = document.createElement("div");
+      settingsRoot.id = "tc-settings-root";
+      document.body.appendChild(settingsRoot);
+
+      const toasts = document.createElement("div");
+      toasts.id = "tc-toast-stack";
+      document.body.appendChild(toasts);
+
+      const fab = document.createElement("button");
+      fab.id = "tc-classic-fab";
+      fab.innerHTML = `${ICONS.discordLogo(16)} <span>Вернуться в YanTrixcord</span>`;
+      fab.onclick = () => this.setClassicMode(false);
+      document.body.appendChild(fab);
+
+      this.els = { layout, rail, sidebar, stage, ctx, popout, audioPop, modalRoot, settingsRoot, toasts, fab };
+
+      document.addEventListener("click", (e) => {
+        if (this.ctxOpen && !ctx.contains(e.target)) this.closeContextMenu();
+        if (this.popoutOpen && !popout.contains(e.target) && !e.target.closest("[data-tc-popout]")) {
+          this.closePopout();
+        }
+        if (this.audioPopoverOpen && !audioPop.contains(e.target) && !e.target.closest("[data-act='mic-menu'], [data-act='audio-menu']")) {
+          this.closeAudioPopover();
+        }
+      });
+      document.addEventListener("contextmenu", (e) => {
+        if (!ctx.contains(e.target) && !e.target.closest("[data-tc-ctx]")) {
+          this.closeContextMenu();
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          const hadOverlay = this.ctxOpen || this.popoutOpen || this.audioPopoverOpen || this.modalOpen || this.settingsOpen;
+          this.closeContextMenu();
+          this.closePopout();
+          this.closeAudioPopover();
+          this.closeModal();
+          this.closeSettings();
+          if (!hadOverlay && this.stageMode === "fullscreen") {
+            this.setStageMode("embedded");
+          }
+        }
+      });
+
+      this.setupChatObserver();
+      this.setupPopupObserver();
+      if (NS.HdRtc && typeof NS.HdRtc.onChange === "function") {
+        NS.HdRtc.onChange(() => this.updateHdHud());
+      }
+
+      window.addEventListener("resize", () => this.scheduleDockSync());
+      if (window.ResizeObserver) {
+        const ro = new ResizeObserver(() => this.scheduleDockSync());
+        ro.observe(stage);
+      }
+
+      this._callTimerHandle = setInterval(() => {
+        const tEl = document.getElementById("tc-live-call-timer");
+        if (tEl && NS.Sync.callStartedAt) {
+          tEl.textContent = formatDuration(Date.now() - NS.Sync.callStartedAt);
+        }
+      }, 1000);
+
+      document.body.classList.add("tc-initialized");
+      document.title = "YanTrixcord — Яндекс Телемост";
+      this.applyThemePrefs();
+      this.applyShellClasses();
+
+      NS.Sync.onChange(() => this.render());
+      this.render();
+    }
+
+    applyThemePrefs() {
+      document.body.setAttribute("data-tc-theme", this.theme);
+      document.documentElement.style.setProperty("--tc-blurple", this.accent);
+      document.documentElement.style.setProperty("--tc-blurple-hover", darkenHex(this.accent, 18));
+      document.documentElement.style.setProperty("--tc-chat-width", `${this.chatWidth}px`);
+    }
+
+    applyShellClasses() {
+      document.body.classList.toggle("tc-active", !this.classicMode);
+      document.body.classList.toggle("tc-channel-mode", !this.classicMode && !NS.Sync.homeMode);
+      document.body.classList.toggle("tc-chat-collapsed", this.chatCollapsed);
+      const isFs = !this.classicMode && this.stageMode === "fullscreen" && !!NS.Sync.activeRoomId;
+      document.body.classList.toggle("tc-stage-fullscreen", isFs);
+      this.scheduleDockSync();
+    }
+
+    setClassicMode(flag) {
+      this.classicMode = !!flag;
+      this.applyShellClasses();
+      this.toast(
+        this.classicMode
+          ? "Включён классический вид Яндекс Телемоста"
+          : "Возврат в интерфейс YanTrixcord",
+        "info"
+      );
+    }
+
+    toggleChat() {
+      this.chatCollapsed = !this.chatCollapsed;
+      localStorage.setItem("tc_chat_collapsed", this.chatCollapsed ? "1" : "0");
+      this.applyShellClasses();
+      this.renderStageHeader();
+    }
+
+    setStageMode(mode) {
+      if (mode !== "embedded" && mode !== "fullscreen" && mode !== "popout") return;
+      this.stageMode = mode;
+      localStorage.setItem("tc_stage_mode_v5", mode);
+      localStorage.setItem("tc_docked_v3", mode === "popout" ? "0" : "1");
+      if (mode === "popout" && this.previewEnabled) {
+        this.previewEnabled = false;
+        NS.Api.nativeStreamPreview({ enabled: false });
+      }
+      this.applyShellClasses();
+      this.render();
+      this.forceSyncDockNow();
+    }
+
+    toggleDocked() {
+      this.setStageMode(this.stageMode === "popout" ? "embedded" : "popout");
+    }
+
+    toast(text, kind = "info") {
+      if (!this.els.toasts) return;
+      const el = document.createElement("div");
+      el.className = `tc-toast ${kind}`;
+      el.textContent = text;
+      this.els.toasts.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = "0";
+        el.style.transition = "opacity 0.2s ease";
+        setTimeout(() => el.remove(), 220);
+      }, 3200);
+    }
+
+    setupPopupObserver() {
+      if (this._popupObserver) return;
+      let timer = null;
+      const kick = () => {
+        if (timer) return;
+        timer = setTimeout(() => {
+          timer = null;
+          if (NS.Sync && NS.Sync.activeRoomId) this.scheduleDockSync();
+        }, 25);
+      };
+      this._popupObserver = new MutationObserver((muts) => {
+        for (const m of muts) {
+          for (const node of [...m.addedNodes, ...m.removedNodes]) {
+            if (!node || node.nodeType !== 1) continue;
+            if (node.id && node.id.startsWith("tc-")) continue;
+            if (
+              node.matches &&
+              (node.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal") ||
+                node.querySelector(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal"))
+            ) {
+              kick();
+              return;
+            }
+          }
+        }
+      });
+      this._popupObserver.observe(document.body, { childList: true, subtree: true });
+    }
+
+    _rectOverlapsVp(el, vpRect, minPx = 16) {
+      if (!el) return false;
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) return false;
+      const ox = Math.min(r.right, vpRect.right) - Math.max(r.left, vpRect.left);
+      const oy = Math.min(r.bottom, vpRect.bottom) - Math.max(r.top, vpRect.top);
+      return ox >= minPx && oy >= minPx;
+    }
+
+    hasBlockingYandexPopup(vpRect) {
+      const mainEl = document.querySelector(".yamb-Main");
+      const mainRect = mainEl ? mainEl.getBoundingClientRect() : null;
+      const popups = document.querySelectorAll(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal");
+
+      const clampMenuIntoChat = (node) => {
+        if (!mainRect || mainRect.width < 120 || !node) return;
+        const r = node.getBoundingClientRect();
+        if (r.width < 40 || r.height < 24) return;
+        const looksLikeChatMenu =
+          r.width <= Math.max(mainRect.width + 80, 340) &&
+          r.height < window.innerHeight * 0.85 &&
+          r.right > mainRect.left - 120 &&
+          r.left < mainRect.left + 4;
+        if (looksLikeChatMenu) {
+          const targetLeft = Math.max(mainRect.left + 4, window.innerWidth - r.width - 10);
+          const dx = targetLeft - r.left;
+          if (Math.abs(dx) > 2) {
+            const curML = parseFloat(node.style.marginLeft || "0") || 0;
+            node.style.marginLeft = (curML + dx) + "px";
+          }
+        }
+      };
+
+      const checkBox = (box) => {
+        if (!box || box.nodeType !== 1) return false;
+        const st = getComputedStyle(box);
+        if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) return false;
+        const r = box.getBoundingClientRect();
+        if (r.width < 16 || r.height < 16) return false;
+
+        // Clamp Yandex right-chat menus and cascading submenus inside .yamb-Main so they never cover center video
+        clampMenuIntoChat(box);
+        const rAfter = box.getBoundingClientRect();
+
+        // Ignore transparent full-window backdrop containers like `.ui-popup_type_dialog`
+        const bg = st.backgroundColor || "";
+        const isTransparent = !bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)";
+        const isFullScreenWrap = rAfter.width > window.innerWidth * 0.72 && rAfter.height > window.innerHeight * 0.72;
+        if (isFullScreenWrap && isTransparent) {
+          for (const child of box.querySelectorAll(":scope > *, [role='menu'], [role='dialog'], [class*='menu'], [class*='popup'], [class*='modal'], [class*='content']")) {
+            if (checkBox(child)) return true;
+          }
+          return false;
+        }
+
+        const ox = Math.min(rAfter.right, vpRect.right) - Math.max(rAfter.left, vpRect.left);
+        const oy = Math.min(rAfter.bottom, vpRect.bottom) - Math.max(rAfter.top, vpRect.top);
+        return ox >= 90 && oy >= 90;
+      };
+
+      for (const el of popups) {
+        if (el.closest("#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu")) continue;
+        if (checkBox(el)) return true;
+      }
+      return false;
+    }
+
+    forceSyncDockNow() {
+      if (this._dockTimer) {
+        clearTimeout(this._dockTimer);
+        this._dockTimer = null;
+      }
+      this._syncDockNow();
+    }
+
+    scheduleDockSync() {
+      if (this._dockTimer) clearTimeout(this._dockTimer);
+      this._dockTimer = setTimeout(() => {
+        this._dockTimer = null;
+        this._syncDockNow();
+      }, 45);
+    }
+
+    _syncDockNow() {
+      const vp = document.getElementById("tc-dock-viewport");
+      const enabled =
+        !this.classicMode &&
+        this.docked &&
+        !!NS.Sync.activeRoomId &&
+        !!vp;
+
+      if (!enabled) {
+        if (this._lastDockKey !== "off") {
+          this._lastDockKey = "off";
+          NS.Api.nativeDock({ enabled: false, occluded: false });
+        }
+        if (this._lastHdDockKey !== "off") {
+          this._lastHdDockKey = "off";
+          NS.Api.nativeHdStreamDock({ enabled: false, occluded: false });
+        }
+        if (this._lastPreviewKey !== "off") {
+          this._lastPreviewKey = "off";
+          NS.Api.nativeStreamPreview({ enabled: false });
+        }
+        return;
+      }
+
+      const r = vp.getBoundingClientRect();
+      if (r.width < 120 || r.height < 120) return;
+
+      const ctxBlocking = this.ctxOpen && this._rectOverlapsVp(this.els.ctx, r, 16);
+      const popoutBlocking = this.popoutOpen && this._rectOverlapsVp(this.els.popout, r, 16);
+      const audioBlocking = this.audioPopoverOpen && this._rectOverlapsVp(this.els.audioPop, r, 16);
+      const occluded =
+        this.modalOpen ||
+        this.settingsOpen ||
+        popoutBlocking ||
+        ctxBlocking ||
+        audioBlocking ||
+        this.classicMode ||
+        this.hasBlockingYandexPopup(r);
+      const dpr = window.devicePixelRatio || 1;
+      const cropBottom = Math.round(118 * dpr);
+
+      const hdActiveInStage =
+        !!NS.Sync.watchingHdStream ||
+        (NS.Sync.selfStreamMode === "hd" && NS.Sync.showSelfHdInStage);
+
+      const callOccluded = occluded || hdActiveInStage;
+      const payload = {
+        enabled: true,
+        occluded: callOccluded,
+        x: Math.round(r.left * dpr),
+        y: Math.round(r.top * dpr),
+        w: Math.round(r.width * dpr),
+        h: Math.round(r.height * dpr),
+        cropBottom,
+        dpr
+      };
+      const key = `${payload.occluded ? 1 : 0}:${payload.x}:${payload.y}:${payload.w}:${payload.h}:${payload.cropBottom}`;
+      if (key !== this._lastDockKey) {
+        this._lastDockKey = key;
+        NS.Api.nativeDock(payload);
+      }
+
+      if (hdActiveInStage) {
+        if (this._lastHdDockKey !== "off") {
+          this._lastHdDockKey = "off";
+        }
+      } else if (this._lastHdDockKey !== "off") {
+        this._lastHdDockKey = "off";
+      }
+
+      // Sync optional DWM self-stream PiP preview in bottom-right of viewport
+      const showPrev = this.previewEnabled && !!this.previewHwnd && !occluded && !hdActiveInStage;
+      if (showPrev) {
+        const pw = Math.round(Math.min(280, Math.max(170, r.width * 0.28)) * dpr);
+        const ph = Math.round(pw * 9 / 16);
+        const px = Math.round((r.right - 12) * dpr) - pw;
+        const py = Math.round((r.bottom - 12) * dpr) - ph;
+        const pk = `1:${this.previewHwnd}:${px}:${py}:${pw}:${ph}`;
+        if (pk !== this._lastPreviewKey) {
+          this._lastPreviewKey = pk;
+          NS.Api.nativeStreamPreview({ enabled: true, hwnd: String(this.previewHwnd), x: px, y: py, w: pw, h: ph });
+        }
+      } else if (this._lastPreviewKey !== "off") {
+        this._lastPreviewKey = "off";
+        NS.Api.nativeStreamPreview({ enabled: false });
+      }
+    }
+
+    // ---------- Right-Side Chat Observer ----------
+    setupChatObserver() {
+      const mainEl = document.querySelector(".yamb-Main");
+      if (!mainEl || this._chatObserver) return;
+
+      const scan = () => {
+        const chId = !NS.Sync.homeMode ? NS.Sync.activeChannelId : null;
+        const view = chId ? NS.Sync.channelCache.get(chId) : null;
+        const isChanMode = !NS.Sync.homeMode && !this.classicMode;
+
+        const isProtoMsg = (txt) =>
+          txt.includes(NS.PROTOCOL.STATE_PREFIX) ||
+          txt.includes(NS.PROTOCOL.PRES_PREFIX) ||
+          txt.includes(NS.PROTOCOL.AVATAR_PREFIX) ||
+          txt.includes(NS.PROTOCOL.MOD_PREFIX) ||
+          txt.includes(NS.PROTOCOL.TIP_PREFIX) ||
+          txt.includes(NS.PROTOCOL.RTC_PREFIX);
+
+        const articles = mainEl.querySelectorAll("article.message, [data-test-tag='message-item'], .yamb-message-row");
+        articles.forEach((art) => {
+          const txt = art.textContent || "";
+          const hideGroupCallSys = isChanMode && (txt.includes("начал(а) групповой звонок") || txt.includes("Групповой звонок завершился"));
+          if (isProtoMsg(txt) || hideGroupCallSys) {
+            art.setAttribute("data-tc-hidden", "1");
+          } else if (art.hasAttribute("data-tc-hidden")) {
+            art.removeAttribute("data-tc-hidden");
+          }
+        });
+
+        const pins = mainEl.querySelectorAll("[data-test-tag='pinned-message'], [class*='pinned-message'], .yamb-pinned-message, [class*='pinned']");
+        pins.forEach((p) => {
+          const txt = p.textContent || "";
+          if (isProtoMsg(txt)) {
+            p.setAttribute("data-tc-hidden", "1");
+            const wrap = p.closest("[class*='pinned-message-container']");
+            if (wrap) wrap.setAttribute("data-tc-hidden", "1");
+          } else if (p.hasAttribute("data-tc-hidden")) {
+            p.removeAttribute("data-tc-hidden");
+          }
+        });
+
+        // Hide right-chat header call icon and "Идёт групповой звонок" bar in channel mode
+        const hdr = mainEl.querySelector(".yamb-chat-header");
+        if (hdr) {
+          hdr.querySelectorAll(".ui-icon-button:not([data-test-tag])").forEach((b) => {
+            if (isChanMode) b.setAttribute("data-tc-hidden", "1");
+            else b.removeAttribute("data-tc-hidden");
+          });
+        }
+        const chatWin = mainEl.querySelector("[data-test-tag='chat-window']");
+        if (chatWin) {
+          Array.from(chatWin.children).forEach((el) => {
+            if (el.classList.contains("yamb-chat-header") || el.classList.contains("yamb-conversation")) return;
+            const txt = el.textContent || "";
+            if (txt.includes("Идёт групповой звонок") || (txt.includes("Присоединиться") && txt.includes("участник"))) {
+              if (isChanMode) el.setAttribute("data-tc-hidden", "1");
+              else el.removeAttribute("data-tc-hidden");
+            }
+          });
+        }
+
+        if (view && (view.nicks || view.customAvatars)) {
+          const st = NS.Api.getState();
+          const nameToGuid = new Map();
+          for (const u of [...Object.values((st && st.users) || {}), ...NS.Api.extraUsers.values()]) {
+            if (!u || !u.guid) continue;
+            const nm = u.display_name || u.public_name || u.nickname;
+            if (nm) nameToGuid.set(nm.trim(), u.guid);
+          }
+          const authors = mainEl.querySelectorAll(
+            "[class*='author'], [class*='sender'], [data-test-tag='message-author-name']"
+          );
+          authors.forEach((el) => {
+            if (!el.dataset.tcOrigName) {
+              el.dataset.tcOrigName = (el.textContent || "").trim();
+            }
+            const orig = el.dataset.tcOrigName;
+            const guid = nameToGuid.get(orig);
+            if (!guid) return;
+            const custom = view.nicks && view.nicks[guid];
+            const isAdm = view.adminGuid === guid;
+            const wantText = custom || orig;
+            if (el.firstChild && el.firstChild.nodeType === Node.TEXT_NODE) {
+              if (el.firstChild.nodeValue !== wantText) el.firstChild.nodeValue = wantText;
+            } else if (!el.querySelector(".tc-chat-crown")) {
+              el.textContent = wantText;
+            }
+            if (isAdm && !el.querySelector(".tc-chat-crown")) {
+              const cr = document.createElement("span");
+              cr.className = "tc-chat-crown";
+              cr.title = "Администратор канала";
+              cr.innerHTML = ICONS.crown(12);
+              el.appendChild(cr);
+            }
+            const custAv = view.customAvatars && view.customAvatars[guid];
+            if (custAv) {
+              const row = el.closest("article, .yamb-message-row, [class*='message']");
+              const avImg = row && row.querySelector("img[class*='avatar'], .yamb-avatar img, [data-test-tag*='avatar'] img");
+              if (avImg && avImg.getAttribute("src") !== custAv) {
+                avImg.setAttribute("src", custAv);
+              }
+            }
+          });
+        }
+      };
+
+      this._scanChatDom = scan;
+      this._chatObserver = new MutationObserver(() => scan());
+      this._chatObserver.observe(mainEl, { childList: true, subtree: true, characterData: true });
+      scan();
+    }
+
+    rescanChatDom() {
+      if (typeof this._scanChatDom === "function") {
+        try { this._scanChatDom(); } catch {}
+      }
+    }
+
+    pulseAvatar(guid) {
+      if (!guid) return;
+      document.querySelectorAll(`[data-tc-speak-guid="${CSS.escape(guid)}"], [data-guid="${CSS.escape(guid)}"] .tc-avatar-md, [data-guid="${CSS.escape(guid)}"] .tc-avatar-sm`).forEach((el) => {
+        el.removeAttribute("data-tc-tip-pulse");
+        void el.offsetWidth;
+        el.setAttribute("data-tc-tip-pulse", "1");
+        setTimeout(() => el.removeAttribute("data-tc-tip-pulse"), 2100);
+      });
+    }
+
+    roomIconHtml(room, size = 16) {
+      if (room && room.icon) return `<span class="tc-room-emoji">${esc(room.icon)}</span>`;
+      return ICONS.speaker(size);
+    }
+
+    updateSpeakingDom(guid, isSpeaking) {
+      if (!guid) return;
+      document.querySelectorAll("[data-tc-speak-guid]").forEach((el) => {
+        if (el.getAttribute("data-tc-speak-guid") === guid) {
+          el.classList.toggle("speaking", !!isSpeaking);
+        }
+      });
+    }
+
+    // ---------- Render Root ----------
+    render() {
+      if (!this.els.rail) return;
+      this.renderGuildRail();
+      this.renderSidebar();
+      this.renderStage();
+      this.scheduleDockSync();
+    }
+
+    renderGuildRail() {
+      const chats = NS.Sync.getChannels();
+      const isHome = NS.Sync.homeMode;
+      const activeId = !isHome ? NS.Sync.activeChannelId : null;
+      const inVoiceCh = NS.Sync.activeChannelId && NS.Sync.activeRoomId ? NS.Sync.activeChannelId : null;
+
+      let html = `
+        <div class="tc-guild-wrap ${isHome ? "active" : ""}" title="Друзья и личные сообщения">
+          <div class="tc-guild-pill"></div>
+          <button class="tc-guild-btn" data-act="home">${ICONS.discordLogo(26)}</button>
+        </div>
+        <div class="tc-guild-sep"></div>
+      `;
+
+      for (const chat of chats) {
+        const view = NS.Sync.getChannelView(chat.chat_id);
+        const unread = NS.Api.getUnreadCount(chat.chat_id);
+        const isActive = chat.chat_id === activeId;
+        const hasVoiceUsers = Array.from(view.presenceByRoom.values()).some((arr) => arr.length > 0);
+        const [c1, c2] = hashColor(chat.chat_id);
+        const bgStyle = view.color && !isActive
+          ? `style="background:${esc(view.color)}"`
+          : !isActive
+          ? `style="background:linear-gradient(135deg,${c1},${c2})"`
+          : "";
+
+        let inner = "";
+        const chUrl = NS.Sync.getChannelAvatarUrl(chat.chat_id);
+        const ini = esc(initials(chat.name || "Канал"));
+        if (view.channelAvatar) {
+          inner = `<img class="tc-guild-img" src="${esc(view.channelAvatar)}" alt="" onerror="this.parentNode.textContent='${ini}'"/>`;
+        } else if (view.icon) {
+          inner = `<span>${esc(view.icon)}</span>`;
+        } else {
+          inner = chUrl
+            ? `<img class="tc-guild-img" src="${esc(chUrl)}" alt="" onerror="this.parentNode.textContent='${ini}'"/>`
+            : ini;
+        }
+
+        html += `
+          <div class="tc-guild-wrap ${isActive ? "active" : ""} ${unread > 0 ? "unread" : ""}"
+               data-tc-ctx="channel" data-chat-id="${esc(chat.chat_id)}"
+               title="${esc(chat.name || "Канал")}">
+            <div class="tc-guild-pill"></div>
+            <button class="tc-guild-btn" data-act="select-ch" data-chat-id="${esc(chat.chat_id)}" ${bgStyle}>
+              ${inner}
+              ${unread > 0 ? `<span class="tc-guild-badge">${unread > 99 ? "99+" : unread}</span>` : ""}
+              ${(hasVoiceUsers || inVoiceCh === chat.chat_id) ? `<span class="tc-guild-voice-dot"></span>` : ""}
+            </button>
+          </div>
+        `;
+      }
+
+      html += `
+        <div class="tc-guild-wrap" title="Создать или войти в канал">
+          <div class="tc-guild-pill"></div>
+          <button class="tc-guild-btn tc-guild-action" data-act="create-join">${ICONS.plus(22)}</button>
+        </div>
+        <div class="tc-rail-spacer"></div>
+        <div class="tc-guild-sep"></div>
+        <div class="tc-guild-wrap" title="Классический вид Яндекс Телемоста">
+          <div class="tc-guild-pill"></div>
+          <button class="tc-guild-btn tc-guild-neutral" data-act="classic">${ICONS.classic(19)}</button>
+        </div>
+        <div class="tc-guild-wrap" title="Настройки YanTrixcord">
+          <div class="tc-guild-pill"></div>
+          <button class="tc-guild-btn tc-guild-neutral" data-act="settings" style="position:relative">
+            ${ICONS.settings(20)}
+            ${NS.Sync.updaterState && NS.Sync.updaterState.hasUpdate ? `<span class="tc-upd-dot" title="Доступно обновление"></span>` : ""}
+          </button>
+        </div>
+      `;
+
+      const rail = this.els.rail;
+      rail.innerHTML = html;
+
+      rail.querySelectorAll("[data-act='select-ch']").forEach((btn) => {
+        btn.onclick = () => NS.Sync.setActiveChannel(btn.dataset.chatId);
+      });
+      rail.querySelectorAll("[data-tc-ctx='channel']").forEach((wrap) => {
+        wrap.oncontextmenu = (e) => {
+          e.preventDefault();
+          this.openChannelContextMenu(e, wrap.dataset.chatId);
+        };
+      });
+      const homeBtn = rail.querySelector("[data-act='home']");
+      if (homeBtn) homeBtn.onclick = () => NS.Sync.setHomeMode();
+      rail.querySelector("[data-act='create-join']").onclick = () => this.openCreateOrJoinModal();
+      rail.querySelector("[data-act='classic']").onclick = () => this.setClassicMode(true);
+      rail.querySelector("[data-act='settings']").onclick = () => this.openSettings("account");
+    }
+
+    renderSidebar() {
+      const isHome = NS.Sync.homeMode;
+      const chId = !isHome ? NS.Sync.activeChannelId : null;
+      const view = chId ? NS.Sync.getChannelView(chId) : null;
+      const myGuid = NS.Api.getMyGuid();
+      const me = NS.Api.getUser(myGuid);
+      const myName = chId ? NS.Sync.getDisplayName(chId, myGuid) : (me && (me.display_name || me.public_name || me.nickname)) || "Вы";
+      const myStatus = NS.Api.getUserPresenceStatus(myGuid, chId);
+
+      let headerHtml = "";
+      let bodyHtml = `<div class="tc-sidebar-body tc-scroll">`;
+
+      if (isHome) {
+        headerHtml = `
+          <div class="tc-chan-header" data-act="home-search">
+            <div class="tc-chan-header-title">${ICONS.friends(16)} <span class="tc-ellipsis">Личные чаты</span></div>
+            <button class="tc-cat-add" data-act="new-dm" title="Найти человека">${ICONS.plus(14)}</button>
+          </div>
+        `;
+        const dms = NS.Api.getDirectChats();
+        bodyHtml += `
+          <div>
+            <div class="tc-cat-header">
+              <span>Личные сообщения (${dms.length})</span>
+            </div>
+        `;
+        if (dms.length === 0) {
+          bodyHtml += `<div style="padding:10px;font-size:12px;color:var(--tc-text-muted)">Нет личных переписок. Нажмите «Добавить друга» на экране справа.</div>`;
+        }
+        for (const dm of dms) {
+          const pName = (dm.partner && (dm.partner.display_name || dm.partner.public_name || dm.partner.nickname)) || dm.chat.name || "Собеседник";
+          const dotCls = NS.Api.getUserPresenceStatus(dm.partnerGuid);
+          const unread = NS.Api.getUnreadCount(dm.chat.chat_id);
+          const activeDm = NS.Sync.activeDmChatId === dm.chat.chat_id;
+          bodyHtml += `
+            <div class="tc-member-row ${activeDm ? "active" : ""}" data-act="open-dm" data-chat-id="${esc(dm.chat.chat_id)}">
+              <div class="tc-member-left">
+                <div class="tc-avatar-md-wrap">
+                  ${avatarHtml(dm.partner || dm.chat, pName, "tc-avatar-md")}
+                  ${statusBadgeHtml(dotCls, 12)}
+                </div>
+                <div class="tc-member-info">
+                  <div class="tc-member-name"><span>${esc(pName)}</span></div>
+                  <div class="tc-member-sub">${esc(statusLabel(dotCls))}</div>
+                </div>
+              </div>
+              ${unread > 0 ? `<span class="tc-room-count" style="background:var(--tc-red);color:#fff">${unread}</span>` : ""}
+            </div>
+          `;
+        }
+        bodyHtml += `</div>`;
+      } else {
+        headerHtml = `
+          <div class="tc-chan-header" data-act="chan-menu">
+            <div class="tc-chan-header-title">
+              ${view && view.isAdmin ? `<span class="tc-admin-crown" title="Вы админ этого канала">${ICONS.crown(14)}</span>` : ""}
+              <span class="tc-ellipsis">${esc((view && view.chat && view.chat.name) || "Выберите канал")}</span>
+            </div>
+            ${ICONS.chevronDown(16)}
+          </div>
+        `;
+
+        if (view) {
+          const roomCount = view.rooms.length;
+          const canAddRoom = view.isAdmin && roomCount < NS.PROTOCOL.MAX_ROOMS;
+          bodyHtml += `
+            <div>
+              <div class="tc-cat-header">
+                <div class="tc-cat-label" data-act="toggle-rooms">
+                  ${ICONS.chevronDown(12)}
+                  <span>Голосовые комнаты (${roomCount}/${NS.PROTOCOL.MAX_ROOMS})</span>
+                </div>
+                ${view.isAdmin ? `
+                  <button class="tc-cat-add" data-act="add-room" ${canAddRoom ? "" : "disabled"}
+                          title="${canAddRoom ? "Создать комнату" : `Лимит: ${NS.PROTOCOL.MAX_ROOMS} комнат`}">
+                    ${ICONS.plus(14)}
+                  </button>` : ""}
+              </div>
+          `;
+
+          if (this.roomsExpanded) {
+            if (view.rooms.length === 0) {
+              bodyHtml += `<div style="padding:8px 10px;font-size:12px;color:var(--tc-text-muted)">
+                ${view.isAdmin ? `Нажмите + чтобы создать комнату (до ${NS.PROTOCOL.MAX_ROOMS} шт.)` : "Админ ещё не создал комнаты"}
+              </div>`;
+            }
+            for (const room of view.rooms) {
+              const isActiveRoom = NS.Sync.activeChannelId === chId && NS.Sync.activeRoomId === room.id;
+              const occupants = view.presenceByRoom.get(room.id) || [];
+              bodyHtml += `
+                <div class="tc-room-group">
+                  <div class="tc-room-row ${isActiveRoom ? "active" : ""}"
+                       data-act="join-room" data-room-id="${esc(room.id)}" data-tc-ctx="room">
+                    <div class="tc-room-left">
+                      <span class="tc-room-icon">${this.roomIconHtml(room, 16)}</span>
+                      <span class="tc-room-name">${esc(room.name)}</span>
+                    </div>
+                    <div class="tc-room-right">
+                      <div class="tc-room-hover-acts">
+                        <button class="tc-room-mini-btn" data-act="copy-room" data-room-id="${esc(room.id)}" title="Копировать ссылку">${ICONS.copy(12)}</button>
+                        ${view.isAdmin ? `<button class="tc-room-mini-btn" data-act="edit-room" data-room-id="${esc(room.id)}" title="Переименовать">${ICONS.edit(12)}</button>` : ""}
+                      </div>
+                      ${occupants.length > 0 ? `<span class="tc-room-count">${occupants.length}</span>` : ""}
+                    </div>
+                  </div>
+                  <div class="tc-voice-users">
+              `;
+              for (const occ of occupants) {
+                const u = NS.Api.getUser(occ.guid);
+                const dName = NS.Sync.getDisplayName(chId, occ.guid);
+                const isOccAdmin = occ.guid === view.adminGuid;
+                const isSpeak = !!occ.speaking && !occ.muted && !occ.deafened && !occ.serverMuted;
+                const avUrl = NS.Sync.getMemberAvatarUrl(chId, occ.guid);
+                bodyHtml += `
+                  <div class="tc-voice-user" data-tc-ctx="member" data-tc-popout="1" data-guid="${esc(occ.guid)}" data-room-id="${esc(room.id)}">
+                    <div class="tc-voice-user-left">
+                      <div class="tc-avatar-sm ${isSpeak ? "speaking" : ""}" data-tc-speak-guid="${esc(occ.guid)}" style="background:linear-gradient(135deg,${hashColor(occ.guid)[0]},${hashColor(occ.guid)[1]})">
+                        ${avUrl ? `<img src="${esc(avUrl)}" alt="" onerror="this.parentNode.textContent='${esc(initials(dName))}'"/>` : esc(initials(dName))}
+                      </div>
+                      <span class="tc-voice-user-name">${esc(dName)}</span>
+                      ${isOccAdmin ? `<span class="tc-admin-crown" title="Админ">${ICONS.crown(11)}</span>` : ""}
+                    </div>
+                    <div class="tc-voice-flags">
+                      ${occ.hdStream ? `<span class="tc-live-pill hd" title="HD 60 FPS стрим">HD 60</span>` : (occ.stream ? `<span class="tc-live-pill">LIVE</span>` : "")}
+                      ${occ.cam ? ICONS.cam(12) : ""}
+                      ${occ.voiceFx && occ.voiceFx !== "none" ? `<span style="color:#c084fc;display:inline-flex" title="Эффект голоса">${ICONS.wand(12)}</span>` : ""}
+                      ${occ.serverMuted ? `<span class="tc-flag-muted" title="Заглушён админом">${ICONS.serverMute(13)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(13)}</span>` : "")}
+                      ${occ.deafened ? `<span class="tc-flag-muted">${ICONS.headphonesOff(13)}</span>` : ""}
+                    </div>
+                  </div>
+                `;
+              }
+              bodyHtml += `</div></div>`;
+            }
+          }
+          bodyHtml += `</div>`;
+
+          const uniqMembers = Array.isArray(view.members) ? view.members : [];
+          bodyHtml += `
+            <div>
+              <div class="tc-cat-header">
+                <div class="tc-cat-label" data-act="toggle-members">
+                  ${ICONS.chevronDown(12)}
+                  <span>Участники (${Math.max(uniqMembers.length, view.chat?.members_count || 0)})</span>
+                </div>
+                <button class="tc-cat-add" data-act="invite" title="Пригласить друзей">
+                  ${ICONS.invite(14)}
+                </button>
+              </div>
+          `;
+          if (this.membersExpanded) {
+            for (const guid of uniqMembers) {
+              const u = NS.Api.getUser(guid);
+              const dName = NS.Sync.getDisplayName(chId, guid);
+              const isAdm = guid === view.adminGuid;
+              const role = NS.Sync.getMemberRole(chId, guid);
+              const dotCls = NS.Api.getUserPresenceStatus(guid, chId);
+              const roleLabel = role.id ? role.label : "";
+              const subTxt = roleLabel ? `${roleLabel} • ${statusLabel(dotCls)}` : statusLabel(dotCls);
+              const isLocMuted = guid !== myGuid && NS.Sync.isUserLocallyMuted(guid);
+              const avUrl = NS.Sync.getMemberAvatarUrl(chId, guid);
+              bodyHtml += `
+                <div class="tc-member-row ${dotCls === "offline" ? "offline" : ""}" data-tc-ctx="member" data-tc-popout="1" data-guid="${esc(guid)}">
+                  <div class="tc-member-left">
+                    <div class="tc-avatar-md-wrap">
+                      ${avatarHtml(u, dName, "tc-avatar-md", "", avUrl)}
+                      ${statusBadgeHtml(dotCls, 12)}
+                    </div>
+                    <div class="tc-member-info">
+                      <div class="tc-member-name">
+                        <span>${esc(dName)}</span>
+                        ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(12)}</span>` : (role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
+                      </div>
+                      <div class="tc-member-sub">${esc(subTxt)}</div>
+                    </div>
+                  </div>
+                  ${isLocMuted ? `<span class="tc-flag-muted" title="Заглушён локально">${ICONS.volumeOff(13)}</span>` : ""}
+                </div>
+              `;
+            }
+          }
+          bodyHtml += `</div>`;
+
+          // Admin-only Banned Members list directly below Participants
+          const bannedEntries = Object.entries(view.banned || {});
+          if (view.isAdmin && bannedEntries.length > 0) {
+            bodyHtml += `
+              <div>
+                <div class="tc-cat-header">
+                  <div class="tc-cat-label" data-act="toggle-banned">
+                    ${ICONS.chevronDown(12)}
+                    <span>Забанены (${bannedEntries.length})</span>
+                  </div>
+                </div>
+            `;
+            if (this.bannedExpanded) {
+              for (const [bGuid, bInfo] of bannedEntries) {
+                const u = NS.Api.getUser(bGuid);
+                const bName = (bInfo && bInfo.name) || (u && (u.display_name || u.public_name || u.nickname)) || bGuid.slice(0, 8);
+                bodyHtml += `
+                  <div class="tc-banned-row" data-ban-guid="${esc(bGuid)}">
+                    <div class="tc-banned-row-left">
+                      ${avatarHtml(u, bName, "tc-avatar-sm")}
+                      <span class="tc-banned-name" title="${esc(bGuid)}">${esc(bName)}</span>
+                    </div>
+                    <button type="button" class="tc-unban-btn" data-act="unban-member" data-guid="${esc(bGuid)}">Разбанить</button>
+                  </div>
+                `;
+              }
+            }
+            bodyHtml += `</div>`;
+          }
+        } else {
+          bodyHtml += `<div style="padding:16px;text-align:center;color:var(--tc-text-muted);font-size:13px">
+            Создайте канал кнопкой <b>+</b> слева, чтобы начать общение с друзьями.
+          </div>`;
+        }
+      }
+      bodyHtml += `</div>`;
+
+      // Active Voice Connection Panel
+      let voicePanelHtml = "";
+      if (NS.Sync.activeRoomId && NS.Sync.activeChannelId) {
+        const vView = NS.Sync.getChannelView(NS.Sync.activeChannelId);
+        const rObj = vView && vView.rooms.find((r) => r.id === NS.Sync.activeRoomId);
+        const curFxId = (NS.Sync.audioPrefs && NS.Sync.audioPrefs.voiceEffect) || "none";
+        const curFxMeta = NS.VoiceFx ? NS.VoiceFx.getEffectMeta(curFxId) : null;
+        const fxBadgeHtml = (curFxId !== "none" && curFxMeta) ? `
+          <div class="tc-vfx-badge" title="Активный эффект голоса">
+            ${ICONS.wand(12)} <span>${esc(curFxMeta.name)}</span>
+            <button type="button" class="tc-vfx-clear" data-act="clear-vfx" title="Выключить эффект">×</button>
+          </div>
+        ` : "";
+        voicePanelHtml = `
+          <div class="tc-voice-panel">
+            <div class="tc-voice-panel-top">
+              <div class="tc-voice-status-text">
+                <div class="tc-voice-status-title">${ICONS.signal(13)} <span>Голосовая связь</span></div>
+                <div class="tc-voice-status-sub">${esc((rObj && rObj.name) || "Комната")} • ${esc((vView && vView.chat && vView.chat.name) || "")}</div>
+              </div>
+              <button class="tc-icon-btn danger-active" data-act="leave-room" title="Отключиться">${ICONS.hangup(16)}</button>
+            </div>
+            ${fxBadgeHtml}
+            <div class="tc-voice-panel-actions">
+              <button class="tc-vp-btn ${NS.Sync.selfCamera ? "active" : ""}" data-act="toggle-cam" title="Камера">
+                ${NS.Sync.selfCamera ? ICONS.cam(14) : ICONS.camOff(14)} <span>Камера</span>
+              </button>
+              <button class="tc-vp-btn ${(NS.Sync.selfStreaming || !!NS.Sync.selfHdStream) ? "streaming" : ""}" data-act="toggle-stream" title="Стрим экрана">
+                ${ICONS.screenShare(14)} <span>${(NS.Sync.selfStreaming || !!NS.Sync.selfHdStream) ? "В эфире" : "Стрим"}</span>
+              </button>
+              <button class="tc-vp-btn ${this.docked ? "active" : ""}" data-act="toggle-dock" title="Окно звонка">
+                ${this.docked ? ICONS.dock(14) : ICONS.popout(14)} <span>${this.docked ? "В окне" : "Поверх"}</span>
+              </button>
+            </div>
+          </div>
+        `;
+      }
+
+      const myAvUrl = chId ? NS.Sync.getMemberAvatarUrl(chId, myGuid) : NS.Api.getAvatarUrl(me);
+      const userPanelHtml = `
+        <div class="tc-user-panel">
+          <div class="tc-user-me" data-act="open-my-status" title="Сменить статус или открыть профиль">
+            <div class="tc-avatar-md-wrap">
+              ${avatarHtml(me, myName, "tc-avatar-md", "", myAvUrl)}
+              ${statusBadgeHtml(myStatus, 12)}
+            </div>
+            <div class="tc-user-me-text">
+              <div class="tc-user-me-name">${esc(myName)}</div>
+              <div class="tc-user-me-sub">${NS.Sync.selfDeafened ? "Звук выкл." : NS.Sync.selfServerMuted ? "Заглушён адм." : NS.Sync.selfMuted ? "Без микро" : esc(statusLabel(myStatus))}</div>
+            </div>
+          </div>
+          <div class="tc-user-controls">
+            <div class="tc-split-btn">
+              <button class="tc-icon-btn ${NS.Sync.selfMuted ? "danger-active" : ""}" data-act="toggle-mute" title="Микрофон">
+                ${NS.Sync.selfMuted ? ICONS.micOff(16) : ICONS.mic(16)}
+              </button>
+              <button class="tc-split-arrow" data-act="mic-menu" title="Источник микрофона, профиль и эффекты">
+                ${ICONS.chevronUp(11)}
+              </button>
+            </div>
+            <div class="tc-split-btn">
+              <button class="tc-icon-btn ${NS.Sync.selfDeafened ? "danger-active" : ""}" data-act="toggle-deafen" title="Отключить звук (Deafen)">
+                ${NS.Sync.selfDeafened ? ICONS.headphonesOff(16) : ICONS.headphones(16)}
+              </button>
+              <button class="tc-split-arrow" data-act="audio-menu" title="Устройство вывода и громкость">
+                ${ICONS.chevronUp(11)}
+              </button>
+            </div>
+            <button class="tc-icon-btn" data-act="settings" title="Настройки YanTrixcord" style="position:relative">
+              ${ICONS.settings(17)}
+              ${NS.Sync.updaterState && NS.Sync.updaterState.hasUpdate ? `<span class="tc-upd-dot" style="top:3px;right:3px;width:7px;height:7px"></span>` : ""}
+            </button>
+          </div>
+        </div>
+      `;
+
+      const sb = this.els.sidebar;
+      sb.innerHTML = headerHtml + bodyHtml + voicePanelHtml + userPanelHtml;
+
+      // Wire sidebar events
+      if (isHome) {
+        const newDm = sb.querySelector("[data-act='new-dm']");
+        if (newDm) newDm.onclick = (e) => { e.stopPropagation(); this.friendsTab = "add"; this.renderStage(); };
+        sb.querySelectorAll("[data-act='open-dm']").forEach((el) => {
+          el.onclick = () => NS.Sync.setHomeMode(el.dataset.chatId);
+        });
+      } else {
+        const chHead = sb.querySelector("[data-act='chan-menu']");
+        if (chHead && chId) chHead.onclick = (e) => this.openChannelContextMenu(e, chId);
+
+        const togRooms = sb.querySelector("[data-act='toggle-rooms']");
+        if (togRooms) togRooms.onclick = () => { this.roomsExpanded = !this.roomsExpanded; this.renderSidebar(); };
+
+        const togMembers = sb.querySelector("[data-act='toggle-members']");
+        if (togMembers) togMembers.onclick = () => { this.membersExpanded = !this.membersExpanded; this.renderSidebar(); };
+
+        const togBanned = sb.querySelector("[data-act='toggle-banned']");
+        if (togBanned) togBanned.onclick = () => { this.bannedExpanded = !this.bannedExpanded; this.renderSidebar(); };
+
+        sb.querySelectorAll("[data-act='unban-member']").forEach((b) => {
+          b.onclick = async (e) => {
+            e.stopPropagation();
+            b.disabled = true;
+            try {
+              await NS.Sync.unbanMember(chId, b.dataset.guid);
+              this.toast("Участник разбанен — теперь он сможет войти по ссылке", "success");
+            } catch (err) {
+              b.disabled = false;
+              this.toast((err && err.message) || "Ошибка разбана", "error");
+            }
+          };
+        });
+
+        const addRoomBtn = sb.querySelector("[data-act='add-room']");
+        if (addRoomBtn) addRoomBtn.onclick = () => this.openCreateRoomModal(chId);
+
+        const invBtn = sb.querySelector("[data-act='invite']");
+        if (invBtn) invBtn.onclick = () => this.openInviteModal(chId);
+
+        sb.querySelectorAll("[data-act='copy-room']").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const r = view && view.rooms.find((x) => x.id === b.dataset.roomId);
+            if (r) {
+              navigator.clipboard.writeText(r.url).catch(() => {});
+              this.toast("Ссылка комнаты скопирована", "success");
+            }
+          };
+        });
+        sb.querySelectorAll("[data-act='edit-room']").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const r = view && view.rooms.find((x) => x.id === b.dataset.roomId);
+            if (r) this.openRenameRoomModal(chId, r);
+          };
+        });
+
+        sb.querySelectorAll("[data-act='join-room']").forEach((el) => {
+          el.onclick = () => this.handleJoinRoom(chId, el.dataset.roomId);
+          el.oncontextmenu = (e) => {
+            e.preventDefault();
+            this.openRoomContextMenu(e, chId, el.dataset.roomId);
+          };
+        });
+
+        sb.querySelectorAll("[data-tc-ctx='member']").forEach((el) => {
+          el.onclick = (e) => {
+            if (el.dataset.tcPopout) this.openProfilePopout(e, chId, el.dataset.guid, el.dataset.roomId || null);
+          };
+          el.oncontextmenu = (e) => {
+            e.preventDefault();
+            this.openMemberContextMenu(e, chId, el.dataset.guid, el.dataset.roomId || null);
+          };
+        });
+      }
+
+      const leaveBtn = sb.querySelector("[data-act='leave-room']");
+      if (leaveBtn) leaveBtn.onclick = () => NS.Sync.leaveRoom();
+      const clearVfxBtn = sb.querySelector("[data-act='clear-vfx']");
+      if (clearVfxBtn) clearVfxBtn.onclick = () => NS.Sync.setVoiceEffect("none");
+      const camBtn = sb.querySelector("[data-act='toggle-cam']");
+      if (camBtn) camBtn.onclick = () => NS.Sync.toggleCamera();
+      const strBtn = sb.querySelector("[data-act='toggle-stream']");
+      if (strBtn) strBtn.onclick = () => NS.Sync.toggleStream();
+      const dockBtn = sb.querySelector("[data-act='toggle-dock']");
+      if (dockBtn) dockBtn.onclick = () => this.toggleDocked();
+
+      const stBtn = sb.querySelector("[data-act='open-my-status']");
+      if (stBtn) stBtn.onclick = (e) => this.openMyStatusMenu(e);
+      sb.querySelector("[data-act='toggle-mute']").onclick = () => NS.Sync.toggleMute();
+      sb.querySelector("[data-act='toggle-deafen']").onclick = () => NS.Sync.toggleDeafen();
+      const micMenuBtn = sb.querySelector("[data-act='mic-menu']");
+      if (micMenuBtn) micMenuBtn.onclick = (e) => { e.stopPropagation(); this.openAudioPopover("mic", micMenuBtn); };
+      const audioMenuBtn = sb.querySelector("[data-act='audio-menu']");
+      if (audioMenuBtn) audioMenuBtn.onclick = (e) => { e.stopPropagation(); this.openAudioPopover("out", audioMenuBtn); };
+      sb.querySelector("[data-act='settings']").onclick = () => this.openSettings("account");
+    }
+
+    renderStageHeader() {
+      const hdr = this.els.stage.querySelector(".tc-stage-header");
+      if (!hdr) return;
+
+      if (NS.Sync.homeMode) {
+        hdr.innerHTML = `
+          <div class="tc-stage-title">
+            ${ICONS.friends(18)}
+            <span>Друзья</span>
+            <button class="tc-pill-btn ${this.friendsTab === "online" ? "active" : ""}" data-ftab="online">В сети</button>
+            <button class="tc-pill-btn ${this.friendsTab === "all" ? "active" : ""}" data-ftab="all">Все</button>
+            <button class="tc-pill-btn ${this.friendsTab === "add" ? "active" : ""}" data-ftab="add" style="background:var(--tc-green);border-color:var(--tc-green);color:#fff">Добавить друга</button>
+          </div>
+          <div class="tc-stage-actions">
+            <button class="tc-pill-btn ${!this.chatCollapsed ? "active" : ""}" data-act="toggle-chat">
+              ${ICONS.chat(14)} <span>Чат</span>
+            </button>
+          </div>
+        `;
+        hdr.querySelectorAll("[data-ftab]").forEach((b) => {
+          b.onclick = () => { this.friendsTab = b.dataset.ftab; this.renderStage(); };
+        });
+        hdr.querySelector("[data-act='toggle-chat']").onclick = () => this.toggleChat();
+        return;
+      }
+
+      const chId = NS.Sync.activeChannelId;
+      const view = chId ? NS.Sync.getChannelView(chId) : null;
+      const room = view && NS.Sync.activeRoomId ? view.rooms.find((r) => r.id === NS.Sync.activeRoomId) : null;
+      const liveStreamers = [];
+      if (view) {
+        for (const list of view.presenceByRoom.values()) {
+          for (const p of list) if (p.stream) liveStreamers.push(p);
+        }
+      }
+      const firstStreamer = liveStreamers.length > 0 ? liveStreamers[0] : null;
+      const firstStreamerName = firstStreamer ? NS.Sync.getDisplayName(chId, firstStreamer.guid) : "";
+
+      hdr.innerHTML = `
+        <div class="tc-stage-title">
+          ${room ? ICONS.speaker(18) : ICONS.discordLogo(19)}
+          <span>${esc(room ? room.name : (view && view.chat && view.chat.name) || "YanTrixcord")}</span>
+          ${room && NS.Sync.callStartedAt ? `<span id="tc-live-call-timer" class="tc-call-timer">${formatDuration(Date.now() - NS.Sync.callStartedAt)}</span>` : ""}
+          <span class="tc-stage-subtitle">
+            ${room ? esc((view && view.chat && view.chat.name) || "") : `${view ? view.rooms.length : 0}/${NS.PROTOCOL.MAX_ROOMS} комнат`}
+          </span>
+          ${firstStreamer ? `<span class="tc-live-pill ${firstStreamer.hdStream ? "hd" : ""}">${firstStreamer.hdStream ? "HD 60" : "В ЭФИРЕ"} • ${esc(firstStreamerName)}</span>` : ""}
+        </div>
+        <div class="tc-stage-actions">
+          ${room ? `
+            <div class="tc-seg-group" title="Формат отображения трансляции и звонка">
+              <button class="tc-seg-btn ${this.stageMode === "embedded" ? "active" : ""}" data-smode="embedded">${ICONS.dock(13)}<span>В центре</span></button>
+              <button class="tc-seg-btn ${this.stageMode === "fullscreen" ? "active" : ""}" data-smode="fullscreen">${ICONS.fullscreen(13)}<span>Весь экран</span></button>
+              <button class="tc-seg-btn ${this.stageMode === "popout" ? "active" : ""}" data-smode="popout">${ICONS.popout(13)}<span>Окно</span></button>
+            </div>` : ""}
+          ${chId && this.stageMode !== "fullscreen" ? `
+            <button class="tc-pill-btn" data-act="invite">
+              ${ICONS.invite(14)} <span>Пригласить</span>
+            </button>` : ""}
+          ${this.stageMode !== "fullscreen" ? `
+            <button class="tc-pill-btn ${!this.chatCollapsed ? "active" : ""}" data-act="toggle-chat">
+              ${ICONS.chat(14)} <span>Чат</span>
+            </button>` : ""}
+        </div>
+      `;
+
+      hdr.querySelectorAll("[data-smode]").forEach((b) => {
+        b.onclick = () => this.setStageMode(b.dataset.smode);
+      });
+      const invBtn = hdr.querySelector("[data-act='invite']");
+      if (invBtn) invBtn.onclick = () => this.openInviteModal(chId);
+      const chBtn = hdr.querySelector("[data-act='toggle-chat']");
+      if (chBtn) chBtn.onclick = () => this.toggleChat();
+    }
+
+    renderStage() {
+      const stg = this.els.stage;
+      let bodyHtml = "";
+
+      if (NS.Sync.homeMode) {
+        if (this.friendsTab === "add") {
+          bodyHtml = `
+            <div class="tc-lobby tc-scroll">
+              <div class="tc-lobby-hero">
+                <div>
+                  <h2>Добавить друга или найти контакт</h2>
+                  <p>Введите имя или @никнейм пользователя в Яндекс Мессенджере / Телемосте.</p>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px">
+                <input id="tc-friend-add-in" class="tc-input" placeholder="Например: @username или имя..." value="${esc(this.friendsSearch)}"/>
+                <button id="tc-friend-add-btn" class="tc-btn tc-btn-primary">Найти</button>
+              </div>
+              <div id="tc-friend-search-res" style="display:flex;flex-direction:column;gap:4px"></div>
+            </div>
+          `;
+        } else {
+          const dms = NS.Api.getDirectChats();
+          const st = NS.Api.getState();
+          const myGuid = NS.Api.getMyGuid();
+          const peopleMap = new Map();
+          for (const d of dms) {
+            if (d.partnerGuid && d.partner) peopleMap.set(d.partnerGuid, d.partner);
+          }
+          for (const u of [...Object.values((st && st.users) || {}), ...NS.Api.extraUsers.values()]) {
+            if (u && u.guid && u.guid !== myGuid && !u.is_robot) peopleMap.set(u.guid, u);
+          }
+          let people = Array.from(peopleMap.values());
+          if (this.friendsTab === "online") {
+            people = people.filter((u) => NS.Api.getUserPresenceStatus(u.guid) !== "offline");
+          }
+          if (this.friendsSearch.trim()) {
+            const lq = this.friendsSearch.trim().toLowerCase();
+            people = people.filter((u) => (u.display_name || u.nickname || "").toLowerCase().includes(lq));
+          }
+
+          bodyHtml = `
+            <div class="tc-lobby tc-scroll">
+              <input id="tc-friends-filter" class="tc-input" placeholder="Поиск друзей..." value="${esc(this.friendsSearch)}"/>
+              <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--tc-text-muted)">
+                ${this.friendsTab === "online" ? "В сети" : "Все контакты"} — ${people.length}
+              </div>
+              <div>
+                ${people.length === 0
+                  ? `<div style="padding:20px;text-align:center;color:var(--tc-text-muted)">Никого не найдено. Перейдите во вкладку «Добавить друга» или создайте канал слева.</div>`
+                  : people.map((u) => {
+                          const nm = u.display_name || u.public_name || u.nickname || u.guid;
+                      const dot = NS.Api.getUserPresenceStatus(u.guid);
+                      return `
+                        <div class="tc-friend-row">
+                          <div class="tc-member-left">
+                            <div class="tc-avatar-md-wrap">
+                              ${avatarHtml(u, nm, "tc-avatar-md")}
+                              ${statusBadgeHtml(dot, 12)}
+                            </div>
+                            <div class="tc-member-info">
+                              <div class="tc-member-name"><span>${esc(nm)}</span></div>
+                              <div class="tc-member-sub">${u.nickname ? "@" + esc(u.nickname) + " • " : ""}${esc(statusLabel(dot))}</div>
+                            </div>
+                          </div>
+                          <div class="tc-friend-acts">
+                            <button class="tc-icon-btn" data-act="dm-msg" data-guid="${esc(u.guid)}" title="Написать сообщение">${ICONS.chat(16)}</button>
+                            <button class="tc-icon-btn" data-act="dm-call" data-guid="${esc(u.guid)}" title="Позвонить">${ICONS.phoneCall(16)}</button>
+                          </div>
+                        </div>
+                      `;
+                    }).join("")}
+              </div>
+            </div>
+          `;
+        }
+
+        stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body">${bodyHtml}</div>`;
+        this.renderStageHeader();
+
+        const filt = stg.querySelector("#tc-friends-filter");
+        if (filt) filt.oninput = () => { this.friendsSearch = filt.value; this.renderStage(); const f2 = stg.querySelector("#tc-friends-filter"); if (f2) { f2.focus(); f2.selectionStart = f2.selectionEnd = f2.value.length; } };
+
+        const addIn = stg.querySelector("#tc-friend-add-in");
+        const addBtn = stg.querySelector("#tc-friend-add-btn");
+        if (addIn && addBtn) {
+          const runSearch = async () => {
+            this.friendsSearch = addIn.value;
+            const resBox = stg.querySelector("#tc-friend-search-res");
+            resBox.innerHTML = `<div style="color:var(--tc-text-muted);padding:8px">Поиск...</div>`;
+            const found = await NS.Api.searchUsers(addIn.value);
+            resBox.innerHTML = found.length
+              ? found.map((u) => {
+                  const nm = u.display_name || u.public_name || u.nickname || u.guid;
+                  return `
+                    <div class="tc-friend-row">
+                      <div class="tc-member-left">${avatarHtml(u, nm, "tc-avatar-md")}<div><div class="tc-member-name">${esc(nm)}</div><div class="tc-member-sub">${u.nickname ? "@" + esc(u.nickname) : ""}</div></div></div>
+                      <div class="tc-friend-acts">
+                        <button class="tc-btn tc-btn-primary" style="height:30px;font-size:12px" data-act="dm-msg" data-guid="${esc(u.guid)}">Написать</button>
+                        <button class="tc-btn tc-btn-success" style="height:30px;font-size:12px" data-act="dm-call" data-guid="${esc(u.guid)}">Позвонить</button>
+                      </div>
+                    </div>
+                  `;
+                }).join("")
+              : `<div style="color:var(--tc-text-muted);padding:8px">Пользователи не найдены</div>`;
+            resBox.querySelectorAll("[data-act='dm-msg']").forEach((b) => (b.onclick = () => this.openDmByGuid(b.dataset.guid)));
+            resBox.querySelectorAll("[data-act='dm-call']").forEach((b) => (b.onclick = () => this.callUserByGuid(b.dataset.guid)));
+          };
+          addBtn.onclick = runSearch;
+          addIn.onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
+        }
+        stg.querySelectorAll("[data-act='dm-msg']").forEach((b) => (b.onclick = () => this.openDmByGuid(b.dataset.guid)));
+        stg.querySelectorAll("[data-act='dm-call']").forEach((b) => (b.onclick = () => this.callUserByGuid(b.dataset.guid)));
+        return;
+      }
+
+      // Channel Mode
+      const chId = NS.Sync.activeChannelId;
+      const view = chId ? NS.Sync.getChannelView(chId) : null;
+      const inThisChannel = chId && NS.Sync.activeRoomId && NS.Sync.activeChannelId === chId;
+      const activeRoom = inThisChannel && view ? view.rooms.find((r) => r.id === NS.Sync.activeRoomId) : null;
+
+      if (activeRoom) {
+        const occupants = view.presenceByRoom.get(activeRoom.id) || [];
+        const hasStreamer = occupants.some((o) => o.stream);
+        const myGuid = NS.Api.getMyGuid();
+        const peerHdStreamer = occupants.find((o) => o.guid !== myGuid && o.hdStream && o.hdStream.id);
+        const isWatchingPeerHd = !!(NS.Sync.watchingHdStream && peerHdStreamer && NS.Sync.watchingHdStream.id === peerHdStreamer.hdStream.id);
+        const isSelfHd = !!NS.Sync.selfHdStream;
+        const hdOverlayActive = !!(NS.Sync.watchingHdStream || (isSelfHd && NS.Sync.showSelfHdInStage));
+
+        let hdBannerHtml = "";
+        if (isSelfHd) {
+          hdBannerHtml = `
+            <div class="tc-hd-banner">
+              <div class="tc-hd-banner-left">
+                <span class="tc-live-pill hd">HD 60 FPS</span>
+                <span>Вы ведёте HD-стрим (${esc(NS.Sync.selfHdStream.label || "FullHD 60 FPS")})</span>
+              </div>
+              <div class="tc-hd-banner-acts">
+                <button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="toggle-self-hd">
+                  ${NS.Sync.showSelfHdInStage ? "Скрыть своё окно" : "Показать своё окно"}
+                </button>
+                <button class="tc-btn tc-btn-danger" style="height:26px;padding:0 10px;font-size:12px" data-act="stop-hd">Остановить HD</button>
+              </div>
+            </div>
+          `;
+        } else if (peerHdStreamer) {
+          const pName = NS.Sync.getDisplayName(chId, peerHdStreamer.guid);
+          hdBannerHtml = `
+            <div class="tc-hd-banner">
+              <div class="tc-hd-banner-left">
+                <span class="tc-live-pill hd">HD 60 FPS</span>
+                <span>${esc(pName)} стримит в ${esc(peerHdStreamer.hdStream.label || "FullHD 60 FPS")}</span>
+              </div>
+              <div class="tc-hd-banner-acts">
+                ${isWatchingPeerHd
+                  ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="unwatch-hd">Свернуть HD</button>`
+                  : `<button class="tc-btn tc-btn-primary" style="height:26px;padding:0 10px;font-size:12px" data-act="watch-hd" data-hd-guid="${esc(peerHdStreamer.guid)}">Смотреть в HD 60 FPS</button>`}
+              </div>
+            </div>
+          `;
+        }
+
+        let switcherHtml = `<div class="tc-room-switcher">`;
+        for (const rm of view.rooms) {
+          const isCur = rm.id === activeRoom.id;
+          const cnt = (view.presenceByRoom.get(rm.id) || []).length;
+          switcherHtml += `
+            <button class="tc-switch-pill ${isCur ? "active" : ""}" data-act="join-room" data-room-id="${esc(rm.id)}">
+              ${this.roomIconHtml(rm, 12)} <span>${esc(rm.name)}</span>${cnt > 0 ? ` (${cnt})` : ""}
+            </button>
+          `;
+        }
+        switcherHtml += `</div>`;
+
+        let gridHtml = `<div class="tc-stage-grid">`;
+        for (const occ of occupants) {
+          const u = NS.Api.getUser(occ.guid);
+          const dName = NS.Sync.getDisplayName(chId, occ.guid);
+          const customAv = NS.Sync.getMemberAvatarUrl(chId, occ.guid);
+          const isAdm = occ.guid === view.adminGuid;
+          const isSpeak = !!occ.speaking && !occ.muted && !occ.deafened && !occ.serverMuted;
+          gridHtml += `
+            <div class="tc-stage-tile ${isSpeak ? "speaking" : ""} ${occ.stream ? "streaming" : ""}"
+                 data-tc-ctx="member" data-tc-popout="1" data-tc-speak-guid="${esc(occ.guid)}" data-guid="${esc(occ.guid)}" data-room-id="${esc(activeRoom.id)}">
+              ${avatarHtml(u, dName, "tc-avatar-lg", "", customAv)}
+              <div class="tc-tile-footer">
+                <span class="tc-tile-name">${isAdm ? "👑 " : ""}${esc(dName)}</span>
+                <div class="tc-voice-flags">
+                  ${occ.stream ? (occ.hdStream ? `<span class="tc-live-pill hd">HD 60</span>` : `<span class="tc-live-pill">LIVE</span>`) : ""}
+                  ${occ.serverMuted ? `<span class="tc-flag-muted" title="Заглушён админом">${ICONS.serverMute(14)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(14)}</span>` : "")}
+                  ${occ.deafened ? `<span class="tc-flag-muted">${ICONS.headphonesOff(14)}</span>` : ""}
+                </div>
+              </div>
+            </div>
+          `;
+        }
+        gridHtml += `</div>`;
+
+        const hdP = (NS.HdRtc && NS.HdRtc.prefs) || { sharpness: 20, contrast: 100, saturation: 105, showStats: true };
+        const viewerPct = peerHdStreamer && NS.Sync.watchingHdStream ? NS.Sync.getUserVolume(peerHdStreamer.guid) : { vol: 100, muted: false };
+        const hdPlayerHtml = `
+          <div id="tc-hd-player" class="tc-hd-player">
+            <svg width="0" height="0" style="position:absolute">
+              <defs>
+                <filter id="tc-hd-sharpen">
+                  <feConvolveMatrix id="tc-hd-conv" order="3" preserveAlpha="true" kernelMatrix="0 0 0 0 1 0 0 0 0"/>
+                </filter>
+              </defs>
+            </svg>
+            <video id="tc-hd-video" autoplay playsinline muted></video>
+            <div class="tc-hd-overlay-top" style="${hdP.showStats ? "" : "display:none"}">
+              <span class="tc-live-pill hd">${isSelfHd ? "МОЙ СТРИМ" : "HD 60 P2P"}</span>
+              <span id="tc-hd-stats" class="tc-hd-stats-pill">Запуск потока...</span>
+            </div>
+            <div class="tc-hd-enh-pop ${this.hdEnhancerOpen ? "open" : ""}" id="tc-hd-enh-pop">
+              <div style="font-weight:700;color:#fff;font-size:12px">Улучшайзер изображения</div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Резкость</span><span id="tc-enh-s-val">${hdP.sharpness || 0}%</span></div>
+                <input id="tc-enh-s" type="range" min="0" max="100" value="${hdP.sharpness || 0}" style="width:100%"/>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Контрастность</span><span id="tc-enh-c-val">${hdP.contrast || 100}%</span></div>
+                <input id="tc-enh-c" type="range" min="80" max="130" value="${hdP.contrast || 100}" style="width:100%"/>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px"><span>Насыщенность</span><span id="tc-enh-sat-val">${hdP.saturation || 105}%</span></div>
+                <input id="tc-enh-sat" type="range" min="80" max="140" value="${hdP.saturation || 105}" style="width:100%"/>
+              </div>
+              <button id="tc-enh-reset" class="tc-btn tc-btn-ghost" style="height:26px;font-size:11px">Сбросить фильтры</button>
+            </div>
+            <div class="tc-hd-overlay-bot ${this.hdEnhancerOpen ? "pinned" : ""}">
+              <div style="display:flex;align-items:center;gap:8px">
+                ${isWatchingPeerHd ? `
+                  <button class="tc-mini-ctl-btn" data-act="hd-mute" title="Звук стрима">${viewerPct.muted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
+                  <input id="tc-hd-pvol" type="range" min="0" max="200" value="${viewerPct.muted ? 0 : viewerPct.vol}" style="width:86px"/>
+                ` : `<span style="font-size:11px;color:#b5bac1">Локальное превью без эха</span>`}
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button class="tc-mini-ctl-btn ${this.hdEnhancerOpen ? "active" : ""}" data-act="hd-enh-btn" title="Улучшайзер (резкость, контраст, цвет)">${ICONS.sparkles(15)}</button>
+                <button class="tc-mini-ctl-btn" data-act="fs-btn" title="На весь экран">${ICONS.fullscreen(15)}</button>
+                <button class="tc-btn tc-btn-danger" style="height:26px;padding:0 10px;font-size:11px" data-act="${isSelfHd ? "stop-hd" : "unwatch-hd"}">${isSelfHd ? "Стоп" : "Закрыть"}</button>
+              </div>
+            </div>
+          </div>
+        `;
+
+        bodyHtml = `
+          <div class="tc-call-stage">
+            ${switcherHtml}
+            ${hdBannerHtml}
+            <div id="tc-dock-viewport">
+              ${hdOverlayActive
+                ? hdPlayerHtml
+                : (this.docked
+                    ? `<div class="tc-dock-hint">
+                         ${NS.Api.callState.inCall || NS.Sync.liveCallOpen
+                           ? (hasStreamer ? "Стрим и видео транслируются в окне Telemost" : "Вы в голосовой комнате. Видео и демонстрация экрана отображаются здесь.")
+                           : "Подключение к комнате Яндекс Телемоста..."}
+                       </div>`
+                    : gridHtml)}
+            </div>
+            <div class="tc-call-dockbar">
+              <div class="tc-dockbar-center">
+                <button class="tc-ctl-btn ${NS.Sync.selfMuted || NS.Sync.selfServerMuted ? "muted" : ""}" data-act="toggle-mute" title="Микрофон">
+                  ${NS.Sync.selfMuted || NS.Sync.selfServerMuted ? ICONS.micOff(20) : ICONS.mic(20)}
+                </button>
+                <button class="tc-ctl-btn ${NS.Sync.selfCamera ? "active-accent" : ""}" data-act="toggle-cam" title="Камера">
+                  ${NS.Sync.selfCamera ? ICONS.cam(20) : ICONS.camOff(20)}
+                </button>
+                <button class="tc-ctl-btn ${(NS.Sync.selfStreaming || !!NS.Sync.selfHdStream) ? "stream-active" : ""}" data-act="toggle-stream" title="Стрим (Демонстрация экрана)">
+                  ${ICONS.screenShare(20)}
+                </button>
+                <button class="tc-ctl-btn ${NS.Sync.selfDeafened ? "muted" : ""}" data-act="toggle-deafen" title="Отключить звук (Deafen)">
+                  ${NS.Sync.selfDeafened ? ICONS.headphonesOff(20) : ICONS.headphones(20)}
+                </button>
+                <button class="tc-ctl-btn" data-act="call-menu" title="Настройки звонка Телемост (фон, запись)">
+                  ${ICONS.more(20)}
+                </button>
+                <button class="tc-ctl-btn hangup" data-act="leave-room" title="Отключиться от комнаты">
+                  ${ICONS.hangup(22)}
+                </button>
+              </div>
+              <div class="tc-dockbar-right">
+                ${this.docked ? `
+                  <button class="tc-mini-ctl-btn ${this.previewEnabled ? "active" : ""}" data-act="self-preview" title="Превью своего стрима / окна в реальном времени (60 FPS)">
+                    ${this.previewEnabled ? ICONS.eye(16) : ICONS.eyeOff(16)}
+                  </button>` : ""}
+                <button class="tc-mini-ctl-btn ${this.stageMode === "popout" ? "active" : ""}" data-act="popout-btn" title="${this.stageMode === "popout" ? "Вернуть в центр" : "Открыть в отдельном окне"}">
+                  ${this.stageMode === "popout" ? ICONS.dock(16) : ICONS.popout(16)}
+                </button>
+                <button class="tc-mini-ctl-btn ${this.stageMode === "fullscreen" ? "active" : ""}" data-act="fs-btn" title="${this.stageMode === "fullscreen" ? "Выйти из полного экрана (Esc)" : "На весь экран"}">
+                  ${this.stageMode === "fullscreen" ? ICONS.fullscreenExit(16) : ICONS.fullscreen(16)}
+                </button>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (view) {
+        const canCreate = view.isAdmin && view.rooms.length < NS.PROTOCOL.MAX_ROOMS;
+        let cardsHtml = "";
+        for (const r of view.rooms) {
+          const occs = view.presenceByRoom.get(r.id) || [];
+          const hasLive = occs.some((o) => o.stream);
+          const hasHdLive = occs.some((o) => !!o.hdStream);
+          cardsHtml += `
+            <div class="tc-room-card" data-tc-ctx="room" data-room-id="${esc(r.id)}">
+              <div class="tc-room-card-head">
+                <div class="tc-room-card-title">${this.roomIconHtml(r, 18)}<span>${esc(r.name)}</span></div>
+                ${hasHdLive ? `<span class="tc-live-pill hd">HD 60</span>` : (hasLive ? `<span class="tc-live-pill">LIVE</span>` : `<span class="tc-room-count">${occs.length} в звонке</span>`)}
+              </div>
+              <div class="tc-room-card-users">
+                ${occs.length === 0
+                  ? `<span style="font-size:12px;color:var(--tc-text-muted)">Комната свободна</span>`
+                  : occs.map((o) => {
+                      const u = NS.Api.getUser(o.guid);
+                      const dn = NS.Sync.getDisplayName(chId, o.guid);
+                      return `<span class="tc-mini-chip">${avatarHtml(u, dn, "tc-avatar-sm", "", NS.Sync.getMemberAvatarUrl(chId, o.guid))}<span>${esc(dn)}</span></span>`;
+                    }).join("")}
+              </div>
+              <button class="tc-btn ${hasLive ? "tc-btn-danger" : "tc-btn-success"}" data-act="join-room" data-room-id="${esc(r.id)}">
+                ${hasLive ? "Смотреть стрим" : "Войти в комнату"}
+              </button>
+            </div>
+          `;
+        }
+
+        bodyHtml = `
+          <div class="tc-lobby tc-scroll">
+            <div class="tc-lobby-hero">
+              <div>
+                <h2>${esc(view.icon ? view.icon + " " : "")}${esc(view.chat?.name || "Канал")}</h2>
+                <p>${view.isAdmin
+                    ? "Вы администратор этого канала. Создавайте до 3 комнат, управляйте участниками и запускайте стримы."
+                    : "Выберите голосовую комнату слева или внизу, чтобы присоединиться к звонку или стриму."}
+                </p>
+              </div>
+              <div class="tc-hero-btns">
+                ${canCreate ? `<button class="tc-btn tc-btn-primary" data-act="add-room">${ICONS.plus(16)} Создать комнату (${view.rooms.length}/${NS.PROTOCOL.MAX_ROOMS})</button>` : ""}
+                <button class="tc-btn tc-btn-ghost" data-act="invite">${ICONS.invite(16)} Пригласить</button>
+              </div>
+            </div>
+            <div class="tc-rooms-grid">${cardsHtml}</div>
+          </div>
+        `;
+      } else {
+        bodyHtml = `
+          <div class="tc-lobby tc-scroll">
+            <div class="tc-lobby-hero">
+              <div>
+                <h2>Добро пожаловать в YanTrixcord</h2>
+                <p>Discord-оболочка поверх Яндекс Телемоста. Создайте свой канал или вступите по приглашению.</p>
+              </div>
+              <div class="tc-hero-btns">
+                <button class="tc-btn tc-btn-primary" data-act="create-join">${ICONS.plus(16)} Создать / Войти</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body">${bodyHtml}</div>`;
+      this.renderStageHeader();
+
+      stg.querySelectorAll("[data-act='join-room']").forEach((b) => {
+        b.onclick = () => this.handleJoinRoom(chId, b.dataset.roomId);
+      });
+      stg.querySelectorAll("[data-tc-ctx='room']").forEach((el) => {
+        el.oncontextmenu = (e) => { e.preventDefault(); this.openRoomContextMenu(e, chId, el.dataset.roomId); };
+      });
+      stg.querySelectorAll("[data-tc-ctx='member']").forEach((el) => {
+        el.onclick = (e) => {
+          if (el.dataset.tcPopout) this.openProfilePopout(e, chId, el.dataset.guid, el.dataset.roomId || null);
+        };
+        el.oncontextmenu = (e) => { e.preventDefault(); this.openMemberContextMenu(e, chId, el.dataset.guid, el.dataset.roomId || null); };
+      });
+
+      const addBtn = stg.querySelector("[data-act='add-room']");
+      if (addBtn) addBtn.onclick = () => this.openCreateRoomModal(chId);
+      const invBtn = stg.querySelector("[data-act='invite']");
+      if (invBtn) invBtn.onclick = () => this.openInviteModal(chId);
+      const cjBtn = stg.querySelector("[data-act='create-join']");
+      if (cjBtn) cjBtn.onclick = () => this.openCreateOrJoinModal();
+
+      const mBtn = stg.querySelector("[data-act='toggle-mute']");
+      if (mBtn) mBtn.onclick = () => NS.Sync.toggleMute();
+      const dBtn = stg.querySelector("[data-act='toggle-deafen']");
+      if (dBtn) dBtn.onclick = () => NS.Sync.toggleDeafen();
+      const cBtn = stg.querySelector("[data-act='toggle-cam']");
+      if (cBtn) cBtn.onclick = () => NS.Sync.toggleCamera();
+      const sBtn = stg.querySelector("[data-act='toggle-stream']");
+      if (sBtn) sBtn.onclick = () => NS.Sync.toggleStream();
+      const lBtn = stg.querySelector("[data-act='leave-room']");
+      if (lBtn) lBtn.onclick = () => NS.Sync.leaveRoom();
+      const menuBtn = stg.querySelector("[data-act='call-menu']");
+      if (menuBtn) menuBtn.onclick = () => NS.Api.nativeCallAction("open_menu");
+      const prevBtn = stg.querySelector("[data-act='self-preview']");
+      if (prevBtn) prevBtn.onclick = (e) => this.openPreviewWindowMenu(e);
+      const popoutBtn = stg.querySelector("[data-act='popout-btn']");
+      if (popoutBtn) popoutBtn.onclick = () => this.toggleDocked();
+      const fsBtn = stg.querySelector("[data-act='fs-btn']");
+      if (fsBtn) fsBtn.onclick = () => this.setStageMode(this.stageMode === "fullscreen" ? "embedded" : "fullscreen");
+
+      const watchHdBtn = stg.querySelector("[data-act='watch-hd']");
+      if (watchHdBtn) {
+        watchHdBtn.onclick = async () => {
+          const guid = watchHdBtn.dataset.hdGuid;
+          const v = chId ? NS.Sync.getChannelView(chId) : null;
+          let targetHd = null;
+          if (v && NS.Sync.activeRoomId) {
+            const occs = v.presenceByRoom.get(NS.Sync.activeRoomId) || [];
+            const found = occs.find((o) => o.guid === guid && o.hdStream);
+            if (found) targetHd = found.hdStream;
+          }
+          if (!targetHd) return this.toast("HD-поток не найден", "warn");
+          try {
+            await NS.Sync.watchHdStream(guid, targetHd);
+            this.toast("Подключение к HD-стриму...", "info");
+          } catch (err) {
+            this.toast((err && err.message) || "Ошибка HD-стрима", "error");
+          }
+        };
+      }
+      const unwatchHdBtn = stg.querySelector("[data-act='unwatch-hd']");
+      if (unwatchHdBtn) {
+        unwatchHdBtn.onclick = async () => {
+          await NS.Sync.stopWatchingHdStream();
+          this.toast("HD-просмотр свёрнут", "info");
+        };
+      }
+      const togSelfHdBtn = stg.querySelector("[data-act='toggle-self-hd']");
+      if (togSelfHdBtn) {
+        togSelfHdBtn.onclick = () => {
+          NS.Sync.showSelfHdInStage = !NS.Sync.showSelfHdInStage;
+          this.renderStage();
+          this.forceSyncDockNow();
+        };
+      }
+      const stopHdBtn = stg.querySelector("[data-act='stop-hd']");
+      if (stopHdBtn) {
+        stopHdBtn.onclick = async () => {
+          await NS.Sync.stopStream();
+          this.toast("HD-стрим остановлен", "info");
+        };
+      }
+
+      const hdVid = stg.querySelector("#tc-hd-video");
+      if (hdVid && NS.HdRtc) {
+        NS.HdRtc.attachVideoElement(hdVid);
+        this.applyHdVisualFilters();
+        this.updateHdHud();
+      }
+      const enhBtn = stg.querySelector("[data-act='hd-enh-btn']");
+      if (enhBtn) {
+        enhBtn.onclick = () => {
+          this.hdEnhancerOpen = !this.hdEnhancerOpen;
+          const pop = stg.querySelector("#tc-hd-enh-pop");
+          const bar = stg.querySelector(".tc-hd-overlay-bot");
+          if (pop) pop.classList.toggle("open", this.hdEnhancerOpen);
+          if (bar) bar.classList.toggle("pinned", this.hdEnhancerOpen);
+          enhBtn.classList.toggle("active", this.hdEnhancerOpen);
+        };
+      }
+      const enhS = stg.querySelector("#tc-enh-s");
+      const enhC = stg.querySelector("#tc-enh-c");
+      const enhSat = stg.querySelector("#tc-enh-sat");
+      const bindEnh = (inp, key, lblId, suffix) => {
+        if (!inp || !NS.HdRtc) return;
+        inp.oninput = () => {
+          const val = parseInt(inp.value, 10);
+          NS.HdRtc.updatePrefs({ [key]: val });
+          const lbl = stg.querySelector(lblId);
+          if (lbl) lbl.textContent = val + suffix;
+          this.applyHdVisualFilters();
+        };
+      };
+      bindEnh(enhS, "sharpness", "#tc-enh-s-val", "%");
+      bindEnh(enhC, "contrast", "#tc-enh-c-val", "%");
+      bindEnh(enhSat, "saturation", "#tc-enh-sat-val", "%");
+      const enhRst = stg.querySelector("#tc-enh-reset");
+      if (enhRst && NS.HdRtc) {
+        enhRst.onclick = () => {
+          NS.HdRtc.updatePrefs({ sharpness: 20, contrast: 100, saturation: 105 });
+          if (enhS) enhS.value = 20;
+          if (enhC) enhC.value = 100;
+          if (enhSat) enhSat.value = 105;
+          const l1 = stg.querySelector("#tc-enh-s-val"); if (l1) l1.textContent = "20%";
+          const l2 = stg.querySelector("#tc-enh-c-val"); if (l2) l2.textContent = "100%";
+          const l3 = stg.querySelector("#tc-enh-sat-val"); if (l3) l3.textContent = "105%";
+          this.applyHdVisualFilters();
+        };
+      }
+      const hdPvol = stg.querySelector("#tc-hd-pvol");
+      const hdMuteBtn = stg.querySelector("[data-act='hd-mute']");
+      const watchingStreamer = NS.Sync.watchingHdStream && NS.Sync.watchingHdStream.streamerGuid;
+      if (hdPvol && watchingStreamer) {
+        hdPvol.oninput = () => {
+          const v = parseInt(hdPvol.value, 10);
+          NS.Sync.setUserVolume(watchingStreamer, v, v === 0);
+        };
+      }
+      if (hdMuteBtn && watchingStreamer) {
+        hdMuteBtn.onclick = () => {
+          const cur = NS.Sync.getUserVolume(watchingStreamer);
+          NS.Sync.setUserVolume(watchingStreamer, cur.vol, !cur.muted);
+        };
+      }
+    }
+
+    applyHdVisualFilters() {
+      const vid = document.getElementById("tc-hd-video");
+      if (!vid || !NS.HdRtc) return;
+      const p = NS.HdRtc.prefs || {};
+      const sharp = Math.max(0, Math.min(100, Number(p.sharpness ?? 20)));
+      const cont = Math.max(80, Math.min(130, Number(p.contrast ?? 100)));
+      const sat = Math.max(80, Math.min(140, Number(p.saturation ?? 105)));
+      const conv = document.getElementById("tc-hd-conv");
+      if (conv) {
+        const k = (sharp / 100) * 1.4;
+        const side = (-k / 4).toFixed(3);
+        const center = (1 + k).toFixed(3);
+        conv.setAttribute("kernelMatrix", `0 ${side} 0 ${side} ${center} ${side} 0 ${side} 0`);
+      }
+      vid.style.filter = `${sharp > 0 ? "url(#tc-hd-sharpen) " : ""}contrast(${cont}%) saturate(${sat}%)`;
+    }
+
+    updateHdHud() {
+      const el = document.getElementById("tc-hd-stats");
+      if (!el || !NS.HdRtc) return;
+      const s = NS.HdRtc.stats || {};
+      const parts = [];
+      if (s.width && s.height) parts.push(`${s.width}×${s.height}`);
+      if (s.fps) parts.push(`${s.fps} FPS`);
+      if (s.mbps) parts.push(`${s.mbps} Мбит/с`);
+      if (s.rttMs) parts.push(`${s.rttMs} мс`);
+      if (s.codec) parts.push(s.codec);
+      if (s.mode) parts.push(s.mode);
+      el.textContent = parts.length ? parts.join(" • ") : "Подключение P2P...";
+    }
+
+    async openDmByGuid(guid) {
+      try {
+        const chat = await NS.Api.openOrCreateDM(guid);
+        NS.Sync.setHomeMode(chat.chat_id);
+        this.chatCollapsed = false;
+        this.applyShellClasses();
+      } catch (e) {
+        this.toast("Не удалось открыть чат: " + (e.message || e), "error");
+      }
+    }
+
+    async callUserByGuid(guid) {
+      try {
+        await NS.Api.startDirectCall(guid, false);
+        this.toast("Звонок запущен", "success");
+      } catch (e) {
+        this.toast("Ошибка звонка: " + (e.message || e), "error");
+      }
+    }
+
+    async handleJoinRoom(chatId, roomId) {
+      try {
+        await NS.Sync.joinRoom(chatId, roomId);
+      } catch (err) {
+        this.toast("Ошибка входа: " + (err.message || err), "error");
+      }
+    }
+
+    // ---------- Profile Popout Card ----------
+    openProfilePopout(e, chatId, targetGuid, currentRoomId) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      const pop = this.els.popout;
+      const view = chatId ? NS.Sync.getChannelView(chatId) : null;
+      const u = NS.Api.getUser(targetGuid);
+      const dName = NS.Sync.getDisplayName(chatId, targetGuid);
+      const isAdm = view && view.adminGuid === targetGuid;
+      const role = chatId ? NS.Sync.getMemberRole(chatId, targetGuid) : { type: "member", id: null, label: "Участник", color: null };
+      const myGuid = NS.Api.getMyGuid();
+      const canMod = view && chatId ? NS.Sync.canModerateTarget(chatId, myGuid, targetGuid) : false;
+      const dot = NS.Api.getUserPresenceStatus(targetGuid, chatId);
+      const [c1, c2] = hashColor(targetGuid);
+
+      pop.innerHTML = `
+        <div class="tc-popout-banner" style="background:linear-gradient(135deg,${c1},${c2})"></div>
+        <div class="tc-popout-body">
+          <div class="tc-popout-avatar-wrap">
+            ${avatarHtml(u, dName, "tc-avatar-lg", "", NS.Sync.getMemberAvatarUrl(chatId, targetGuid))}
+            ${statusBadgeHtml(dot, 16)}
+          </div>
+          <div class="tc-popout-name">
+            <span>${esc(dName)}</span>
+            ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(14)}</span>` : (role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
+          </div>
+          <div class="tc-popout-sub">
+            ${u && u.nickname ? "@" + esc(u.nickname) + " • " : ""}${esc(statusLabel(dot))}
+          </div>
+          <div class="tc-popout-actions">
+            ${targetGuid !== myGuid ? `
+              <div style="display:flex;gap:6px">
+                <button class="tc-btn tc-btn-primary" style="flex:1;height:30px;font-size:12px" data-pop="dm">Написать</button>
+                <button class="tc-btn tc-btn-success" style="flex:1;height:30px;font-size:12px" data-pop="call">Позвонить</button>
+                <button class="tc-btn tc-btn-ghost" style="width:36px;padding:0;height:30px" data-pop="tip" title="Типнуть участника">${ICONS.bellRing(14)}</button>
+              </div>` : ""}
+            ${canMod ? `
+              <button class="tc-btn tc-btn-ghost" style="height:30px;font-size:12px" data-pop="nick">Изменить ник на канале</button>
+              <button class="tc-btn tc-btn-ghost" style="height:30px;font-size:12px" data-pop="avatar">Изменить аватар на канале</button>
+              ${targetGuid !== myGuid ? `
+                <div style="display:flex;gap:6px">
+                  <button class="tc-btn tc-btn-ghost" style="flex:1;height:30px;font-size:12px" data-pop="mute">${view.serverMuted && view.serverMuted[targetGuid] ? "Размьютить" : "Мьют"}</button>
+                  ${view && view.isAdmin ? `<button class="tc-btn tc-btn-danger" style="flex:1;height:30px;font-size:12px" data-pop="kick">Кикнуть</button>` : ""}
+                </div>` : ""}` : ""}
+          </div>
+        </div>
+      `;
+
+      pop.style.display = "block";
+      const vp = document.getElementById("tc-dock-viewport");
+      const vpRect = vp ? vp.getBoundingClientRect() : null;
+      let maxX = window.innerWidth - 316;
+      if (vpRect && this.docked && NS.Sync.activeRoomId && e.clientX < vpRect.left + 20 && vpRect.left >= 316) {
+        maxX = vpRect.left - 308;
+      }
+      const x = Math.min(e.clientX + 10, maxX);
+      const y = Math.min(e.clientY - 20, window.innerHeight - pop.offsetHeight - 16);
+      pop.style.left = Math.max(10, x) + "px";
+      pop.style.top = Math.max(10, y) + "px";
+      this.popoutOpen = true;
+      this.scheduleDockSync();
+
+      const dmB = pop.querySelector("[data-pop='dm']");
+      if (dmB) dmB.onclick = () => { this.closePopout(); this.openDmByGuid(targetGuid); };
+      const calB = pop.querySelector("[data-pop='call']");
+      if (calB) calB.onclick = () => { this.closePopout(); this.callUserByGuid(targetGuid); };
+      const tipB = pop.querySelector("[data-pop='tip']");
+      if (tipB) tipB.onclick = async () => {
+        this.closePopout();
+        try {
+          await NS.Sync.sendTip(chatId, targetGuid);
+          this.toast(`🔔 Вы типнули ${dName}`, "success");
+        } catch (err) { this.toast(err.message || "Нельзя типнуть", "warn"); }
+      };
+      const nickB = pop.querySelector("[data-pop='nick']");
+      if (nickB) nickB.onclick = () => { this.closePopout(); this.openNicknameModal(chatId, targetGuid); };
+      const avB = pop.querySelector("[data-pop='avatar']");
+      if (avB) avB.onclick = () => { this.closePopout(); this.openMemberAvatarModal(chatId, targetGuid); };
+      const muteB = pop.querySelector("[data-pop='mute']");
+      if (muteB) muteB.onclick = async () => {
+        const isMutedSrv = !!(view && view.serverMuted && view.serverMuted[targetGuid]);
+        this.closePopout();
+        await NS.Sync.sendModerationCommand(chatId, targetGuid, isMutedSrv ? "unmute" : "mute");
+        this.toast(isMutedSrv ? "Размьют отправлен" : "Мьют отправлен", "success");
+      };
+      const kickB = pop.querySelector("[data-pop='kick']");
+      if (kickB) kickB.onclick = async () => { this.closePopout(); await NS.Sync.sendModerationCommand(chatId, targetGuid, "kick"); this.toast("Участник кикнут", "warn"); };
+    }
+
+    async openMyStatusMenu(e) {
+      const items = [
+        { labelHeader: "Статус в сети" },
+        { label: "●  В сети", onClick: async () => { await NS.Sync.setMyStatus("online"); this.toast("Статус: В сети", "success"); } },
+        { label: "◐  Отошёл", onClick: async () => { await NS.Sync.setMyStatus("away"); this.toast("Статус: Отошёл", "info"); } },
+        { label: "⛔  Не беспокоить", onClick: async () => { await NS.Sync.setMyStatus("dnd"); this.toast("Статус: Не беспокоить", "warn"); } },
+        { sep: true },
+        { label: "Настройки профиля", onClick: () => this.openSettings("account") }
+      ];
+      this.showContextMenu(e, items);
+    }
+
+    async openPreviewWindowMenu(e) {
+      if (this.previewEnabled) {
+        this.previewEnabled = false;
+        this.previewHwnd = null;
+        this._lastPreviewKey = "off";
+        await NS.Api.nativeStreamPreview({ enabled: false });
+        this.renderStage();
+        this.toast("Превью окна выключено", "info");
+        return;
+      }
+      const res = await NS.Api.nativeListWindows();
+      const wins = (res && Array.isArray(res.windows)) ? res.windows : [];
+      if (wins.length === 0) {
+        return this.toast("Нет доступных окон для предпросмотра", "warn");
+      }
+      const items = [{ labelHeader: "Показать превью окна (60 FPS)" }];
+      for (const w of wins.slice(0, 12)) {
+        items.push({
+          label: String(w.title || "Окно").slice(0, 38),
+          onClick: () => {
+            this.previewHwnd = w.hwnd;
+            this.previewEnabled = true;
+            this._lastPreviewKey = "";
+            this.renderStage();
+            this.forceSyncDockNow();
+            this.toast("Живое превью включено", "success");
+          }
+        });
+      }
+      this.showContextMenu(e, items);
+    }
+
+    closePopout() {
+      if (!this.popoutOpen) return;
+      this.popoutOpen = false;
+      this.els.popout.style.display = "none";
+      this.scheduleDockSync();
+    }
+
+    // ---------- Context Menus ----------
+    showContextMenu(event, items) {
+      if (event && event.stopPropagation) event.stopPropagation();
+      const ctx = this.els.ctx;
+      ctx.innerHTML = "";
+      for (const item of items) {
+        if (item.sep) {
+          const s = document.createElement("div");
+          s.className = "tc-ctx-sep";
+          ctx.appendChild(s);
+          continue;
+        }
+        if (item.labelHeader) {
+          const l = document.createElement("div");
+          l.className = "tc-ctx-label";
+          l.textContent = item.labelHeader;
+          ctx.appendChild(l);
+          continue;
+        }
+        if (item.type === "volume") {
+          const wrap = document.createElement("div");
+          wrap.className = "tc-ctx-vol-wrap";
+          const cur = NS.Sync.getUserVolume(item.guid);
+          const shownPct = cur.muted ? 0 : cur.vol;
+          wrap.innerHTML = `
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--tc-text-secondary)">
+              <span>Громкость</span>
+              <span data-tc-vol-pct>${cur.muted ? "Заглушён" : shownPct + "%"}</span>
+            </div>
+            <div class="tc-ctx-vol-row">
+              <button type="button" class="tc-ctx-vol-mute ${cur.muted ? "muted" : ""}" data-tc-vol-mute title="${cur.muted ? "Включить участника" : "Заглушить участника"}">
+                ${cur.muted ? ICONS.volumeOff(14) : ICONS.volume(14)}
+              </button>
+              <input type="range" min="0" max="200" step="5" value="${shownPct}" data-tc-vol-slider style="flex:1;accent-color:var(--tc-blurple);cursor:pointer"/>
+            </div>
+          `;
+          const slider = wrap.querySelector("[data-tc-vol-slider]");
+          const mBtn = wrap.querySelector("[data-tc-vol-mute]");
+          const pctEl = wrap.querySelector("[data-tc-vol-pct]");
+          let lastVol = cur.vol > 0 ? cur.vol : 100;
+          slider.oninput = (ev) => {
+            ev.stopPropagation();
+            const v = parseInt(slider.value, 10);
+            if (v > 0) lastVol = v;
+            const muted = v === 0;
+            pctEl.textContent = muted ? "Заглушён" : v + "%";
+            mBtn.classList.toggle("muted", muted);
+            mBtn.innerHTML = muted ? ICONS.volumeOff(14) : ICONS.volume(14);
+            NS.Sync.setUserVolume(item.guid, v > 0 ? v : lastVol, muted);
+          };
+          mBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            const nowMuted = !NS.Sync.isUserLocallyMuted(item.guid);
+            const targetV = nowMuted ? 0 : lastVol;
+            slider.value = targetV;
+            pctEl.textContent = nowMuted ? "Заглушён" : lastVol + "%";
+            mBtn.classList.toggle("muted", nowMuted);
+            mBtn.innerHTML = nowMuted ? ICONS.volumeOff(14) : ICONS.volume(14);
+            NS.Sync.setUserVolume(item.guid, lastVol, nowMuted);
+          };
+          wrap.onclick = (ev) => ev.stopPropagation();
+          ctx.appendChild(wrap);
+          continue;
+        }
+        const btn = document.createElement("button");
+        btn.className = "tc-ctx-item" + (item.danger ? " danger" : "");
+        btn.textContent = item.label;
+        if (item.disabled) {
+          btn.disabled = true;
+          btn.style.opacity = "0.5";
+          btn.style.cursor = "not-allowed";
+        }
+        btn.onclick = () => {
+          if (item.disabled) return;
+          this.closeContextMenu();
+          item.onClick && item.onClick();
+        };
+        ctx.appendChild(btn);
+      }
+      ctx.style.display = "flex";
+      const cw = ctx.offsetWidth || 225;
+      const vp = document.getElementById("tc-dock-viewport");
+      const vpRect = vp ? vp.getBoundingClientRect() : null;
+      let maxX = window.innerWidth - cw - 12;
+      if (vpRect && this.docked && NS.Sync.activeRoomId && event.clientX < vpRect.left + 20 && vpRect.left >= cw + 12) {
+        maxX = vpRect.left - cw - 6;
+      }
+      const x = Math.min(event.clientX, maxX);
+      const y = Math.min(event.clientY, window.innerHeight - ctx.offsetHeight - 16);
+      ctx.style.left = Math.max(8, x) + "px";
+      ctx.style.top = Math.max(8, y) + "px";
+      this.ctxOpen = true;
+      this.scheduleDockSync();
+    }
+
+    closeContextMenu() {
+      if (!this.ctxOpen) return;
+      this.ctxOpen = false;
+      this.els.ctx.style.display = "none";
+      this.scheduleDockSync();
+    }
+
+    openChannelContextMenu(e, chatId) {
+      const view = NS.Sync.getChannelView(chatId);
+      const items = [
+        { label: "Пригласить друзей", onClick: () => this.openInviteModal(chatId) },
+        {
+          label: "Копировать ссылку-приглашение",
+          onClick: async () => {
+            const link = await NS.Api.getInviteLink(chatId);
+            if (link) {
+              navigator.clipboard.writeText(link).catch(() => {});
+              this.toast("Ссылка скопирована", "success");
+            } else {
+              this.toast("Не удалось получить ссылку (нужны права админа)", "warn");
+            }
+          }
+        }
+      ];
+      if (view.isAdmin) {
+        items.push({ sep: true });
+        if (view.rooms.length < NS.PROTOCOL.MAX_ROOMS) {
+          items.push({ label: `Создать комнату (${view.rooms.length}/${NS.PROTOCOL.MAX_ROOMS})`, onClick: () => this.openCreateRoomModal(chatId) });
+        }
+        items.push({ label: "Настройки канала", onClick: () => this.openChannelSettingsModal(chatId) });
+      }
+      items.push({ sep: true });
+      items.push({
+        label: "Покинуть канал",
+        danger: true,
+        onClick: async () => {
+          await NS.Sync.leaveChannelClean(chatId);
+          this.toast("Вы покинули канал", "info");
+        }
+      });
+      this.showContextMenu(e, items);
+    }
+
+    openRoomContextMenu(e, chatId, roomId) {
+      const view = NS.Sync.getChannelView(chatId);
+      const room = view && view.rooms.find((r) => r.id === roomId);
+      if (!room) return;
+      const items = [
+        { label: "Войти в комнату", onClick: () => this.handleJoinRoom(chatId, roomId) },
+        {
+          label: "Копировать ссылку комнаты",
+          onClick: () => {
+            navigator.clipboard.writeText(room.url).catch(() => {});
+            this.toast("Ссылка на комнату скопирована", "success");
+          }
+        }
+      ];
+      if (view.isAdmin) {
+        items.push({ sep: true });
+        items.push({ label: "Переименовать комнату", onClick: () => this.openRenameRoomModal(chatId, room) });
+        items.push({ label: "Изменить значок", onClick: () => this.openRoomIconModal(chatId, room) });
+        items.push({
+          label: "Удалить комнату",
+          danger: true,
+          onClick: async () => {
+            await NS.Sync.deleteRoom(chatId, roomId);
+            this.toast("Комната удалена", "info");
+          }
+        });
+      }
+      this.showContextMenu(e, items);
+    }
+
+    openMemberContextMenu(e, chatId, targetGuid, currentRoomId) {
+      const view = NS.Sync.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      const dName = NS.Sync.getDisplayName(chatId, targetGuid);
+      if (!currentRoomId && view && view.presenceByRoom) {
+        for (const [rid, occs] of view.presenceByRoom.entries()) {
+          if (occs.some((o) => o.guid === targetGuid)) {
+            currentRoomId = rid;
+            break;
+          }
+        }
+      }
+      const isServerMuted = !!(view && view.serverMuted && view.serverMuted[targetGuid]);
+      const canModTarget = NS.Sync.canModerateTarget(chatId, myGuid, targetGuid);
+      const myTipBlocked = !!(view && view.tipBlocked && view.tipBlocked[myGuid]);
+      const targetTipBlocked = !!(view && view.tipBlocked && view.tipBlocked[targetGuid]);
+
+      const items = [
+        { labelHeader: dName },
+        {
+          label: "Личное сообщение",
+          onClick: () => this.openDmByGuid(targetGuid)
+        },
+        {
+          label: "Скопировать ID",
+          onClick: () => {
+            navigator.clipboard.writeText(targetGuid).catch(() => {});
+            this.toast("GUID участника скопирован", "info");
+          }
+        }
+      ];
+
+      if (targetGuid !== myGuid) {
+        items.push({
+          label: myTipBlocked ? "🔔 Типнуть (ограничено)" : "🔔 Типнуть",
+          disabled: myTipBlocked,
+          onClick: async () => {
+            try {
+              await NS.Sync.sendTip(chatId, targetGuid);
+              this.toast(`🔔 Вы типнули ${dName}`, "success");
+            } catch (err) {
+              this.toast(err.message || "Нельзя типнуть", "warn");
+            }
+          }
+        });
+        items.push({ sep: true });
+        items.push({ type: "volume", guid: targetGuid, dName });
+      }
+
+      if (canModTarget) {
+        items.push({ sep: true });
+        if (view.isAdmin) {
+          items.push({ label: "Выдать роль", onClick: () => this.openRoleAssignModal(chatId, targetGuid) });
+        }
+        items.push({ label: "Изменить ник на канале", onClick: () => this.openNicknameModal(chatId, targetGuid) });
+        items.push({ label: "Изменить аватар на канале", onClick: () => this.openMemberAvatarModal(chatId, targetGuid) });
+
+        if (targetGuid !== myGuid) {
+          if (isServerMuted) {
+            items.push({
+              label: "Снять серверный мьют",
+              onClick: async () => {
+                await NS.Sync.sendModerationCommand(chatId, targetGuid, "unmute");
+                this.toast(`Серверный мьют снят (${dName})`, "success");
+              }
+            });
+          } else {
+            items.push({
+              label: "Замьютить микрофон (сервер)",
+              onClick: async () => {
+                await NS.Sync.sendModerationCommand(chatId, targetGuid, "mute");
+                this.toast(`Участник заглушён (${dName})`, "success");
+              }
+            });
+          }
+
+          if (view.isAdmin) {
+            items.push({
+              label: targetTipBlocked ? "Разрешить типы" : "Ограничить типы",
+              onClick: async () => {
+                await NS.Sync.setTipBlocked(chatId, targetGuid, !targetTipBlocked);
+                this.toast(targetTipBlocked ? `Типы разрешены для ${dName}` : `Типы ограничены для ${dName}`, "info");
+              }
+            });
+
+            const otherRooms = view.rooms.filter((r) => r.id !== currentRoomId);
+            if (otherRooms.length > 0) {
+              items.push({ sep: true });
+              items.push({ labelHeader: "Переместить в комнату" });
+              for (const r of otherRooms) {
+                items.push({
+                  label: `→ ${r.name}`,
+                  onClick: async () => {
+                    await NS.Sync.sendModerationCommand(chatId, targetGuid, "move", { roomId: r.id });
+                    this.toast(`${dName} перенесён в «${r.name}»`, "success");
+                  }
+                });
+              }
+            }
+
+            items.push({ sep: true });
+            items.push({
+              label: "Кикнуть с канала",
+              danger: true,
+              onClick: async () => {
+                await NS.Sync.sendModerationCommand(chatId, targetGuid, "kick");
+                this.toast(`${dName} исключён с канала`, "warn");
+              }
+            });
+            items.push({
+              label: "Забанить на канале",
+              danger: true,
+              onClick: async () => {
+                await NS.Sync.banMember(chatId, targetGuid);
+                this.toast(`${dName} заблокирован на канале`, "error");
+              }
+            });
+          }
+        }
+      }
+
+      this.showContextMenu(e, items);
+    }
+
+    // ---------- Modals ----------
+    openModal(title, bodyHtml, footerHtml, onBind) {
+      const root = this.els.modalRoot;
+      root.innerHTML = `
+        <div class="tc-modal" role="dialog" aria-modal="true">
+          <div class="tc-modal-head">
+            <div class="tc-modal-title">${esc(title)}</div>
+            <button class="tc-icon-btn" data-m-close>${ICONS.close(16)}</button>
+          </div>
+          <div class="tc-modal-body tc-scroll">${bodyHtml}</div>
+          <div class="tc-modal-foot">${footerHtml}</div>
+        </div>
+      `;
+      root.classList.add("open");
+      this.modalOpen = true;
+      this.scheduleDockSync();
+
+      root.onclick = (e) => { if (e.target === root) this.closeModal(); };
+      root.querySelectorAll("[data-m-close]").forEach((b) => (b.onclick = () => this.closeModal()));
+      onBind && onBind(root);
+    }
+
+    closeModal() {
+      if (!this.modalOpen) return;
+      this.modalOpen = false;
+      this.els.modalRoot.classList.remove("open");
+      this.els.modalRoot.innerHTML = "";
+      this.scheduleDockSync();
+    }
+
+    openCreateOrJoinModal() {
+      const emojis = ["", "🎮", "🎧", "🔥", "⚡", "🚀", "🛡️", "💬", "🎵", "👑"];
+      let pickedEmoji = "🎮";
+      const body = `
+        <div>
+          <label class="tc-field-label">Название нового канала</label>
+          <input id="tc-new-ch-name" class="tc-input" placeholder="Например: Игровая, Друзья, Работа" maxlength="48"/>
+        </div>
+        <div>
+          <label class="tc-field-label">Иконка канала</label>
+          <div class="tc-emoji-grid">
+            ${emojis.map((em) => `<button type="button" class="tc-emoji-pick ${em === pickedEmoji ? "selected" : ""}" data-em="${esc(em)}">${em || "Aa"}</button>`).join("")}
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button id="tc-btn-create-ch" class="tc-btn tc-btn-primary">Создать канал</button>
+        </div>
+        <div style="border-top:1px solid var(--tc-border);padding-top:12px">
+          <label class="tc-field-label">Или войти по ссылке / коду приглашения</label>
+          <input id="tc-join-link" class="tc-input" placeholder="https://telemost.yandex.ru/join#... или хэш"/>
+          <div id="tc-join-autofill-hint" class="tc-autofill-hint">Ссылка приглашения обнаружена в буфере обмена и вставлена автоматически</div>
+          <div style="margin-top:8px;display:flex;justify-content:flex-end">
+            <button id="tc-btn-join-ch" class="tc-btn tc-btn-success">Вступить в канал</button>
+          </div>
+        </div>
+      `;
+      this.openModal("Канал YanTrixcord", body, `<button class="tc-btn tc-btn-ghost" data-m-close>Закрыть</button>`, (root) => {
+        const nameIn = root.querySelector("#tc-new-ch-name");
+        const joinIn = root.querySelector("#tc-join-link");
+        const hintEl = root.querySelector("#tc-join-autofill-hint");
+        const joinBtn = root.querySelector("#tc-btn-join-ch");
+        setTimeout(() => nameIn.focus(), 40);
+
+        // Auto-detect and fill invite link from clipboard
+        NS.Api.nativeClipboardGet().then((clipText) => {
+          const clean = String(clipText || "").trim();
+          if (clean && NS.Api.isValidInviteLink(clean) && document.body.contains(joinIn) && !joinIn.value.trim()) {
+            joinIn.value = clean;
+            if (hintEl) hintEl.classList.add("show");
+            setTimeout(() => { if (document.body.contains(joinBtn)) joinBtn.focus(); }, 60);
+          }
+        }).catch(() => {});
+
+        root.querySelectorAll(".tc-emoji-pick").forEach((b) => {
+          b.onclick = () => {
+            pickedEmoji = b.dataset.em;
+            root.querySelectorAll(".tc-emoji-pick").forEach((x) => x.classList.remove("selected"));
+            b.classList.add("selected");
+          };
+        });
+
+        const createFn = async () => {
+          const name = nameIn.value.trim();
+          if (!name) return this.toast("Введите название канала", "warn");
+          const btn = root.querySelector("#tc-btn-create-ch");
+          btn.disabled = true;
+          try {
+            const chat = await NS.Api.createGroupChannel(name, "Канал YanTrixcord");
+            this.closeModal();
+            NS.Sync.setActiveChannel(chat.chat_id);
+            if (pickedEmoji) {
+              try { await NS.Sync.updateChannelStyle(chat.chat_id, { icon: pickedEmoji }); } catch {}
+            }
+            await NS.Sync.createRoom(chat.chat_id, "Основная");
+            this.toast(`Канал «${name}» создан!`, "success");
+          } catch (err) {
+            btn.disabled = false;
+            this.toast("Ошибка создания: " + (err.message || err), "error");
+          }
+        };
+
+        root.querySelector("#tc-btn-create-ch").onclick = createFn;
+        nameIn.onkeydown = (e) => { if (e.key === "Enter") createFn(); };
+
+        joinBtn.onclick = async () => {
+          const link = joinIn.value.trim();
+          if (!link) return this.toast("Вставьте ссылку приглашения", "warn");
+          joinBtn.disabled = true;
+          try {
+            await NS.Sync.joinChannelByInvite(link);
+            this.closeModal();
+            this.toast("Вы вступили в канал!", "success");
+          } catch (err) {
+            joinBtn.disabled = false;
+            this.toast("Не удалось вступить: " + (err.message || err), "error");
+          }
+        };
+      });
+    }
+
+    openCreateRoomModal(chatId) {
+      const view = NS.Sync.getChannelView(chatId);
+      if (view.rooms.length >= NS.PROTOCOL.MAX_ROOMS) {
+        return this.toast(`Лимит: максимум ${NS.PROTOCOL.MAX_ROOMS} комнат в канале`, "warn");
+      }
+      const icons = ["", "🎮", "🔊", "🎧", "🔥", "⚡", "🎵", "🎬", "🏆", "💬", "🛡️", "🚀"];
+      let pickedIcon = "";
+      const body = `
+        <div>
+          <label class="tc-field-label">Название комнаты (${view.rooms.length + 1}/${NS.PROTOCOL.MAX_ROOMS})</label>
+          <input id="tc-room-name-in" class="tc-input" placeholder="Например: Игровая, Стрим, Чилл" maxlength="40"/>
+        </div>
+        <div>
+          <label class="tc-field-label">Значок комнаты</label>
+          <div class="tc-emoji-grid">
+            ${icons.map((em) => `<button type="button" class="tc-emoji-pick ${em === pickedIcon ? "selected" : ""}" data-em="${esc(em)}">${em || ICONS.speaker(15)}</button>`).join("")}
+          </div>
+        </div>
+      `;
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-room-create-ok" class="tc-btn tc-btn-primary">Создать</button>
+      `;
+      this.openModal("Создать голосовую комнату", body, foot, (root) => {
+        const inp = root.querySelector("#tc-room-name-in");
+        inp.value = `Комната ${view.rooms.length + 1}`;
+        setTimeout(() => { inp.focus(); inp.select(); }, 40);
+        root.querySelectorAll(".tc-emoji-pick").forEach((b) => {
+          b.onclick = () => {
+            pickedIcon = b.dataset.em;
+            root.querySelectorAll(".tc-emoji-pick").forEach((x) => x.classList.remove("selected"));
+            b.classList.add("selected");
+          };
+        });
+        const submit = async () => {
+          try {
+            await NS.Sync.createRoom(chatId, inp.value, pickedIcon);
+            this.closeModal();
+            this.toast("Комната создана", "success");
+          } catch (err) {
+            this.toast(err.message || "Ошибка создания комнаты", "error");
+          }
+        };
+        root.querySelector("#tc-room-create-ok").onclick = submit;
+        inp.onkeydown = (e) => { if (e.key === "Enter") submit(); };
+      });
+    }
+
+    openRenameRoomModal(chatId, room) {
+      const icons = ["", "🎮", "🔊", "🎧", "🔥", "⚡", "🎵", "🎬", "🏆", "💬", "🛡️", "🚀"];
+      let pickedIcon = room.icon || "";
+      const body = `
+        <div>
+          <label class="tc-field-label">Новое название комнаты</label>
+          <input id="tc-room-ren-in" class="tc-input" value="${esc(room.name)}" maxlength="40"/>
+        </div>
+        <div>
+          <label class="tc-field-label">Значок комнаты</label>
+          <div class="tc-emoji-grid">
+            ${icons.map((em) => `<button type="button" class="tc-emoji-pick ${em === pickedIcon ? "selected" : ""}" data-em="${esc(em)}">${em || ICONS.speaker(15)}</button>`).join("")}
+          </div>
+        </div>
+      `;
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-room-ren-ok" class="tc-btn tc-btn-primary">Сохранить</button>
+      `;
+      this.openModal("Изменить комнату", body, foot, (root) => {
+        const inp = root.querySelector("#tc-room-ren-in");
+        setTimeout(() => { inp.focus(); inp.select(); }, 40);
+        root.querySelectorAll(".tc-emoji-pick").forEach((b) => {
+          b.onclick = () => {
+            pickedIcon = b.dataset.em;
+            root.querySelectorAll(".tc-emoji-pick").forEach((x) => x.classList.remove("selected"));
+            b.classList.add("selected");
+          };
+        });
+        const submit = async () => {
+          if (!inp.value.trim()) return;
+          await NS.Sync.renameRoom(chatId, room.id, inp.value, pickedIcon);
+          this.closeModal();
+          this.toast("Комната обновлена", "success");
+        };
+        root.querySelector("#tc-room-ren-ok").onclick = submit;
+        inp.onkeydown = (e) => { if (e.key === "Enter") submit(); };
+      });
+    }
+
+    openRoomIconModal(chatId, room) {
+      const icons = ["", "🎮", "🔊", "🎧", "🔥", "⚡", "🎵", "🎬", "🏆", "💬", "🛡️", "🚀", "💎", "👑", "🌙", "☕"];
+      const current = room.icon || "";
+      const body = `
+        <div>
+          <label class="tc-field-label">Выберите значок для комнаты «${esc(room.name)}»</label>
+          <div class="tc-emoji-grid">
+            ${icons.map((em) => `<button type="button" class="tc-emoji-pick ${em === current ? "selected" : ""}" data-em="${esc(em)}">${em || ICONS.speaker(15)}</button>`).join("")}
+          </div>
+        </div>
+      `;
+      this.openModal("Значок комнаты", body, `<button class="tc-btn tc-btn-ghost" data-m-close>Закрыть</button>`, (root) => {
+        root.querySelectorAll(".tc-emoji-pick").forEach((b) => {
+          b.onclick = async () => {
+            await NS.Sync.setRoomIcon(chatId, room.id, b.dataset.em);
+            this.closeModal();
+            this.toast("Значок комнаты обновлён", "success");
+          };
+        });
+      });
+    }
+
+    openRoleAssignModal(chatId, targetGuid) {
+      const dName = NS.Sync.getDisplayName(chatId, targetGuid);
+      const colors = ["#23a55a", "#eb459e", "#f0b232", "#00a8fc", "#da373c", "#9b59b6"];
+      let pickedColor = colors[0];
+      const renderBody = (root) => {
+        const view = NS.Sync.getChannelView(chatId);
+        const curRid = (view.memberRoles && view.memberRoles[targetGuid]) || "";
+        const customRoles = Array.isArray(view.customRoles) ? view.customRoles : [];
+        const wrap = root.querySelector(".tc-modal-body");
+        wrap.innerHTML = `
+          <div style="font-size:13px;color:var(--tc-text-secondary)">
+            Выдача роли для <strong>${esc(dName)}</strong> на канале (видна всем участникам):
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <button type="button" class="tc-btn ${curRid === "moder" ? "tc-btn-primary" : "tc-btn-ghost"}" style="justify-content:space-between" data-role-set="moder">
+              <span><b>Модер</b> <span style="font-size:11px;opacity:0.8">• ник, аватар и мьют участников</span></span>
+              ${curRid === "moder" ? "✓" : ""}
+            </button>
+            ${customRoles.map((cr) => `
+              <div style="display:flex;gap:6px">
+                <button type="button" class="tc-btn ${curRid === cr.id ? "tc-btn-primary" : "tc-btn-ghost"}" style="flex:1;justify-content:space-between" data-role-set="${esc(cr.id)}">
+                  <span style="display:flex;align-items:center;gap:8px">
+                    <span class="tc-role-pill" style="color:${esc(cr.color || "#23a55a")}">${esc(cr.name)}</span>
+                  </span>
+                  ${curRid === cr.id ? "✓" : ""}
+                </button>
+                <button type="button" class="tc-btn tc-btn-danger" style="width:36px;padding:0" data-role-del="${esc(cr.id)}" title="Удалить роль из списка">×</button>
+              </div>
+            `).join("")}
+            ${curRid ? `<button type="button" class="tc-btn tc-btn-ghost" data-role-set="">Снять роль (обычный участник)</button>` : ""}
+          </div>
+          <div style="border-top:1px solid var(--tc-border);padding-top:12px;display:flex;flex-direction:column;gap:8px">
+            <label class="tc-field-label">Своя роль (добавить в список)</label>
+            <div style="display:flex;gap:6px">
+              <input id="tc-cr-name" class="tc-input" placeholder="Например: VIP, Кланлидер, Стример" maxlength="24" style="flex:1"/>
+              <button type="button" id="tc-cr-add" class="tc-btn tc-btn-success">Создать</button>
+            </div>
+            <div class="tc-accent-row">
+              ${colors.map((c) => `<button type="button" class="tc-accent-swatch ${c === pickedColor ? "active" : ""}" style="background:${c}" data-cr-col="${c}"></button>`).join("")}
+            </div>
+          </div>
+        `;
+        wrap.querySelectorAll("[data-role-set]").forEach((b) => {
+          b.onclick = async () => {
+            await NS.Sync.assignMemberRole(chatId, targetGuid, b.dataset.roleSet || null);
+            this.closeModal();
+            this.toast("Роль обновлена для всех участников", "success");
+          };
+        });
+        wrap.querySelectorAll("[data-role-del]").forEach((b) => {
+          b.onclick = async () => {
+            await NS.Sync.deleteCustomRole(chatId, b.dataset.roleDel);
+            renderBody(root);
+            this.toast("Роль удалена из списка", "info");
+          };
+        });
+        wrap.querySelectorAll("[data-cr-col]").forEach((b) => {
+          b.onclick = () => {
+            pickedColor = b.dataset.crCol;
+            wrap.querySelectorAll("[data-cr-col]").forEach((x) => x.classList.remove("active"));
+            b.classList.add("active");
+          };
+        });
+        wrap.querySelector("#tc-cr-add").onclick = async () => {
+          const nm = wrap.querySelector("#tc-cr-name").value.trim();
+          if (!nm) return this.toast("Введите название роли", "warn");
+          const created = await NS.Sync.createCustomRole(chatId, nm, pickedColor);
+          await NS.Sync.assignMemberRole(chatId, targetGuid, created.id);
+          renderBody(root);
+          this.toast(`Роль «${nm}» создана и назначена`, "success");
+        };
+      };
+      this.openModal("Выдать роль", "<div></div>", `<button class="tc-btn tc-btn-ghost" data-m-close>Закрыть</button>`, (root) => renderBody(root));
+    }
+
+    openNicknameModal(chatId, targetGuid) {
+      const view = NS.Sync.getChannelView(chatId);
+      const curr = (view.nicks && view.nicks[targetGuid]) || "";
+      const u = NS.Api.getUser(targetGuid);
+      const baseName = (u && (u.display_name || u.nickname)) || "Участник";
+      const body = `
+        <div>
+          <label class="tc-field-label">Никнейм для «${esc(baseName)}» на этом канале</label>
+          <input id="tc-nick-in" class="tc-input" value="${esc(curr)}" placeholder="${esc(baseName)} (оставьте пустым для сброса)" maxlength="32"/>
+        </div>
+      `;
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-nick-ok" class="tc-btn tc-btn-primary">Сохранить</button>
+      `;
+      this.openModal("Изменить никнейм", body, foot, (root) => {
+        const inp = root.querySelector("#tc-nick-in");
+        setTimeout(() => { inp.focus(); inp.select(); }, 40);
+        const submit = async () => {
+          await NS.Sync.setMemberNickname(chatId, targetGuid, inp.value);
+          this.closeModal();
+          this.toast("Никнейм обновлён для всех участников", "success");
+        };
+        root.querySelector("#tc-nick-ok").onclick = submit;
+        inp.onkeydown = (e) => { if (e.key === "Enter") submit(); };
+      });
+    }
+
+    openChannelSettingsModal(chatId) {
+      const view = NS.Sync.getChannelView(chatId);
+      const emojis = ["", "🎮", "🎧", "🔥", "⚡", "🚀", "🛡️", "💬", "🎵", "👑", "🌌", "💎"];
+      let selectedIcon = view.icon || "";
+      let selectedAvatar = NS.Sync.getChannelAvatarUrl(chatId) || "";
+      let avatarDirty = false;
+      let pendingAvatarSrc = null;
+
+      const renderPreview = (el, src, iconVal) => {
+        if (!el) return;
+        el.innerHTML = src ? `<img src="${esc(src)}" alt=""/>` : esc(iconVal || initials((view.chat && view.chat.name) || "K"));
+      };
+
+      const body = `
+        <div>
+          <label class="tc-field-label">Аватарка канала (как в Discord)</label>
+          <div class="tc-av-editor">
+            <div class="tc-av-preview-wrap" id="tc-chs-av-prev">
+              ${selectedAvatar ? `<img src="${esc(selectedAvatar)}" alt=""/>` : esc(selectedIcon || initials((view.chat && view.chat.name) || "K"))}
+            </div>
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:8px">
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" id="tc-chs-av-pick" class="tc-btn tc-btn-primary" style="height:30px;padding:0 12px;font-size:12px">Загрузить фото</button>
+                <button type="button" id="tc-chs-av-clear" class="tc-btn tc-btn-ghost" style="height:30px;padding:0 12px;font-size:12px">Сбросить</button>
+              </div>
+              <input id="tc-chs-av-file" type="file" accept="image/*" style="display:none"/>
+              <input id="tc-chs-av-url" class="tc-input" style="height:32px;font-size:12px" placeholder="Или вставьте URL картинки (https://...)" value=""/>
+            </div>
+          </div>
+        </div>
+        <div>
+          <label class="tc-field-label">Название канала</label>
+          <input id="tc-chs-name" class="tc-input" value="${esc((view.chat && view.chat.name) || "")}" maxlength="48"/>
+        </div>
+        <div>
+          <label class="tc-field-label">Описание</label>
+          <input id="tc-chs-desc" class="tc-input" value="${esc((view.chat && view.chat.description) || "")}" maxlength="120"/>
+        </div>
+        <div>
+          <label class="tc-field-label">Иконка канала (если без фото)</label>
+          <div class="tc-emoji-grid">
+            ${emojis.map((em) => `<button type="button" class="tc-emoji-pick ${em === selectedIcon ? "selected" : ""}" data-em="${esc(em)}">${em || "Aa"}</button>`).join("")}
+          </div>
+        </div>
+      `;
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-chs-ok" class="tc-btn tc-btn-primary">Сохранить</button>
+      `;
+      this.openModal("Настройки канала", body, foot, (root) => {
+        const prevEl = root.querySelector("#tc-chs-av-prev");
+        const fileIn = root.querySelector("#tc-chs-av-file");
+        const urlIn = root.querySelector("#tc-chs-av-url");
+        const okBtn = root.querySelector("#tc-chs-ok");
+
+        root.querySelector("#tc-chs-av-pick").onclick = () => fileIn.click();
+        fileIn.onchange = async () => {
+          const f = fileIn.files && fileIn.files[0];
+          if (!f) return;
+          try {
+            const previewUrl = await NS.Api.prepareAvatarDataUrl(f, 96);
+            selectedAvatar = previewUrl;
+            pendingAvatarSrc = f;
+            avatarDirty = true;
+            urlIn.value = "";
+            renderPreview(prevEl, selectedAvatar, selectedIcon);
+          } catch (err) {
+            this.toast("Не удалось прочитать изображение", "error");
+          }
+        };
+        urlIn.oninput = () => {
+          const val = urlIn.value.trim();
+          pendingAvatarSrc = val || null;
+          avatarDirty = true;
+          if (val && /^https?:\/\//i.test(val)) {
+            NS.Api.nativeFetchImage(val).then((r) => {
+              if (r && r.ok && r.dataUrl && urlIn.value.trim() === val) {
+                selectedAvatar = r.dataUrl;
+                renderPreview(prevEl, selectedAvatar, selectedIcon);
+              }
+            }).catch(() => {});
+          }
+        };
+        root.querySelector("#tc-chs-av-clear").onclick = () => {
+          selectedAvatar = "";
+          pendingAvatarSrc = null;
+          avatarDirty = true;
+          urlIn.value = "";
+          fileIn.value = "";
+          renderPreview(prevEl, "", selectedIcon);
+        };
+
+        root.querySelectorAll(".tc-emoji-pick").forEach((b) => {
+          b.onclick = () => {
+            selectedIcon = b.dataset.em;
+            root.querySelectorAll(".tc-emoji-pick").forEach((x) => x.classList.remove("selected"));
+            b.classList.add("selected");
+            if (!selectedAvatar) renderPreview(prevEl, "", selectedIcon);
+          };
+        });
+        okBtn.onclick = async () => {
+          const name = root.querySelector("#tc-chs-name").value.trim();
+          const description = root.querySelector("#tc-chs-desc").value.trim();
+          okBtn.disabled = true;
+          okBtn.textContent = "Сохранение...";
+          try {
+            await NS.Sync.updateChannelStyle(chatId, { name, description, icon: selectedIcon });
+            if (avatarDirty) {
+              const avSrc = pendingAvatarSrc || (urlIn.value.trim() || null);
+              await NS.Sync.setChannelAvatar(chatId, avSrc);
+            }
+            this.closeModal();
+            this.toast("Настройки канала сохранены", "success");
+          } catch (err) {
+            okBtn.disabled = false;
+            okBtn.textContent = "Сохранить";
+            this.toast((err && err.message) || "Ошибка сохранения настроек", "error");
+          }
+        };
+      });
+    }
+
+    openMemberAvatarModal(chatId, targetGuid) {
+      const view = NS.Sync.getChannelView(chatId);
+      const u = NS.Api.getUser(targetGuid);
+      const dName = NS.Sync.getDisplayName(chatId, targetGuid);
+      let currentUrl = NS.Sync.getMemberAvatarUrl(chatId, targetGuid) || "";
+      let pendingSrc = null;
+      let dirty = false;
+
+      const renderPrev = (el, url) => {
+        if (!el) return;
+        if (url) {
+          el.innerHTML = `<img src="${esc(url)}" alt=""/>`;
+        } else {
+          el.innerHTML = avatarHtml(u, dName, "tc-avatar-lg");
+        }
+      };
+
+      const body = `
+        <div style="font-size:13px;color:var(--tc-text-secondary)">
+          Аватарка для участника <strong>${esc(dName)}</strong> на канале (видна всем с YanTrixcord).
+        </div>
+        <div class="tc-av-editor">
+          <div class="tc-av-preview-wrap" id="tc-mav-prev"></div>
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" id="tc-mav-pick" class="tc-btn tc-btn-primary" style="height:30px;padding:0 12px;font-size:12px">Выбрать файл</button>
+              <button type="button" id="tc-mav-reset" class="tc-btn tc-btn-ghost" style="height:30px;padding:0 12px;font-size:12px">Сбросить</button>
+            </div>
+            <input id="tc-mav-file" type="file" accept="image/*" style="display:none"/>
+            <input id="tc-mav-url" class="tc-input" style="height:32px;font-size:12px" placeholder="Или вставьте ссылку на фото (https://...)" value=""/>
+          </div>
+        </div>
+      `;
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-mav-ok" class="tc-btn tc-btn-primary">Сохранить для всех</button>
+      `;
+      this.openModal("Аватарка участника", body, foot, (root) => {
+        const prevEl = root.querySelector("#tc-mav-prev");
+        const fileIn = root.querySelector("#tc-mav-file");
+        const urlIn = root.querySelector("#tc-mav-url");
+        const okBtn = root.querySelector("#tc-mav-ok");
+        renderPrev(prevEl, currentUrl);
+
+        root.querySelector("#tc-mav-pick").onclick = () => fileIn.click();
+        fileIn.onchange = async () => {
+          const f = fileIn.files && fileIn.files[0];
+          if (!f) return;
+          try {
+            const previewUrl = await NS.Api.prepareAvatarDataUrl(f, 96);
+            pendingSrc = previewUrl;
+            dirty = true;
+            urlIn.value = "";
+            renderPrev(prevEl, previewUrl);
+          } catch (err) {
+            this.toast("Не удалось обработать изображение", "error");
+          }
+        };
+        urlIn.oninput = () => {
+          const val = urlIn.value.trim();
+          pendingSrc = val || null;
+          dirty = true;
+          if (val && /^https?:\/\//i.test(val)) {
+            NS.Api.nativeFetchImage(val).then((r) => {
+              if (r && r.ok && r.dataUrl && urlIn.value.trim() === val) {
+                renderPrev(prevEl, r.dataUrl);
+              }
+            }).catch(() => {});
+          }
+        };
+        root.querySelector("#tc-mav-reset").onclick = async () => {
+          okBtn.disabled = true;
+          try {
+            await NS.Sync.setMemberAvatar(chatId, targetGuid, null);
+            this.closeModal();
+            this.toast("Аватарка участника сброшена", "info");
+          } catch (err) {
+            okBtn.disabled = false;
+            this.toast((err && err.message) || "Ошибка сброса", "error");
+          }
+        };
+        okBtn.onclick = async () => {
+          if (!dirty && !urlIn.value.trim()) {
+            this.closeModal();
+            return;
+          }
+          okBtn.disabled = true;
+          okBtn.textContent = "Применяю...";
+          try {
+            const src = pendingSrc || (urlIn.value.trim() || null);
+            await NS.Sync.setMemberAvatar(chatId, targetGuid, src);
+            this.closeModal();
+            this.toast("Аватарка участника обновлена для всех", "success");
+          } catch (err) {
+            okBtn.disabled = false;
+            okBtn.textContent = "Сохранить для всех";
+            this.toast((err && err.message) || "Ошибка загрузки аватарки", "error");
+          }
+        };
+      });
+    }
+
+    async openStreamPickerModal() {
+      const prefs = (NS.HdRtc && NS.HdRtc.prefs) || {
+        preset: "fhd60", fps: 60, bitrate: 14000, codec: "auto", contentHint: "motion", audio: true, showCursor: true
+      };
+      let selectedSourceId = "mon:0";
+      let sources = [];
+      try {
+        const res = await NS.Api.nativeHdSources();
+        if (res && Array.isArray(res.sources)) sources = res.sources;
+      } catch {}
+      if (sources.length > 0) selectedSourceId = sources[0].id;
+
+      const body = `
+        <div class="tc-stream-opt-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong style="color:#ffffff;font-size:14px">HD / 2K 60 FPS (Встроенный DXGI • Без браузера)</strong>
+            <span class="tc-live-pill hd">РЕКОМЕНДУЕМЫЙ</span>
+          </div>
+          <div style="font-size:12px;color:var(--tc-text-secondary);line-height:1.4">
+            Прямой захват экрана без розовой рамки и без сторонних браузеров. Воспроизводится прямо в окне YanTrixcord у всех участников с патчем.
+          </div>
+          <div>
+            <label class="tc-field-label">Выберите экран или окно</label>
+            <div id="tc-st-src-grid" class="tc-src-grid tc-scroll">
+              ${sources.length === 0
+                ? `<div style="grid-column:1/-1;font-size:12px;color:var(--tc-text-muted)">Основной экран будет выбран автоматически</div>`
+                : sources.map((s) => `
+                    <button type="button" class="tc-src-card ${s.id === selectedSourceId ? "selected" : ""}" data-src-id="${esc(s.id)}">
+                      ${s.thumb ? `<img class="tc-src-thumb" src="${esc(s.thumb)}" alt=""/>` : `<div class="tc-src-thumb"></div>`}
+                      <div class="tc-src-name">${s.kind === "monitor" ? "🖥️" : "🗔"} ${esc(s.name)}</div>
+                    </button>
+                  `).join("")}
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div>
+              <label class="tc-field-label">Разрешение</label>
+              <select id="tc-st-preset" class="tc-input" style="height:34px;font-size:12px">
+                <option value="hd60" ${prefs.preset === "hd60" ? "selected" : ""}>HD 720p</option>
+                <option value="fhd60" ${prefs.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
+                <option value="qhd60" ${prefs.preset === "qhd60" ? "selected" : ""}>2K 1440p</option>
+                <option value="native60" ${prefs.preset === "native60" ? "selected" : ""}>Нативное разрешение</option>
+              </select>
+            </div>
+            <div>
+              <label class="tc-field-label">Частота кадров и кодек</label>
+              <div style="display:flex;gap:6px">
+                <select id="tc-st-fps" class="tc-input" style="height:34px;font-size:12px;width:90px">
+                  <option value="60" ${Number(prefs.fps) === 60 ? "selected" : ""}>60 FPS</option>
+                  <option value="30" ${Number(prefs.fps) === 30 ? "selected" : ""}>30 FPS</option>
+                </select>
+                <select id="tc-st-codec" class="tc-input" style="height:34px;font-size:12px;flex:1">
+                  <option value="auto" ${prefs.codec === "auto" ? "selected" : ""}>Авто</option>
+                  <option value="H264" ${prefs.codec === "H264" ? "selected" : ""}>H.264</option>
+                  <option value="VP9" ${prefs.codec === "VP9" ? "selected" : ""}>VP9</option>
+                  <option value="AV1" ${prefs.codec === "AV1" ? "selected" : ""}>AV1</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:center">
+            <div>
+              <label class="tc-field-label">Битрейт: <span id="tc-st-br-lbl">${Math.round((prefs.bitrate || 14000) / 1000)}</span> Мбит/с</label>
+              <input id="tc-st-br" type="range" min="4000" max="35000" step="1000" value="${prefs.bitrate || 14000}" style="width:100%"/>
+            </div>
+            <div>
+              <label class="tc-field-label">Оптимизация</label>
+              <select id="tc-st-hint" class="tc-input" style="height:32px;font-size:12px">
+                <option value="motion" ${prefs.contentHint === "motion" ? "selected" : ""}>Плавность (Игры)</option>
+                <option value="detail" ${prefs.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст/Код)</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:16px;flex-wrap:wrap">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+              <input id="tc-st-audio" type="checkbox" ${prefs.audio !== false ? "checked" : ""}/>
+              <span>Звук системы / игры</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+              <input id="tc-st-cursor" type="checkbox" ${prefs.showCursor !== false ? "checked" : ""}/>
+              <span>Показывать курсор</span>
+            </label>
+          </div>
+          <button id="tc-st-hd-go" class="tc-btn tc-btn-primary">Запустить HD 60 FPS стрим</button>
+        </div>
+
+        <div class="tc-stream-opt-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong style="color:#ffffff;font-size:14px">Стандартный стрим Яндекс Телемоста</strong>
+            <span class="tc-live-pill">СТАНДАРТ</span>
+          </div>
+          <div style="font-size:12px;color:var(--tc-text-secondary);line-height:1.4">
+            Встроенная демонстрация экрана самого Телемоста (видна даже тем, кто без YanTrixcord).
+          </div>
+          <button id="tc-st-tm-go" class="tc-btn tc-btn-ghost">Запустить стандартный стрим</button>
+        </div>
+      `;
+      const foot = `<button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>`;
+      this.openModal("Запустить демонстрацию экрана", body, foot, (root) => {
+        const hdBtn = root.querySelector("#tc-st-hd-go");
+        const tmBtn = root.querySelector("#tc-st-tm-go");
+        const brIn = root.querySelector("#tc-st-br");
+        const brLbl = root.querySelector("#tc-st-br-lbl");
+        if (brIn && brLbl) {
+          brIn.oninput = () => { brLbl.textContent = String(Math.round(parseInt(brIn.value, 10) / 1000)); };
+        }
+        root.querySelectorAll("[data-src-id]").forEach((card) => {
+          card.onclick = () => {
+            selectedSourceId = card.dataset.srcId;
+            root.querySelectorAll("[data-src-id]").forEach((c) => c.classList.remove("selected"));
+            card.classList.add("selected");
+          };
+        });
+        hdBtn.onclick = async () => {
+          const preset = root.querySelector("#tc-st-preset").value;
+          const fps = parseInt(root.querySelector("#tc-st-fps").value, 10) || 60;
+          const codec = root.querySelector("#tc-st-codec").value;
+          const bitrate = parseInt(root.querySelector("#tc-st-br").value, 10) || 14000;
+          const contentHint = root.querySelector("#tc-st-hint").value;
+          const audio = !!root.querySelector("#tc-st-audio").checked;
+          const showCursor = !!root.querySelector("#tc-st-cursor").checked;
+          hdBtn.disabled = true;
+          hdBtn.textContent = "Запуск захвата...";
+          try {
+            await NS.Sync.startHdStream({ sourceId: selectedSourceId, preset, fps, codec, bitrate, contentHint, audio, showCursor });
+            this.closeModal();
+            this.toast(`HD-стрим (${fps} FPS) запущен!`, "success");
+          } catch (err) {
+            hdBtn.disabled = false;
+            hdBtn.textContent = "Запустить HD 60 FPS стрим";
+            this.toast((err && err.message) || "Ошибка запуска HD-стрима", "error");
+          }
+        };
+        tmBtn.onclick = async () => {
+          tmBtn.disabled = true;
+          try {
+            await NS.Sync.startTelemostStream();
+            this.closeModal();
+          } catch (err) {
+            tmBtn.disabled = false;
+            this.toast("Ошибка запуска стрима Телемоста", "error");
+          }
+        };
+      });
+    }
+
+    async openAudioPopover(mode, anchorEl) {
+      if (this.audioPopoverOpen && this.audioPopoverMode === mode) {
+        this.closeAudioPopover();
+        return;
+      }
+      this.audioPopoverMode = mode;
+      const pop = this.els.audioPop;
+      if (!pop) return;
+
+      if (this._micLevelUnsub) {
+        this._micLevelUnsub();
+        this._micLevelUnsub = null;
+      }
+
+      let devRes = { ok: false, inputs: [], outputs: [], defaultInput: "", defaultOutput: "", appVolume: 100 };
+      try { devRes = (await NS.Api.nativeAudioDevices()) || devRes; } catch {}
+
+      const ap = NS.Sync.audioPrefs;
+      const activeIn = ap.inputDeviceId || devRes.defaultInput;
+      const activeOut = ap.outputDeviceId || devRes.defaultOutput;
+
+      if (mode === "mic") {
+        const inputs = Array.isArray(devRes.inputs) ? devRes.inputs : [];
+        const profs = [
+          { id: "standard", label: "Стандартный" },
+          { id: "voice_isolation", label: "Изоляция\nголоса" },
+          { id: "studio", label: "Студия" },
+          { id: "always_on", label: "Постоянный\nзвук" }
+        ];
+        const vfxList = NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }];
+        const curFx = ap.voiceEffect || "none";
+        const selfMon = !!(NS.VoiceFx && NS.VoiceFx.selfMonitor);
+        pop.innerHTML = `
+          <div>
+            <div class="tc-ap-title">Устройство ввода (Микрофон)</div>
+            <div class="tc-ap-dev-list tc-scroll">
+              ${inputs.length === 0
+                ? `<div style="font-size:12px;color:var(--tc-text-muted)">Устройства не найдены</div>`
+                : inputs.map((d) => `
+                    <button type="button" class="tc-ap-dev-btn ${d.id === activeIn || (!ap.inputDeviceId && d.isDefault) ? "active" : ""}" data-in-dev="${esc(d.id)}">
+                      <span>${esc(d.name)}</span>
+                      <span>${d.id === activeIn || (!ap.inputDeviceId && d.isDefault) ? "✓" : ""}</span>
+                    </button>
+                  `).join("")}
+            </div>
+          </div>
+          <div>
+            <div class="tc-ap-title">Голосовой профиль</div>
+            <div class="tc-ap-profile-grid">
+              ${profs.map((p) => `
+                <button type="button" class="tc-ap-prof-btn ${ap.voiceProfile === p.id ? "active" : ""}" data-vprof="${p.id}">
+                  ${esc(p.label).replace("\n", "<br>")}
+                </button>
+              `).join("")}
+            </div>
+          </div>
+          <div>
+            <div class="tc-ap-title">Эффекты</div>
+            <select id="tc-ap-vfx" class="tc-input" style="height:30px;font-size:12px;margin-bottom:6px">
+              ${vfxList.map((ef) => `<option value="${esc(ef.id)}" ${ef.id === curFx ? "selected" : ""}>${esc(ef.name)}</option>`).join("")}
+            </select>
+            <label style="display:flex;align-items:center;gap:7px;font-size:11px;color:var(--tc-text-secondary);cursor:pointer">
+              <input id="tc-ap-vfx-mon" type="checkbox" ${selfMon ? "checked" : ""}/>
+              <span>Прослушать себя (тест эффекта)</span>
+            </label>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:var(--tc-text-muted);margin-bottom:5px">
+              <span>ГРОМКОСТЬ МИКРОФОНА</span>
+              <span id="tc-ap-micv-lbl" style="color:#fff">${ap.micVolume || 100}%</span>
+            </div>
+            <input id="tc-ap-micv" type="range" min="0" max="200" step="5" value="${ap.micVolume || 100}" style="width:100%;accent-color:var(--tc-blurple)"/>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:var(--tc-text-muted);margin-bottom:5px">
+              <span>ПРЕДЕЛ ЧУВСТВИТЕЛЬНОСТИ</span>
+              <span id="tc-ap-vad-lbl" style="color:#fff">${ap.vadThreshold ?? 22}%</span>
+            </div>
+            <div class="tc-vad-wrap" title="Оранжевый — тише порога, зелёный — голос передаётся">
+              <div class="tc-vad-fill" id="tc-ap-vad-fill"></div>
+              <input id="tc-ap-vad-rng" class="tc-vad-range" type="range" min="0" max="90" step="1" value="${ap.vadThreshold ?? 22}"/>
+            </div>
+          </div>
+        `;
+      } else {
+        const outputs = Array.isArray(devRes.outputs) ? devRes.outputs : [];
+        pop.innerHTML = `
+          <div>
+            <div class="tc-ap-title">Устройство вывода (Наушники / Динамики)</div>
+            <div class="tc-ap-dev-list tc-scroll">
+              ${outputs.length === 0
+                ? `<div style="font-size:12px;color:var(--tc-text-muted)">Устройства не найдены</div>`
+                : outputs.map((d) => `
+                    <button type="button" class="tc-ap-dev-btn ${d.id === activeOut || (!ap.outputDeviceId && d.isDefault) ? "active" : ""}" data-out-dev="${esc(d.id)}">
+                      <span>${esc(d.name)}</span>
+                      <span>${d.id === activeOut || (!ap.outputDeviceId && d.isDefault) ? "✓" : ""}</span>
+                    </button>
+                  `).join("")}
+            </div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:var(--tc-text-muted);margin-bottom:5px">
+              <span>ГРОМКОСТЬ ЗВОНКА</span>
+              <span id="tc-ap-callv-lbl" style="color:#fff">${ap.callVolume ?? 100}%</span>
+            </div>
+            <input id="tc-ap-callv" type="range" min="0" max="100" step="2" value="${ap.callVolume ?? 100}" style="width:100%;accent-color:var(--tc-blurple)"/>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:var(--tc-text-muted);margin-bottom:5px">
+              <span>ЗВУКИ И ТИПЫ</span>
+              <span id="tc-ap-tipv-lbl" style="color:#fff">${Math.round(NS.Sounds.tipVolume * 100)}%</span>
+            </div>
+            <input id="tc-ap-tipv" type="range" min="0" max="1" step="0.05" value="${NS.Sounds.tipVolume}" style="width:100%;accent-color:var(--tc-blurple)"/>
+          </div>
+          <button type="button" id="tc-ap-more" class="tc-btn tc-btn-ghost" style="height:28px;font-size:12px">Все настройки звука</button>
+        `;
+      }
+
+      pop.style.display = "flex";
+      const rect = anchorEl ? anchorEl.getBoundingClientRect() : { left: 84, top: window.innerHeight - 56 };
+      const px = Math.max(8, Math.min(rect.left - 80, window.innerWidth - 330));
+      pop.style.left = px + "px";
+      pop.style.bottom = Math.max(58, window.innerHeight - rect.top + 8) + "px";
+      pop.style.top = "auto";
+      this.audioPopoverOpen = true;
+      this.scheduleDockSync();
+
+      // Wire events
+      pop.querySelectorAll("[data-in-dev]").forEach((b) => {
+        b.onclick = async () => {
+          await NS.Sync.setInputDevice(b.dataset.inDev);
+          pop.querySelectorAll("[data-in-dev]").forEach((x) => {
+            const act = x === b;
+            x.classList.toggle("active", act);
+            x.lastElementChild.textContent = act ? "✓" : "";
+          });
+          this.toast("Микрофон переключён", "success");
+        };
+      });
+      pop.querySelectorAll("[data-vprof]").forEach((b) => {
+        b.onclick = async () => {
+          await NS.Sync.setVoiceProfile(b.dataset.vprof);
+          pop.querySelectorAll("[data-vprof]").forEach((x) => x.classList.toggle("active", x === b));
+          this.toast(`Профиль: ${b.textContent.replace(/\s+/g, " ").trim()}`, "info");
+        };
+      });
+      const apVfxSel = pop.querySelector("#tc-ap-vfx");
+      if (apVfxSel) {
+        apVfxSel.onchange = async () => {
+          await NS.Sync.setVoiceEffect(apVfxSel.value);
+          const meta = NS.VoiceFx && NS.VoiceFx.getEffectMeta(apVfxSel.value);
+          this.toast(apVfxSel.value === "none" ? "Эффекты голоса выключены" : `Эффект голоса: ${meta ? meta.name : apVfxSel.value}`, "success");
+        };
+      }
+      const apVfxMon = pop.querySelector("#tc-ap-vfx-mon");
+      if (apVfxMon && NS.VoiceFx) {
+        apVfxMon.onchange = async () => {
+          await NS.VoiceFx.setSelfMonitor(apVfxMon.checked);
+        };
+      }
+      const micV = pop.querySelector("#tc-ap-micv");
+      if (micV) {
+        micV.oninput = () => {
+          const val = parseInt(micV.value, 10);
+          pop.querySelector("#tc-ap-micv-lbl").textContent = val + "%";
+          NS.Sync.setMicVolume(val);
+        };
+      }
+      const vadRng = pop.querySelector("#tc-ap-vad-rng");
+      const vadFill = pop.querySelector("#tc-ap-vad-fill");
+      if (vadRng) {
+        vadRng.oninput = () => {
+          const val = parseInt(vadRng.value, 10);
+          pop.querySelector("#tc-ap-vad-lbl").textContent = val + "%";
+          NS.Sync.setVadThreshold(val);
+        };
+        if (!NS.Sync.activeRoomId) {
+          NS.Sync.startMicVad(true);
+        }
+        this._micLevelUnsub = NS.Sync.onMicLevel((lvl) => {
+          if (!vadFill) return;
+          vadFill.style.width = lvl + "%";
+          const th = Number(NS.Sync.audioPrefs.vadThreshold ?? 22);
+          vadFill.classList.toggle("hot", lvl >= th || NS.Sync.audioPrefs.voiceProfile === "always_on");
+        });
+      }
+
+      pop.querySelectorAll("[data-out-dev]").forEach((b) => {
+        b.onclick = async () => {
+          await NS.Sync.setOutputDevice(b.dataset.outDev);
+          pop.querySelectorAll("[data-out-dev]").forEach((x) => {
+            const act = x === b;
+            x.classList.toggle("active", act);
+            x.lastElementChild.textContent = act ? "✓" : "";
+          });
+          this.toast("Устройство вывода переключено", "success");
+        };
+      });
+      const callV = pop.querySelector("#tc-ap-callv");
+      if (callV) {
+        callV.oninput = () => {
+          const val = parseInt(callV.value, 10);
+          pop.querySelector("#tc-ap-callv-lbl").textContent = val + "%";
+          NS.Sync.setCallVolume(val);
+        };
+      }
+      const tipV = pop.querySelector("#tc-ap-tipv");
+      if (tipV) {
+        tipV.oninput = () => {
+          const val = parseFloat(tipV.value);
+          pop.querySelector("#tc-ap-tipv-lbl").textContent = Math.round(val * 100) + "%";
+          NS.Sounds.setTipVolume(val);
+        };
+      }
+      const moreBtn = pop.querySelector("#tc-ap-more");
+      if (moreBtn) {
+        moreBtn.onclick = () => { this.closeAudioPopover(); this.openSettings("voice"); };
+      }
+    }
+
+    closeAudioPopover() {
+      if (!this.audioPopoverOpen) return;
+      this.audioPopoverOpen = false;
+      if (this._micLevelUnsub) {
+        this._micLevelUnsub();
+        this._micLevelUnsub = null;
+      }
+      if (!NS.Sync.activeRoomId && NS.Sync._vadPreviewOnly) {
+        NS.Sync.stopMicVad();
+      }
+      if (this.els.audioPop) this.els.audioPop.style.display = "none";
+      this.scheduleDockSync();
+    }
+
+    async openInviteModal(chatId) {
+      const view = NS.Sync.getChannelView(chatId);
+      const existing = new Set(view.members || []);
+
+      const body = `
+        <div>
+          <label class="tc-field-label">Ссылка-приглашение на канал</label>
+          <div style="display:flex;gap:8px">
+            <input id="tc-inv-url" class="tc-input" readonly value="Загрузка..."/>
+            <button id="tc-inv-copy" class="tc-btn tc-btn-primary">Копировать</button>
+            ${view.isAdmin ? `<button id="tc-inv-renew" class="tc-btn tc-btn-ghost" title="Перевыпустить ссылку">Обновить</button>` : ""}
+          </div>
+        </div>
+        <div>
+          <label class="tc-field-label">Найти и добавить пользователя (@ник или имя)</label>
+          <input id="tc-inv-search" class="tc-input" placeholder="Введите имя или @никнейм..." style="margin-bottom:8px"/>
+          <div id="tc-inv-list" class="tc-contact-list tc-scroll"></div>
+        </div>
+      `;
+      this.openModal("Пригласить друзей в канал", body, `<button class="tc-btn tc-btn-ghost" data-m-close>Готово</button>`, async (root) => {
+        const urlIn = root.querySelector("#tc-inv-url");
+        const copyBtn = root.querySelector("#tc-inv-copy");
+        const renewBtn = root.querySelector("#tc-inv-renew");
+        const searchIn = root.querySelector("#tc-inv-search");
+        const listEl = root.querySelector("#tc-inv-list");
+
+        const renderList = async (q = "") => {
+          const found = (await NS.Api.searchUsers(q)).filter((u) => !existing.has(u.guid)).slice(0, 20);
+          listEl.innerHTML = found.length
+            ? found.map((u) => {
+                const nm = u.display_name || u.public_name || u.nickname || u.guid;
+                return `
+                  <div class="tc-contact-item">
+                    <div class="tc-member-left">${avatarHtml(u, nm, "tc-avatar-sm")}<span>${esc(nm)}</span></div>
+                    <button class="tc-btn tc-btn-success" style="height:28px;font-size:12px" data-add-guid="${esc(u.guid)}">Добавить</button>
+                  </div>
+                `;
+              }).join("")
+            : `<div style="padding:8px;color:var(--tc-text-muted)">Никого не найдено — отправьте ссылку выше</div>`;
+
+          listEl.querySelectorAll("[data-add-guid]").forEach((b) => {
+            b.onclick = async () => {
+              b.disabled = true;
+              try {
+                await NS.Api.addMemberToChat(chatId, b.dataset.addGuid);
+                b.textContent = "Добавлен";
+                this.toast("Участник добавлен", "success");
+              } catch {
+                b.disabled = false;
+                this.toast("Не удалось добавить (отправьте ссылку)", "warn");
+              }
+            };
+          });
+        };
+
+        renderList("");
+        let t = null;
+        searchIn.oninput = () => { clearTimeout(t); t = setTimeout(() => renderList(searchIn.value), 220); };
+
+        let currentLink = await NS.Api.getInviteLink(chatId, false);
+        urlIn.value = currentLink || "Недоступно (попросите ссылку у админа)";
+        copyBtn.onclick = () => {
+          if (!currentLink) return;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(currentLink).catch(() => {});
+          }
+          try { urlIn.select(); document.execCommand("copy"); } catch {}
+          this.toast("Ссылка скопирована!", "success");
+        };
+        if (renewBtn) {
+          renewBtn.onclick = async () => {
+            renewBtn.disabled = true;
+            try {
+              const fresh = await NS.Api.getInviteLink(chatId, true);
+              if (fresh) {
+                currentLink = fresh;
+                urlIn.value = fresh;
+                this.toast("Ссылка-приглашение обновлена", "success");
+              } else {
+                this.toast("Не удалось обновить ссылку", "warn");
+              }
+            } finally {
+              renewBtn.disabled = false;
+            }
+          };
+        }
+      });
+    }
+
+    // ---------- Full-Screen 6-Tab Discord Settings ----------
+    openSettings(tab = "account") {
+      this.settingsTab = tab;
+      this.settingsOpen = true;
+      this.els.settingsRoot.classList.add("open");
+      this.scheduleDockSync();
+      this.renderSettings();
+    }
+
+    closeSettings() {
+      if (!this.settingsOpen) return;
+      this.stopMicVuTest();
+      this.stopCamPreview();
+      NS.Sync.setHotkeysPaused(false);
+      NS.Sync.setHotkeysRecording(false);
+      this._recordingHotkeyId = null;
+      window.__tcHotkeyCaptured = null;
+      const oc = NS.Sync.getOverlayConfig();
+      if (oc.preview || !oc.locked) {
+        NS.Sync.updateOverlayConfig({ preview: false, locked: true });
+      }
+      this.settingsOpen = false;
+      this.els.settingsRoot.classList.remove("open");
+      this.els.settingsRoot.innerHTML = "";
+      this.scheduleDockSync();
+    }
+
+    stopMicVuTest() {
+      if (this._vuRaf) cancelAnimationFrame(this._vuRaf);
+      this._vuRaf = null;
+      if (this._vuStream) {
+        this._vuStream.getTracks().forEach((t) => t.stop());
+        this._vuStream = null;
+      }
+    }
+
+    stopCamPreview() {
+      if (this._camStream) {
+        this._camStream.getTracks().forEach((t) => t.stop());
+        this._camStream = null;
+      }
+    }
+
+    async renderSettings() {
+      const root = this.els.settingsRoot;
+      const myGuid = NS.Api.getMyGuid();
+      const me = NS.Api.getUser(myGuid);
+      const myName = (me && (me.display_name || me.public_name || me.nickname)) || "Пользователь";
+      const myStatus = NS.Api.getUserPresenceStatus(myGuid);
+
+      const navItems = [
+        { header: "Пользователь" },
+        { id: "account", label: "Мой аккаунт", icon: ICONS.user(16) },
+        { header: "Приложение" },
+        { id: "voice", label: "Голос и видео", icon: ICONS.sliders(16) },
+        { id: "hdstream", label: "HD-стрим", icon: ICONS.monitor(16) },
+        { id: "hotkeys", label: "Горячие клавиши", icon: ICONS.keyboard(16) },
+        { id: "overlay", label: "Игровой оверлей", icon: ICONS.layers(16) },
+        { id: "appearance", label: "Внешний вид", icon: ICONS.palette(16) },
+        { id: "sounds", label: "Звуки и уведомления", icon: ICONS.bell(16) },
+        { id: "updates", label: "Обновления" + (NS.Sync.updaterState?.hasUpdate ? " •" : ""), icon: ICONS.download(16) },
+        { id: "about", label: "О YanTrixcord", icon: ICONS.shield(16) }
+      ];
+
+      NS.Sync.setHotkeysPaused(this.settingsTab === "hotkeys");
+      if (this.settingsTab !== "hotkeys") {
+        NS.Sync.setHotkeysRecording(false);
+        this._recordingHotkeyId = null;
+      }
+      const ovlPre = NS.Sync.getOverlayConfig();
+      if (this.settingsTab === "overlay" && !ovlPre.preview) {
+        NS.Sync._overlayCfg.preview = true;
+        NS.Api.nativeOverlayConfig(NS.Sync._overlayCfg);
+        NS.Sync.syncOverlayState(true);
+      } else if (this.settingsTab !== "overlay" && (ovlPre.preview || !ovlPre.locked)) {
+        NS.Sync._overlayCfg.preview = false;
+        NS.Sync._overlayCfg.locked = true;
+        NS.Api.nativeOverlayConfig(NS.Sync._overlayCfg);
+        NS.Sync.syncOverlayState(true);
+      }
+
+      let navHtml = `<div class="tc-settings-nav tc-scroll"><div class="tc-settings-nav-inner">`;
+      for (const it of navItems) {
+        if (it.header) {
+          navHtml += `<div class="tc-settings-nav-title">${esc(it.header)}</div>`;
+        } else {
+          navHtml += `<button class="tc-snav-btn ${this.settingsTab === it.id ? "active" : ""}" data-stab="${it.id}">${it.icon}<span>${esc(it.label)}</span></button>`;
+        }
+      }
+      navHtml += `</div></div>`;
+
+      let paneHtml = `<div class="tc-settings-content tc-scroll"><div class="tc-settings-pane">`;
+
+      if (this.settingsTab === "account") {
+        paneHtml += `
+          <h2>Мой аккаунт и статус</h2>
+          <div class="tc-settings-card">
+            <div style="display:flex;align-items:center;gap:14px">
+              <div class="tc-avatar-md-wrap" style="width:64px;height:64px">
+                ${avatarHtml(me, myName, "tc-avatar-lg")}
+                ${statusBadgeHtml(myStatus, 16)}
+              </div>
+              <div>
+                <div style="font-size:18px;font-weight:700">${esc(myName)}</div>
+                <div style="font-size:12px;color:var(--tc-text-muted)">${me && me.nickname ? "@" + esc(me.nickname) + " • " : ""}Статус: ${esc(statusLabel(myStatus))}</div>
+              </div>
+            </div>
+            <div style="border-top:1px solid var(--tc-border);padding-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+              <button class="tc-btn ${myStatus === "online" ? "tc-btn-success" : "tc-btn-ghost"}" data-set-st="online">${ICONS.statusOnline(13)} <span>В сети</span></button>
+              <button class="tc-btn ${myStatus === "away" ? "tc-btn-primary" : "tc-btn-ghost"}" data-set-st="away">${ICONS.statusAway(13)} <span>Отошёл</span></button>
+              <button class="tc-btn ${myStatus === "dnd" ? "tc-btn-danger" : "tc-btn-ghost"}" data-set-st="dnd">${ICONS.statusDnd(13)} <span>Не беспокоить</span></button>
+            </div>
+          </div>
+        `;
+      } else if (this.settingsTab === "voice") {
+        const devices = await NS.Api.getMediaDevices();
+        const mics = devices.filter((d) => d.kind === "audioinput");
+        const spks = devices.filter((d) => d.kind === "audiooutput");
+        const cams = devices.filter((d) => d.kind === "videoinput");
+        const joinMuted = localStorage.getItem("tc_join_muted") === "1";
+
+        paneHtml += `
+          <h2>Голос и видео</h2>
+          <div class="tc-settings-card">
+            <div>
+              <label class="tc-field-label">Устройство ввода (Микрофон)</label>
+              <select id="tc-sel-mic" class="tc-input">
+                ${mics.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Микрофон ${i + 1}`)}</option>`).join("") || `<option>По умолчанию</option>`}
+              </select>
+            </div>
+            <div>
+              <label class="tc-field-label">Устройство вывода (Динамики / Наушники)</label>
+              <select id="tc-sel-spk" class="tc-input">
+                ${spks.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Динамики ${i + 1}`)}</option>`).join("") || `<option>По умолчанию</option>`}
+              </select>
+            </div>
+            <div>
+              <label class="tc-field-label">Проверка микрофона</label>
+              <div style="display:flex;align-items:center;gap:10px">
+                <button id="tc-mic-test-btn" class="tc-btn tc-btn-primary">${this._vuStream ? "Остановить" : "Проверить"}</button>
+                <div class="tc-vu-track" style="flex:1"><div id="tc-vu-bar" class="tc-vu-fill"></div></div>
+              </div>
+            </div>
+          </div>
+          <div class="tc-settings-card">
+            <div style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px;color:var(--tc-text-primary)">
+              ${ICONS.wand(16)} <span>Профили и эффекты голоса (слышно всем в комнате)</span>
+            </div>
+            <div>
+              <label class="tc-field-label">Голосовой профиль</label>
+              <div class="tc-ap-profile-grid">
+                ${[
+                  { id: "standard", label: "Стандартный" },
+                  { id: "voice_isolation", label: "Изоляция голоса" },
+                  { id: "studio", label: "Студия" },
+                  { id: "always_on", label: "Постоянный звук" }
+                ].map((p) => `
+                  <button type="button" class="tc-ap-prof-btn ${NS.Sync.audioPrefs.voiceProfile === p.id ? "active" : ""}" data-set-vprof="${p.id}">
+                    ${esc(p.label)}
+                  </button>
+                `).join("")}
+              </div>
+            </div>
+            <div>
+              <label class="tc-field-label">Эффекты</label>
+              <select id="tc-set-vfx" class="tc-input">
+                ${(NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }]).map((ef) => `
+                  <option value="${esc(ef.id)}" ${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "selected" : ""}>${esc(ef.name)}</option>
+                `).join("")}
+              </select>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Прослушать свой голос с эффектом</div>
+                <div class="tc-setting-row-desc">Выводит обработанный голос вам в наушники для проверки</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-set-vfx-mon" type="checkbox" ${NS.VoiceFx && NS.VoiceFx.selfMonitor ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+          </div>
+          <div class="tc-settings-card">
+            <div>
+              <label class="tc-field-label">Камера</label>
+              <select id="tc-sel-cam" class="tc-input">
+                ${cams.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Камера ${i + 1}`)}</option>`).join("") || `<option>Камера не найдена</option>`}
+              </select>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between">
+              <button id="tc-cam-test-btn" class="tc-btn tc-btn-ghost">${this._camStream ? "Выключить превью" : "Проверить камеру"}</button>
+              <video id="tc-cam-preview" autoplay muted playsinline style="width:180px;height:102px;border-radius:8px;background:#111;object-fit:cover;display:${this._camStream ? "block" : "none"}"></video>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Входить в комнату с выключенным микрофоном</div>
+                <div class="tc-setting-row-desc">Полезно для больших каналов</div>
+              </div>
+              <label class="tc-switch"><input id="tc-join-muted" type="checkbox" ${joinMuted ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+          </div>
+          <div class="tc-settings-card">
+            <div style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px;color:var(--tc-text-primary)">
+              ${ICONS.bolt(16)} <span>Качество связи и оптимизация стрима</span>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Высокий приоритет процесса и таймер 1 мс</div>
+                <div class="tc-setting-row-desc">Стабилизирует FPS и снижает лаги звука/стрима в играх</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-perf-boost" type="checkbox" ${localStorage.getItem("tc_perf_boost") !== "0" ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-info-banner">
+              ${ICONS.info(18)}
+              <div>
+                <div><b>Параметры трансляции Telemost:</b> GPU-растеризация и Zero-Copy WebEngine включены.</div>
+                <div style="color:var(--tc-text-muted);font-size:12px;margin-top:2px">Нативный стрим в Яндекс Телемосте ограничен сервером Goloom (VP8, до 2 Мбит/с, 30 FPS — лимит SFU Яндекса).</div>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (this.settingsTab === "hotkeys") {
+        const hkActions = [
+          { action: "toggle_mic", label: "Вкл./выкл. микрофон", desc: "Включает или выключает ваш микрофон." },
+          { action: "push_to_talk", label: "Рация (Push-to-Talk)", desc: "Держите клавишу зажатой, чтобы говорить в комнате." },
+          { action: "push_to_mute", label: "Заглушить на удержание (Push-to-Mute)", desc: "Временно выключает микрофон при удержании клавиши." },
+          { action: "toggle_deafen", label: "Вкл./выкл. звук (Deafen)", desc: "Отключает или включает весь входящий звук Телемоста." },
+          { action: "toggle_cam", label: "Вкл./выкл. камеру", desc: "Переключает трансляцию вашей веб-камеры." },
+          { action: "toggle_stream", label: "Начать / остановить стрим", desc: "Запускает или останавливает демонстрацию экрана." },
+          { action: "toggle_overlay", label: "Активировать оверлей участников", desc: "Показывает или скрывает игровой оверлей поверх окон." },
+          { action: "toggle_overlay_lock", label: "Закрепить / перетащить оверлей", desc: "Разблокирует или фиксирует позицию оверлея на экране." },
+          { action: "toggle_chat", label: "Свернуть / развернуть чат канала", desc: "Скрывает или раскрывает правую боковую панель чата." },
+          { action: "toggle_window", label: "Показать / свернуть окно YanTrixcord", desc: "Быстрое переключение окна поверх или из полноэкранной игры." },
+          { action: "leave_call", label: "Отключиться от комнаты", desc: "Мгновенно завершает текущий звонок." }
+        ];
+        const curHks = NS.Sync.getHotkeys();
+        paneHtml += `
+          <div class="tc-hk-head">
+            <div>
+              <h2>Пользовательские горячие клавиши</h2>
+              <div style="font-size:13px;color:var(--tc-text-muted);margin-top:4px">
+                Глобальные сочетания клавиш и кнопок мыши (включая Mouse 4/5 и отдельные клавиши вроде «=»), работают в любых играх и программах.
+              </div>
+            </div>
+            <button id="tc-hk-add" class="tc-btn tc-btn-primary" style="white-space:nowrap">${ICONS.plus(15)} Добавить горячие клавиши</button>
+          </div>
+          <div class="tc-info-banner">
+            ${ICONS.info(18)}
+            <span>Когда открыта эта страница, горячие клавиши отключены.</span>
+          </div>
+          <div class="tc-hk-list">
+            ${curHks.length === 0
+              ? `<div class="tc-settings-card" style="text-align:center;color:var(--tc-text-muted)">Нет назначенных клавиш. Нажмите «+ Добавить горячие клавиши».</div>`
+              : curHks.map((hk) => {
+                  const meta = hkActions.find((a) => a.action === hk.action) || hkActions[0];
+                  const isRec = this._recordingHotkeyId === hk.id;
+                  return `
+                    <div class="tc-hk-row" data-hk-row="${esc(hk.id)}">
+                      <div class="tc-hk-col-act">
+                        <label class="tc-field-label">Действие горячих клавиш</label>
+                        <select class="tc-input tc-hk-select" data-hk-act="${esc(hk.id)}">
+                          ${hkActions.map((a) => `<option value="${esc(a.action)}" ${a.action === hk.action ? "selected" : ""}>${esc(a.label)}</option>`).join("")}
+                        </select>
+                        <div class="tc-hk-desc">${esc(meta.desc)}</div>
+                      </div>
+                      <div class="tc-hk-col-key">
+                        <label class="tc-field-label">Горячие клавиши</label>
+                        <div class="tc-hk-box ${isRec ? "recording" : ""}">
+                          <span class="tc-hk-keytext">${isRec ? "Нажмите клавишу / кнопку мыши..." : esc(hk.label || "Горячие клавиши не назначены")}</span>
+                          <button type="button" class="tc-hk-rec-btn" data-hk-rec="${esc(hk.id)}">
+                            ${isRec ? "Отмена (Esc)" : hk.vk ? "Изменить гор..." : "Установить гор..."}
+                          </button>
+                        </div>
+                      </div>
+                      <div class="tc-hk-col-ctrls">
+                        <button type="button" class="tc-icon-trash" data-hk-del="${esc(hk.id)}" title="Удалить">${ICONS.trash(16)}</button>
+                        <label class="tc-switch tc-switch-blurple" title="Включить / отключить сочетание">
+                          <input type="checkbox" data-hk-en="${esc(hk.id)}" ${hk.enabled !== false ? "checked" : ""}/>
+                          <span class="tc-switch-slider"></span>
+                        </label>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+          </div>
+        `;
+      } else if (this.settingsTab === "overlay") {
+        const ovl = NS.Sync.getOverlayConfig();
+        const corners = [
+          { id: "top-left", label: "Сверху слева" },
+          { id: "top-right", label: "Сверху справа" },
+          { id: "bottom-left", label: "Снизу слева" },
+          { id: "bottom-right", label: "Снизу справа" }
+        ];
+        paneHtml += `
+          <h2>Игровой оверлей участников</h2>
+          <div class="tc-settings-card">
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Включить оверлей поверх окон и игр</div>
+                <div class="tc-setting-row-desc">Отображает список участников комнаты, статусы микрофона и стрима поверх других программ (не мешает кликам)</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-ovl-en" type="checkbox" ${ovl.enabled ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Показывать только во время голосового звонка</div>
+                <div class="tc-setting-row-desc">Когда открыта эта вкладка настроек, всегда активен живой предпросмотр</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-ovl-call" type="checkbox" ${ovl.onlyInCall ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Расположение и перетаскивание мышью</div>
+                <div class="tc-setting-row-desc">${ovl.locked ? "Выберите угол экрана или разблокируйте для перетаскивания в любое место" : "Перетащите оверлей мышью в нужное место, затем закрепите"}</div>
+              </div>
+              <button id="tc-ovl-lock" class="tc-btn ${ovl.locked ? "tc-btn-ghost" : "tc-btn-primary"}">
+                ${ovl.locked ? ICONS.unlock(15) : ICONS.lock(15)}
+                <span>${ovl.locked ? "Переместить мышью" : "Закрепить позицию"}</span>
+              </button>
+            </div>
+            <div class="tc-corner-grid">
+              ${corners.map((c) => `<button type="button" class="tc-corner-btn ${ovl.corner === c.id ? "active" : ""}" data-ovl-corner="${c.id}">${esc(c.label)}</button>`).join("")}
+            </div>
+          </div>
+          <div class="tc-settings-card">
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Режим отображения участников</div>
+                <div class="tc-setting-row-desc">Кто показывается в списке поверх экрана</div>
+              </div>
+              <select id="tc-ovl-mode" class="tc-input" style="width:200px">
+                <option value="all" ${ovl.displayMode === "all" ? "selected" : ""}>Все участники</option>
+                <option value="speaking" ${ovl.displayMode === "speaking" ? "selected" : ""}>Только с микро / LIVE</option>
+                <option value="compact" ${ovl.displayMode === "compact" ? "selected" : ""}>Компактный список</option>
+              </select>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Размер аватарок</div>
+              </div>
+              <select id="tc-ovl-size" class="tc-input" style="width:200px">
+                <option value="sm" ${ovl.avatarSize === "sm" ? "selected" : ""}>Маленький</option>
+                <option value="md" ${ovl.avatarSize === "md" ? "selected" : ""}>Средний</option>
+                <option value="lg" ${ovl.avatarSize === "lg" ? "selected" : ""}>Крупный</option>
+              </select>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Прозрачность оверлея (${ovl.opacity}%)</div>
+              </div>
+              <input id="tc-ovl-opacity" type="range" min="30" max="100" step="5" value="${ovl.opacity}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Фон-подложка и рамка</div>
+                <div class="tc-setting-row-desc">Тёмная плашка за каждым участником (по умолчанию отключено для чистого вида)</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-ovl-bg" type="checkbox" ${ovl.showBackground ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Заголовок комнаты сверху</div>
+                <div class="tc-setting-row-desc">Показывать название комнаты над списком участников</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-ovl-hdr" type="checkbox" ${ovl.showHeader ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Индикаторы статуса (В сети / Отошёл / DND)</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-ovl-sdot" type="checkbox" ${ovl.showStatusDot !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Уведомляющие значки (стрим, камера, микрофон, звук)</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-ovl-icons" type="checkbox" ${ovl.showIcons !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Показывать роли рядом с ником</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-ovl-role" type="checkbox" ${ovl.showRoleTag ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+          </div>
+        `;
+      } else if (this.settingsTab === "appearance") {
+        const themes = [
+          { id: "dark", name: "Тёмная (Discord)", bg: "#313338" },
+          { id: "onyx", name: "Onyx (AMOLED)", bg: "#111216" },
+          { id: "midnight", name: "Midnight", bg: "#202840" },
+          { id: "graphite", name: "Graphite", bg: "#2a2a2a" }
+        ];
+        const accents = ["#5865f2", "#7289da", "#23a55a", "#eb459e", "#f0b232", "#00a8fc"];
+        paneHtml += `
+          <h2>Внешний вид и макет</h2>
+          <div class="tc-settings-card">
+            <div class="tc-field-label">Тема оформления</div>
+            <div class="tc-theme-grid">
+              ${themes.map((t) => `<div class="tc-theme-card ${this.theme === t.id ? "active" : ""}" style="background:${t.bg}" data-theme-pick="${t.id}">${esc(t.name)}</div>`).join("")}
+            </div>
+            <div class="tc-field-label" style="margin-top:8px">Акцентный цвет</div>
+            <div class="tc-accent-row">
+              ${accents.map((c) => `<button class="tc-accent-swatch ${this.accent === c ? "active" : ""}" style="background:${c}" data-accent-pick="${c}"></button>`).join("")}
+            </div>
+          </div>
+          <div class="tc-settings-card">
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Ширина правого чата (${this.chatWidth} px)</div>
+                <div class="tc-setting-row-desc">Размер боковой панели чата канала</div>
+              </div>
+              <input id="tc-chat-w-range" type="range" min="280" max="460" step="8" value="${this.chatWidth}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Встраивать окно звонка внутрь YanTrixcord</div>
+                <div class="tc-setting-row-desc">Если выключено — окно звонка открывается поверх</div>
+              </div>
+              <label class="tc-switch"><input id="tc-set-dock" type="checkbox" ${this.docked ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+          </div>
+        `;
+      } else if (this.settingsTab === "hdstream") {
+        const hp = (NS.HdRtc && NS.HdRtc.prefs) || {};
+        paneHtml += `
+          <h2>Настройки HD-стрима и улучшайзеры</h2>
+          <div class="tc-settings-card">
+            <div style="font-size:13px;color:var(--tc-text-secondary);line-height:1.45">
+              Захват работает напрямую через DXGI / Media Foundation H.264 внутри YanTrixcord — сторонний браузер не требуется, розовой рамки вокруг экрана нет.
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <div>
+                <label class="tc-field-label">Разрешение по умолчанию</label>
+                <select id="tc-hdset-preset" class="tc-input">
+                  <option value="hd60" ${hp.preset === "hd60" ? "selected" : ""}>HD 720p</option>
+                  <option value="fhd60" ${hp.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
+                  <option value="qhd60" ${hp.preset === "qhd60" ? "selected" : ""}>2K 1440p</option>
+                  <option value="native60" ${hp.preset === "native60" ? "selected" : ""}>Нативное разрешение экрана</option>
+                </select>
+              </div>
+              <div>
+                <label class="tc-field-label">Целевой FPS и кодек</label>
+                <div style="display:flex;gap:8px">
+                  <select id="tc-hdset-fps" class="tc-input" style="width:100px">
+                    <option value="60" ${Number(hp.fps) === 60 ? "selected" : ""}>60 FPS</option>
+                    <option value="30" ${Number(hp.fps) === 30 ? "selected" : ""}>30 FPS</option>
+                  </select>
+                  <select id="tc-hdset-codec" class="tc-input" style="flex:1">
+                    <option value="auto" ${hp.codec === "auto" ? "selected" : ""}>Авто</option>
+                    <option value="H264" ${hp.codec === "H264" ? "selected" : ""}>H.264 (GPU)</option>
+                    <option value="VP9" ${hp.codec === "VP9" ? "selected" : ""}>VP9</option>
+                    <option value="AV1" ${hp.codec === "AV1" ? "selected" : ""}>AV1</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Битрейт видео: <span id="tc-hdset-br-v">${Math.round((hp.bitrate || 14000) / 1000)}</span> Мбит/с</div>
+                <div class="tc-setting-row-desc">Для 1080p60 оптимально 10–16 Мбит/с, для 2K60 — 18–25 Мбит/с</div>
+              </div>
+              <input id="tc-hdset-br" type="range" min="4000" max="35000" step="1000" value="${hp.bitrate || 14000}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Оптимизация потока</div>
+                <div class="tc-setting-row-desc">«Плавность» сохраняет 60 FPS в играх, «Чёткость» сохраняет резкость мелкого текста</div>
+              </div>
+              <select id="tc-hdset-hint" class="tc-input" style="width:200px">
+                <option value="motion" ${hp.contentHint === "motion" ? "selected" : ""}>Плавность (Игры)</option>
+                <option value="detail" ${hp.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст/Код)</option>
+              </select>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Захватывать курсор мыши</div></div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-cursor" type="checkbox" ${hp.showCursor !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Передавать стереозвук системы и игр</div></div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <select id="tc-hdset-abr" class="tc-input" style="width:120px;height:32px;font-size:12px">
+                  <option value="128" ${hp.audioBitrate === 128 ? "selected" : ""}>128 kbps</option>
+                  <option value="192" ${hp.audioBitrate === 192 ? "selected" : ""}>192 kbps</option>
+                  <option value="256" ${hp.audioBitrate === 256 || !hp.audioBitrate ? "selected" : ""}>256 kbps</option>
+                  <option value="320" ${hp.audioBitrate === 320 ? "selected" : ""}>320 kbps</option>
+                </select>
+                <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-audio" type="checkbox" ${hp.audio !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="tc-settings-card">
+            <div style="font-weight:700;font-size:14px;color:#fff">Улучшайзеры изображения зрителя (GPU)</div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Резкость картинки (<span id="tc-hdset-sh-v">${hp.sharpness ?? 20}</span>%)</div></div>
+              <input id="tc-hdset-sh" type="range" min="0" max="100" value="${hp.sharpness ?? 20}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Контрастность (<span id="tc-hdset-ct-v">${hp.contrast ?? 100}</span>%)</div></div>
+              <input id="tc-hdset-ct" type="range" min="80" max="130" value="${hp.contrast ?? 100}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Насыщенность цветов (<span id="tc-hdset-sat-v">${hp.saturation ?? 105}</span>%)</div></div>
+              <input id="tc-hdset-sat" type="range" min="80" max="140" value="${hp.saturation ?? 105}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Показывать телеметрию потока (FPS, Мбит/с, мс)</div></div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-stats" type="checkbox" ${hp.showStats !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+          </div>
+
+          <div class="tc-settings-card">
+            <div style="font-weight:700;font-size:14px;color:#fff">Свой TURN-сервер (опционально для жёсткого NAT)</div>
+            <input id="tc-hdset-turn" class="tc-input" placeholder="turn:example.com:3478 (оставьте пустым для авто P2P)" value="${esc(hp.customTurnUrl || "")}"/>
+            <div style="display:flex;gap:8px">
+              <input id="tc-hdset-turnu" class="tc-input" placeholder="Логин TURN" value="${esc(hp.customTurnUser || "")}"/>
+              <input id="tc-hdset-turnp" class="tc-input" type="password" placeholder="Пароль TURN" value="${esc(hp.customTurnPass || "")}"/>
+            </div>
+          </div>
+        `;
+      } else if (this.settingsTab === "sounds") {
+        const curTip = NS.Sounds.tipSound || "bell";
+        paneHtml += `
+          <h2>Звуки и уведомления</h2>
+          <div class="tc-settings-card">
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Звуковые эффекты Discord</div>
+                <div class="tc-setting-row-desc">Вход, выход, мьют, deafen, запуск стрима</div>
+              </div>
+              <label class="tc-switch"><input id="tc-set-sounds" type="checkbox" ${NS.Sounds.enabled ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Громкость эффектов (${Math.round(NS.Sounds.volume * 100)}%)</div>
+              </div>
+              <input id="tc-vol-range" type="range" min="0" max="1" step="0.05" value="${NS.Sounds.volume}"/>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="tc-btn tc-btn-ghost" data-snd="join">Тест: Вход</button>
+              <button class="tc-btn tc-btn-ghost" data-snd="leave">Тест: Выход</button>
+              <button class="tc-btn tc-btn-ghost" data-snd="mute">Тест: Мьют</button>
+              <button class="tc-btn tc-btn-ghost" data-snd="stream">Тест: Стрим</button>
+            </div>
+          </div>
+
+          <div class="tc-settings-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div>
+                <div class="tc-setting-row-title">Звук «Типнуть» (Tip)</div>
+                <div class="tc-setting-row-desc">Этот звук прозвучит у вас, когда другой участник нажмёт ПКМ → «Типнуть»</div>
+              </div>
+              <button id="tc-tip-preview" class="tc-btn tc-btn-primary" style="height:30px;padding:0 12px;font-size:12px">Прослушать</button>
+            </div>
+            <div class="tc-tip-grid">
+              ${(NS.TIP_SOUNDS || []).map((t) => `
+                <button type="button" class="tc-tip-chip ${t.id === curTip ? "selected" : ""}" data-tip-pick="${esc(t.id)}">${esc(t.name)}</button>
+              `).join("")}
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Громкость Типов (${Math.round(NS.Sounds.tipVolume * 100)}%)</div>
+              </div>
+              <input id="tc-tip-vol-range" type="range" min="0" max="1" step="0.05" value="${NS.Sounds.tipVolume}"/>
+            </div>
+          </div>
+        `;
+      } else if (this.settingsTab === "updates") {
+        const up = NS.Sync.updaterState || {};
+        const pr = up.progress || {};
+        const pct = Math.max(0, Math.min(100, pr.percent || 0));
+        const modeLabel = up.isPortable ? "Portable (Единый файл PortableYanTrixcord.exe)" : "Патч (YanTrixcord.exe)";
+        const sizeMb = up.assetSize ? (up.assetSize / (1024 * 1024)).toFixed(1) + " МБ" : "";
+        paneHtml += `
+          <h2>Обновления YanTrixcord</h2>
+          <div class="tc-settings-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.0")}</div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/YanTrixcord/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/YanTrixcord</a></div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button id="tc-upd-check" class="tc-btn tc-btn-ghost" ${up.checking || up.installing ? "disabled" : ""}>
+                  ${ICONS.refresh(14)} <span>${up.checking ? "Проверка..." : "Проверить обновления"}</span>
+                </button>
+                ${up.hasUpdate && up.downloadUrl ? `
+                  <button id="tc-upd-install" class="tc-btn tc-btn-success" ${up.installing ? "disabled" : ""}>
+                    ${ICONS.download(14)} <span>${up.installing ? "Обновляю..." : `Обновить до v${esc(up.latestVersion)} ${sizeMb ? "(" + esc(sizeMb) + ")" : ""}`}</span>
+                  </button>
+                ` : ""}
+              </div>
+            </div>
+            ${up.checked ? `
+              <div class="tc-info-banner" style="border-color:${up.hasUpdate ? "rgba(35,165,90,0.5)" : (up.error ? "rgba(218,55,60,0.4)" : "var(--tc-border)")}">
+                ${ICONS.info(17)}
+                <div>
+                  ${up.error
+                    ? `<div style="color:#f87171">${esc(up.error)}</div>`
+                    : up.hasUpdate
+                    ? `<div style="color:#4ade80;font-weight:700">Доступна новая версия YanTrixcord v${esc(up.latestVersion)}!</div>`
+                    : `<div style="color:#4ade80">У вас установлена последняя версия (v${esc(up.latestVersion || up.currentVersion)}).</div>`}
+                  ${up.changelog ? `<pre style="margin:6px 0 0;white-space:pre-wrap;font-family:inherit;font-size:12px;color:var(--tc-text-secondary)">${esc(up.changelog.slice(0, 600))}</pre>` : ""}
+                </div>
+              </div>
+            ` : ""}
+            ${up.installing ? `
+              <div style="display:flex;flex-direction:column;gap:6px">
+                <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--tc-text-secondary)">
+                  <span>${pr.state === "applying" ? "Применение обновления и перезапуск..." : "Скачивание обновления с GitHub..."}</span>
+                  <span>${pct}%</span>
+                </div>
+                <div class="tc-upd-progress"><div class="tc-upd-progress-bar" style="width:${pct}%"></div></div>
+              </div>
+            ` : ""}
+          </div>
+          <div class="tc-settings-card">
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Автоматически проверять обновления при запуске</div>
+                <div class="tc-setting-row-desc">Уведомляет при выходе новой версии на GitHub</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-upd-autochk" type="checkbox" ${up.autoCheck !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Автоматически скачивать и устанавливать обновления</div>
+                <div class="tc-setting-row-desc">Автообновление при обнаружении нового релиза</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-upd-autoinst" type="checkbox" ${up.autoInstall ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+          </div>
+        `;
+      } else if (this.settingsTab === "about") {
+        const st = await NS.Api.nativeStatus();
+        paneHtml += `
+          <h2>О YanTrixcord и диагностика</h2>
+          <div class="tc-settings-card">
+            <div style="font-size:13px;line-height:1.6">
+              <b>YanTrixcord v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.0")}</b> — расширенный клиент Яндекс Телемоста в стиле Discord (патч и Portable-сборка без следов в системе).
+            </div>
+            <div style="font-size:12px;color:var(--tc-text-muted);font-family:monospace">
+              store=${!!NS.Api.store} api=${!!NS.Api.apiClient} msg=${!!NS.Api.msgClient} cloud=${!!NS.Api.cloudApi} nav=${!!NS.Api.navFn} online=${!!NS.Api.onlineService} native=${!!(st && st.ok)} portable=${!!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable)}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button id="tc-set-classic" class="tc-btn tc-btn-ghost">Переключиться в классический Телемост</button>
+              <button id="tc-set-quit" class="tc-btn tc-btn-danger">Выйти из YanTrixcord</button>
+            </div>
+          </div>
+        `;
+      }
+
+      paneHtml += `</div></div>`;
+
+      root.innerHTML = `
+        ${navHtml}
+        ${paneHtml}
+        <button class="tc-esc-close" data-s-close title="Закрыть настройки (Esc)">
+          <span class="tc-esc-circle">${ICONS.close(16)}</span>
+          <span style="font-size:11px;font-weight:700">ESC</span>
+        </button>
+      `;
+
+      root.querySelectorAll("[data-stab]").forEach((b) => {
+        b.onclick = () => {
+          this.stopMicVuTest();
+          this.stopCamPreview();
+          this.settingsTab = b.dataset.stab;
+          this.renderSettings();
+        };
+      });
+      root.querySelector("[data-s-close]").onclick = () => this.closeSettings();
+
+      // Bind tab-specific handlers
+      root.querySelectorAll("[data-set-st]").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const nextSt = await NS.Sync.setMyStatus(b.dataset.setSt);
+            this.toast(`Статус обновлён: ${statusLabel(nextSt)}`, "success");
+            this.renderSettings();
+          } catch { this.toast("Не удалось сменить статус", "warn"); }
+        };
+      });
+
+      const selMic = root.querySelector("#tc-sel-mic");
+      if (selMic) {
+        const savedMic = localStorage.getItem("tc_mic_device_id");
+        if (savedMic) selMic.value = savedMic;
+        selMic.onchange = () => {
+          localStorage.setItem("tc_mic_device_id", selMic.value || "");
+          if (NS.Sync.activeRoomId) NS.Sync.startMicVad();
+        };
+      }
+
+      root.querySelectorAll("[data-set-vprof]").forEach((b) => {
+        b.onclick = async () => {
+          await NS.Sync.setVoiceProfile(b.dataset.setVprof);
+          root.querySelectorAll("[data-set-vprof]").forEach((x) => x.classList.toggle("active", x === b));
+          this.toast(`Профиль: ${b.textContent.trim()}`, "info");
+        };
+      });
+      const setVfx = root.querySelector("#tc-set-vfx");
+      if (setVfx) {
+        setVfx.onchange = async () => {
+          await NS.Sync.setVoiceEffect(setVfx.value);
+          const meta = NS.VoiceFx && NS.VoiceFx.getEffectMeta(setVfx.value);
+          this.toast(setVfx.value === "none" ? "Эффекты голоса выключены" : `Эффект: ${meta ? meta.name : setVfx.value}`, "success");
+        };
+      }
+      const setVfxMon = root.querySelector("#tc-set-vfx-mon");
+      if (setVfxMon && NS.VoiceFx) {
+        setVfxMon.onchange = async () => {
+          await NS.VoiceFx.setSelfMonitor(setVfxMon.checked);
+        };
+      }
+
+      const micBtn = root.querySelector("#tc-mic-test-btn");
+      if (micBtn) {
+        micBtn.onclick = async () => {
+          if (this._vuStream) {
+            this.stopMicVuTest();
+            this.renderSettings();
+            return;
+          }
+          try {
+            const devId = root.querySelector("#tc-sel-mic")?.value;
+            this._vuStream = await navigator.mediaDevices.getUserMedia({ audio: devId ? { deviceId: devId } : true });
+            const ac = new (window.AudioContext || window.webkitAudioContext)();
+            const src = ac.createMediaStreamSource(this._vuStream);
+            const an = ac.createAnalyser();
+            an.fftSize = 256;
+            src.connect(an);
+            const data = new Uint8Array(an.frequencyBinCount);
+            const bar = root.querySelector("#tc-vu-bar");
+            const loop = () => {
+              if (!this._vuStream) { ac.close().catch(() => {}); return; }
+              an.getByteFrequencyData(data);
+              let sum = 0;
+              for (let i = 0; i < data.length; i++) sum += data[i];
+              const pct = Math.min(100, Math.round((sum / data.length / 128) * 100));
+              if (bar) bar.style.width = pct + "%";
+              this._vuRaf = requestAnimationFrame(loop);
+            };
+            micBtn.textContent = "Остановить";
+            loop();
+          } catch { this.toast("Нет доступа к микрофону", "error"); }
+        };
+      }
+
+      const camBtn = root.querySelector("#tc-cam-test-btn");
+      if (camBtn) {
+        const vid = root.querySelector("#tc-cam-preview");
+        if (this._camStream && vid) vid.srcObject = this._camStream;
+        camBtn.onclick = async () => {
+          if (this._camStream) {
+            this.stopCamPreview();
+            this.renderSettings();
+            return;
+          }
+          try {
+            const devId = root.querySelector("#tc-sel-cam")?.value;
+            this._camStream = await navigator.mediaDevices.getUserMedia({ video: devId ? { deviceId: devId } : true });
+            this.renderSettings();
+          } catch { this.toast("Не удалось запустить камеру", "error"); }
+        };
+      }
+
+      const jm = root.querySelector("#tc-join-muted");
+      if (jm) jm.onchange = (e) => localStorage.setItem("tc_join_muted", e.target.checked ? "1" : "0");
+
+      const pb = root.querySelector("#tc-perf-boost");
+      if (pb) pb.onchange = async (e) => {
+        const en = e.target.checked;
+        localStorage.setItem("tc_perf_boost", en ? "1" : "0");
+        await NS.Api.nativeSetPerfBoost(en);
+        this.toast(en ? "Приоритет процесса повышен" : "Обычный приоритет процесса", "info");
+      };
+
+      const hkAdd = root.querySelector("#tc-hk-add");
+      if (hkAdd) {
+        hkAdd.onclick = () => {
+          NS.Sync.addHotkey("toggle_mic");
+          this.renderSettings();
+        };
+      }
+      root.querySelectorAll("[data-hk-act]").forEach((sel) => {
+        sel.onchange = async () => {
+          await NS.Sync.updateHotkey(sel.dataset.hkAct, { action: sel.value });
+          this.renderSettings();
+        };
+      });
+      root.querySelectorAll("[data-hk-del]").forEach((btn) => {
+        btn.onclick = async () => {
+          if (this._recordingHotkeyId === btn.dataset.hkDel) {
+            this._recordingHotkeyId = null;
+            await NS.Sync.setHotkeysRecording(false);
+          }
+          await NS.Sync.removeHotkey(btn.dataset.hkDel);
+          this.renderSettings();
+        };
+      });
+      root.querySelectorAll("[data-hk-en]").forEach((chk) => {
+        chk.onchange = async () => {
+          await NS.Sync.updateHotkey(chk.dataset.hkEn, { enabled: chk.checked });
+        };
+      });
+      root.querySelectorAll("[data-hk-rec]").forEach((btn) => {
+        btn.onclick = async () => {
+          const hkId = btn.dataset.hkRec;
+          if (this._recordingHotkeyId === hkId) {
+            this._recordingHotkeyId = null;
+            window.__tcHotkeyCaptured = null;
+            await NS.Sync.setHotkeysRecording(false);
+            this.renderSettings();
+            return;
+          }
+          this._recordingHotkeyId = hkId;
+          window.__tcHotkeyCaptured = async (cap) => {
+            window.__tcHotkeyCaptured = null;
+            this._recordingHotkeyId = null;
+            if (cap && cap.vk) {
+              await NS.Sync.updateHotkey(hkId, {
+                modifiers: cap.modifiers || 0,
+                vk: cap.vk,
+                label: cap.label || `VK_${cap.vk}`
+              });
+              this.toast(`Назначено: ${cap.label}`, "success");
+            }
+            this.renderSettings();
+          };
+          await NS.Sync.setHotkeysRecording(true);
+          this.renderSettings();
+        };
+      });
+
+      const ovlEn = root.querySelector("#tc-ovl-en");
+      if (ovlEn) ovlEn.onchange = async () => { await NS.Sync.updateOverlayConfig({ enabled: ovlEn.checked }); this.renderSettings(); };
+      const ovlCall = root.querySelector("#tc-ovl-call");
+      if (ovlCall) ovlCall.onchange = async () => { await NS.Sync.updateOverlayConfig({ onlyInCall: ovlCall.checked }); };
+      const ovlLock = root.querySelector("#tc-ovl-lock");
+      if (ovlLock) ovlLock.onclick = async () => {
+        const cur = NS.Sync.getOverlayConfig();
+        await NS.Sync.updateOverlayConfig({ locked: !cur.locked });
+        this.renderSettings();
+      };
+      root.querySelectorAll("[data-ovl-corner]").forEach((b) => {
+        b.onclick = async () => {
+          await NS.Sync.updateOverlayConfig({ corner: b.dataset.ovlCorner, customX: -1, customY: -1 });
+          this.renderSettings();
+        };
+      });
+      const ovlMode = root.querySelector("#tc-ovl-mode");
+      if (ovlMode) ovlMode.onchange = () => NS.Sync.updateOverlayConfig({ displayMode: ovlMode.value });
+      const ovlSize = root.querySelector("#tc-ovl-size");
+      if (ovlSize) ovlSize.onchange = () => NS.Sync.updateOverlayConfig({ avatarSize: ovlSize.value });
+      const ovlOp = root.querySelector("#tc-ovl-opacity");
+      if (ovlOp) ovlOp.oninput = async () => {
+        await NS.Sync.updateOverlayConfig({ opacity: parseInt(ovlOp.value, 10) });
+        const lbl = ovlOp.closest(".tc-setting-row")?.querySelector(".tc-setting-row-title");
+        if (lbl) lbl.textContent = `Прозрачность оверлея (${ovlOp.value}%)`;
+      };
+      const ovlBg = root.querySelector("#tc-ovl-bg");
+      if (ovlBg) ovlBg.onchange = () => NS.Sync.updateOverlayConfig({ showBackground: ovlBg.checked });
+      const ovlHdr = root.querySelector("#tc-ovl-hdr");
+      if (ovlHdr) ovlHdr.onchange = () => NS.Sync.updateOverlayConfig({ showHeader: ovlHdr.checked });
+      const ovlSdot = root.querySelector("#tc-ovl-sdot");
+      if (ovlSdot) ovlSdot.onchange = () => NS.Sync.updateOverlayConfig({ showStatusDot: ovlSdot.checked });
+      const ovlIcons = root.querySelector("#tc-ovl-icons");
+      if (ovlIcons) ovlIcons.onchange = () => NS.Sync.updateOverlayConfig({ showIcons: ovlIcons.checked });
+      const ovlRole = root.querySelector("#tc-ovl-role");
+      if (ovlRole) ovlRole.onchange = () => NS.Sync.updateOverlayConfig({ showRoleTag: ovlRole.checked });
+
+      const updChk = root.querySelector("#tc-upd-check");
+      if (updChk) updChk.onclick = async () => {
+        await NS.Sync.checkForUpdates(false);
+        this.renderSettings();
+      };
+      const updInst = root.querySelector("#tc-upd-install");
+      if (updInst) updInst.onclick = async () => {
+        await NS.Sync.installUpdate();
+        this.renderSettings();
+      };
+      const updAutoChk = root.querySelector("#tc-upd-autochk");
+      if (updAutoChk) updAutoChk.onchange = () => NS.Sync.setUpdaterPref("autoCheck", updAutoChk.checked);
+      const updAutoInst = root.querySelector("#tc-upd-autoinst");
+      if (updAutoInst) updAutoInst.onchange = () => NS.Sync.setUpdaterPref("autoInstall", updAutoInst.checked);
+
+      root.querySelectorAll("[data-theme-pick]").forEach((el) => {
+        el.onclick = () => {
+          this.theme = el.dataset.themePick;
+          localStorage.setItem("tc_theme", this.theme);
+          this.applyThemePrefs();
+          this.renderSettings();
+        };
+      });
+      root.querySelectorAll("[data-accent-pick]").forEach((el) => {
+        el.onclick = () => {
+          this.accent = el.dataset.accentPick;
+          localStorage.setItem("tc_accent", this.accent);
+          this.applyThemePrefs();
+          this.renderSettings();
+        };
+      });
+
+      const cw = root.querySelector("#tc-chat-w-range");
+      if (cw) cw.oninput = (e) => {
+        this.chatWidth = parseInt(e.target.value, 10);
+        localStorage.setItem("tc_chat_width", String(this.chatWidth));
+        this.applyThemePrefs();
+      };
+
+      const sd = root.querySelector("#tc-set-dock");
+      if (sd) sd.onchange = (e) => {
+        this.setStageMode(e.target.checked ? "embedded" : "popout");
+      };
+
+      const ss = root.querySelector("#tc-set-sounds");
+      if (ss) ss.onchange = (e) => NS.Sounds.setEnabled(e.target.checked);
+
+      const vr = root.querySelector("#tc-vol-range");
+      if (vr) vr.oninput = (e) => NS.Sounds.setVolume(e.target.value);
+
+      root.querySelectorAll("[data-snd]").forEach((b) => {
+        b.onclick = () => NS.Sounds[b.dataset.snd] && NS.Sounds[b.dataset.snd]();
+      });
+
+      root.querySelectorAll("[data-tip-pick]").forEach((b) => {
+        b.onclick = () => {
+          NS.Sounds.setTipSound(b.dataset.tipPick);
+          NS.Sounds.playTip(b.dataset.tipPick, true);
+          root.querySelectorAll("[data-tip-pick]").forEach((x) => x.classList.toggle("selected", x === b));
+        };
+      });
+      const tipPrevBtn = root.querySelector("#tc-tip-preview");
+      if (tipPrevBtn) tipPrevBtn.onclick = () => NS.Sounds.playTip(null, true);
+      const tipVolR = root.querySelector("#tc-tip-vol-range");
+      if (tipVolR) tipVolR.oninput = (e) => {
+        NS.Sounds.setTipVolume(e.target.value);
+        const ttl = tipVolR.closest(".tc-setting-row")?.querySelector(".tc-setting-row-title");
+        if (ttl) ttl.textContent = `Громкость Типов (${Math.round(parseFloat(e.target.value) * 100)}%)`;
+      };
+
+      if (NS.HdRtc) {
+        const bindSel = (sel, key, num = false) => {
+          const el = root.querySelector(sel);
+          if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: num ? parseInt(el.value, 10) : el.value });
+        };
+        const bindChk = (sel, key) => {
+          const el = root.querySelector(sel);
+          if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: el.checked });
+        };
+        const bindRng = (sel, valSel, key, div = 1) => {
+          const el = root.querySelector(sel);
+          if (el) el.oninput = () => {
+            const v = parseInt(el.value, 10);
+            NS.HdRtc.updatePrefs({ [key]: v });
+            const lbl = root.querySelector(valSel);
+            if (lbl) lbl.textContent = String(div > 1 ? Math.round(v / div) : v);
+            this.applyHdVisualFilters();
+          };
+        };
+        bindSel("#tc-hdset-preset", "preset");
+        bindSel("#tc-hdset-fps", "fps", true);
+        bindSel("#tc-hdset-codec", "codec");
+        bindSel("#tc-hdset-hint", "contentHint");
+        bindSel("#tc-hdset-abr", "audioBitrate", true);
+        bindChk("#tc-hdset-cursor", "showCursor");
+        bindChk("#tc-hdset-audio", "audio");
+        bindChk("#tc-hdset-stats", "showStats");
+        bindRng("#tc-hdset-br", "#tc-hdset-br-v", "bitrate", 1000);
+        bindRng("#tc-hdset-sh", "#tc-hdset-sh-v", "sharpness");
+        bindRng("#tc-hdset-ct", "#tc-hdset-ct-v", "contrast");
+        bindRng("#tc-hdset-sat", "#tc-hdset-sat-v", "saturation");
+        const bindTxt = (sel, key) => {
+          const el = root.querySelector(sel);
+          if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: el.value.trim() });
+        };
+        bindTxt("#tc-hdset-turn", "customTurnUrl");
+        bindTxt("#tc-hdset-turnu", "customTurnUser");
+        bindTxt("#tc-hdset-turnp", "customTurnPass");
+      }
+
+      const clBtn = root.querySelector("#tc-set-classic");
+      if (clBtn) clBtn.onclick = () => { this.closeSettings(); this.setClassicMode(true); };
+
+      const qBtn = root.querySelector("#tc-set-quit");
+      if (qBtn) qBtn.onclick = () => NS.Api.nativeQuit();
+    }
+  }
+
+  NS.UI = new TeleCordUI();
+
+  function boot() {
+    if (window.__TELECORD_BOOTED__) return;
+    window.__TELECORD_BOOTED__ = true;
+
+    let attempts = 0;
+    const timer = setInterval(() => {
+      attempts++;
+      const ready = NS.Api.discover();
+      const st = NS.Api.getState();
+      const layout = document.querySelector(".yamb-root__layout");
+      if (ready && st && st.authId && layout) {
+        clearInterval(timer);
+        NS.Api.nativeAuthReady();
+        NS.Sync.init();
+        NS.UI.mount();
+      } else if (attempts > 300) {
+        clearInterval(timer);
+        setInterval(() => {
+          if (document.getElementById("tc-guild-rail")) return;
+          if (NS.Api.discover() && NS.Api.getState()?.authId && document.querySelector(".yamb-root__layout")) {
+            NS.Api.nativeAuthReady();
+            NS.Sync.init();
+            NS.UI.mount();
+          }
+        }, 1500);
+      }
+    }, 300);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();

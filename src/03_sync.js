@@ -1,0 +1,2456 @@
+(function () {
+  "use strict";
+
+  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+
+  const STATE_PREFIX = "⟪TC:STATE⟫";
+  const PRES_PREFIX = "⟪TC:PRES⟫";
+  const AVATAR_PREFIX = "⟪TC:AVATAR⟫";
+  const MOD_PREFIX = "⟪TC:MOD⟫";
+  const TIP_PREFIX = "⟪TC:TIP⟫";
+  const RTC_PREFIX = "⟪TC:RTC⟫";
+  const MAX_ROOMS = 5;
+  const PRESENCE_TTL_MS = 135000;
+  const HEARTBEAT_MS = 45000;
+  const LIVE_POLL_MS = 1800;
+  const SPEAKING_REMOTE_TTL_MS = 5500;
+
+  NS.PROTOCOL = { STATE_PREFIX, PRES_PREFIX, AVATAR_PREFIX, MOD_PREFIX, TIP_PREFIX, RTC_PREFIX, MAX_ROOMS };
+
+  function safeJsonParse(str) {
+    try { return JSON.parse(str); } catch { return null; }
+  }
+
+  function extractText(msg) {
+    if (!msg || !msg.data || !msg.data.text) return null;
+    return msg.data.text.message_text || null;
+  }
+
+  function isNewerMsg(a, b) {
+    if (!a) return false;
+    if (!b) return true;
+    const va = a.version || 0;
+    const vb = b.version || 0;
+    if (va !== vb) return va > vb;
+    const ta = a.editTimestamp || a.timestamp || 0;
+    const tb = b.editTimestamp || b.timestamp || 0;
+    return ta > tb;
+  }
+
+  function getMsgServerMs(msg) {
+    if (!msg) return 0;
+    const raw = msg.editTimestamp || msg.timestamp || 0;
+    if (raw > 1e14) return Math.floor(raw / 1000);
+    if (raw > 1e11) return raw;
+    return 0;
+  }
+
+  function getCreatorAdminGuid(chat, stateMsgs, myGuid) {
+    if (chat && chat.creator_guid) return chat.creator_guid;
+    if (chat && chat.creator && chat.creator.guid) return chat.creator.guid;
+    if (Array.isArray(stateMsgs) && stateMsgs.length > 0) {
+      // Earliest state message creator wins deterministically
+      const sorted = stateMsgs.slice().sort((a, b) => {
+        const ta = getMsgServerMs(a.msg) || (a.msg.timestamp || 0);
+        const tb = getMsgServerMs(b.msg) || (b.msg.timestamp || 0);
+        return ta - tb;
+      });
+      const earliest = sorted[0];
+      if (earliest && earliest.data && (earliest.data.creator || earliest.data.admin)) {
+        return earliest.data.creator || earliest.data.admin;
+      }
+      if (earliest && earliest.fromGuid) return earliest.fromGuid;
+    }
+    if (chat && chat.roles && Array.isArray(chat.roles.admin) && chat.roles.admin[0]) {
+      return chat.roles.admin[0];
+    }
+    if (myGuid && chat && chat.relations && chat.relations.role >= 2) {
+      return myGuid;
+    }
+    return null;
+  }
+
+  function isChannelAdminByChat(chat, guid) {
+    if (!chat || !guid) return false;
+    if (chat.creator_guid) return chat.creator_guid === guid;
+    if (chat.creator && chat.creator.guid) return chat.creator.guid === guid;
+    if (chat.roles && Array.isArray(chat.roles.admin) && chat.roles.admin.length > 0) {
+      return chat.roles.admin[0] === guid;
+    }
+    const myGuid = NS.Api.getMyGuid();
+    if (guid === myGuid && chat.relations && chat.relations.role >= 2) {
+      return true;
+    }
+    return false;
+  }
+
+  class SyncEngine {
+    constructor() {
+      this.listeners = new Set();
+      this.channelCache = new Map();
+      this.membersByChat = new Map();
+      this.fetchedMessagesByChat = new Map();
+      this.fetchedChats = new Set();
+      this._latestPresenceByGuid = new Map();
+      this._serverMutedByChat = new Map();
+      this.homeMode = false;
+      this.activeDmChatId = null;
+      this.activeChannelId = null;
+      this.activeRoomId = null;
+      this.callStartedAt = 0;
+      this.selfMuted = localStorage.getItem("tc_join_muted") === "1";
+      this.selfDeafened = false;
+      this.selfCamera = false;
+      this.selfStreaming = false;
+      this.selfStreamMode = null;
+      this.selfHdStream = null;
+      this.watchingHdStream = null;
+      this.showSelfHdInStage = true;
+      this._lastLocalStreamAt = 0;
+      this._hdLaunchedAt = 0;
+      this.selfSpeaking = false;
+      this.selfServerMuted = false;
+      this.liveCallOpen = false;
+      this.executedSeqs = new Set(
+        safeJsonParse(localStorage.getItem("tc_exec_seqs") || "[]") || []
+      );
+      this._bootServerMs = 0;
+      this._heartbeatTimer = null;
+      this._livePollTimer = null;
+      this._statusPollTimer = null;
+      this._refreshTimer = null;
+      this._pollBusy = false;
+      this._lastMembersSyncAt = new Map();
+      this._lastBgChannelPollAt = 0;
+      this._bgChannelCursor = 0;
+      this._lastChannelDigests = new Map();
+      this._lastNicksDigests = new Map();
+      this._lastLocalMuteAt = 0;
+      this._lastPresPublishAt = 0;
+      this._presDebounceTimer = null;
+      this._vadStream = null;
+      this._vadCtx = null;
+      this._vadTimer = null;
+      this._vadLastLoudAt = 0;
+      this._callMissingStreak = 0;
+      this._wasCallWindowOpen = false;
+      this._mutedBeforeDeafen = false;
+      this._hotkeysPaused = false;
+      this._hotkeysRecording = false;
+      this._lastOverlayStateKey = "";
+      this._hotkeys = safeJsonParse(localStorage.getItem("tc_hotkeys_v4") || "null") || [
+        { id: "hk-mic", action: "toggle_mic", modifiers: 6, vk: 77, label: "Ctrl + Shift + M", enabled: true },
+        { id: "hk-deaf", action: "toggle_deafen", modifiers: 6, vk: 68, label: "Ctrl + Shift + D", enabled: true },
+        { id: "hk-ovl", action: "toggle_overlay", modifiers: 6, vk: 79, label: "Ctrl + Shift + O", enabled: true },
+        { id: "hk-leave", action: "leave_call", modifiers: 6, vk: 76, label: "Ctrl + Shift + L", enabled: true }
+      ];
+      const defOvl = {
+        enabled: true,
+        onlyInCall: true,
+        locked: true,
+        preview: false,
+        corner: "top-left",
+        customX: -1,
+        customY: -1,
+        displayMode: "all",
+        avatarSize: "md",
+        opacity: 95,
+        showBackground: false,
+        showHeader: false,
+        showStatusDot: true,
+        showIcons: true,
+        showRoleTag: false
+      };
+      this._overlayCfg = Object.assign(defOvl, safeJsonParse(localStorage.getItem("tc_overlay_cfg_v8") || "null") || {});
+      this._overlayCfg.preview = false;
+      this._overlayCfg.locked = true;
+      this.userVolumes = safeJsonParse(localStorage.getItem("tc_user_vols_v7") || "null") || {};
+      const defAud = {
+        inputDeviceId: localStorage.getItem("tc_mic_device_id") || "",
+        outputDeviceId: "",
+        voiceProfile: "standard",
+        voiceEffect: localStorage.getItem("tc_vfx_id") || "none",
+        micVolume: 100,
+        vadThreshold: 22,
+        callVolume: 100
+      };
+      this.audioPrefs = Object.assign(defAud, safeJsonParse(localStorage.getItem("tc_audio_prefs_v7") || "null") || {});
+      this.currentMicLevel = 0;
+      this._micMeterListeners = new Set();
+      this._fastRtcUntil = 0;
+      this._lastTipSentAt = new Map();
+      this._banNotifiedChats = new Set();
+      this._joinLeaveBusy = false;
+      this.updaterState = {
+        checking: false,
+        installing: false,
+        checked: false,
+        ok: false,
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.0",
+        latestVersion: "",
+        hasUpdate: false,
+        isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
+        assetName: "",
+        assetSize: 0,
+        downloadUrl: "",
+        releaseUrl: "https://github.com/trx7111/YanTrixcord/releases",
+        changelog: "",
+        error: "",
+        progress: { state: "idle", percent: 0, downloadedBytes: 0, totalBytes: 0, error: "" },
+        autoCheck: localStorage.getItem("tc_upd_autocheck") !== "0",
+        autoInstall: localStorage.getItem("tc_upd_autoinstall") === "1"
+      };
+    }
+
+    init() {
+      this._bootServerMs = NS.Api.getServerNowMs();
+      const rtcSender = async (chatId, data) => {
+        await NS.Api.sendSilentMessage(chatId, RTC_PREFIX + JSON.stringify(data));
+      };
+      if (NS.HdRtc && typeof NS.HdRtc.setSignalSender === "function") {
+        NS.HdRtc.setSignalSender(rtcSender);
+      }
+      if (NS.VoiceFx && typeof NS.VoiceFx.setSignalSender === "function") {
+        NS.VoiceFx.setSignalSender(rtcSender);
+      }
+
+      if (NS.Api.store) {
+        NS.Api.store.subscribe(() => this.scheduleRefresh());
+      }
+      NS.Api.onPresenceChange(() => this.emit());
+
+      // Wire Global Low-Level Hotkeys (including Push-to-Talk/Mute press & release + native overlay toggles)
+      window.__tcHotkeyFired = (action, isDown = true, extra = null) => {
+        if (action === "toggle_overlay" && isDown) {
+          if (extra && typeof extra.enabled === "boolean") {
+            this._overlayCfg.enabled = extra.enabled;
+            localStorage.setItem("tc_overlay_cfg", JSON.stringify({ ...this._overlayCfg, preview: false, locked: true }));
+          }
+          NS.UI && NS.UI.toast(this._overlayCfg.enabled ? "Игровой оверлей включён" : "Игровой оверлей выключен", "info");
+          this.emit();
+          return;
+        }
+        if (action === "toggle_overlay_lock" && isDown) {
+          if (extra && typeof extra.locked === "boolean") {
+            this._overlayCfg.locked = extra.locked;
+          }
+          NS.UI && NS.UI.toast(this._overlayCfg.locked ? "Оверлей закреплён" : "Оверлей разблокирован — перетащите мышью", "info");
+          this.emit();
+          return;
+        }
+        if (action === "push_to_talk") {
+          if (!this.activeRoomId) return;
+          if (isDown && this.selfMuted) this.toggleMute();
+          else if (!isDown && !this.selfMuted) this.toggleMute();
+          return;
+        }
+        if (action === "push_to_mute") {
+          if (!this.activeRoomId) return;
+          if (isDown && !this.selfMuted) this.toggleMute();
+          else if (!isDown && this.selfMuted) this.toggleMute();
+          return;
+        }
+        if (!isDown) return;
+        if (action === "toggle_mic") this.toggleMute();
+        else if (action === "toggle_deafen") this.toggleDeafen();
+        else if (action === "toggle_cam") this.toggleCamera();
+        else if (action === "toggle_stream") this.toggleStream();
+        else if (action === "toggle_chat" && NS.UI) NS.UI.toggleChat();
+        else if (action === "leave_call" && this.activeRoomId) this.leaveRoom();
+      };
+
+      this.syncHotkeysToNative();
+      NS.Api.nativeOverlayConfig(this._overlayCfg);
+      const perfOn = localStorage.getItem("tc_perf_boost") !== "0";
+      NS.Api.nativeSetPerfBoost(perfOn);
+
+      NS.Api.onBridgeEvent((method, payload) => {
+        if (method === "handleMute" && payload) {
+          if (payload.type === "audio") {
+            const next = !!payload.value;
+            if (next !== this.selfMuted) {
+              this.selfMuted = next;
+              if (this.activeChannelId && this.activeRoomId) {
+                this.publishPresence(this.activeChannelId);
+              }
+              this.emit();
+            }
+          } else if (payload.type === "video") {
+            const next = !payload.value;
+            if (next !== this.selfCamera) {
+              this.selfCamera = next;
+              if (this.activeChannelId && this.activeRoomId) {
+                this.publishPresence(this.activeChannelId);
+              }
+              this.emit();
+            }
+          }
+        } else if (method === "handleMeetingConnect") {
+          if (!this.callStartedAt) this.callStartedAt = Date.now();
+          if (this.activeChannelId && this.activeRoomId) {
+            this.publishPresence(this.activeChannelId);
+          }
+          this.emit();
+        } else if (method === "handleMeetingDisconnect") {
+          if (this.activeRoomId) {
+            const ch = this.activeChannelId;
+            this.activeRoomId = null;
+            this.callStartedAt = 0;
+            this.selfStreaming = false;
+            this.selfCamera = false;
+            this.liveCallOpen = false;
+            if (ch) this.publishPresence(ch, true);
+            NS.Sounds.leave();
+            this.emit();
+          }
+        }
+      });
+
+      this._heartbeatTimer = setInterval(() => {
+        if (this.activeChannelId) {
+          this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+        }
+      }, HEARTBEAT_MS);
+
+      this._startLiveSyncLoop();
+
+      this._statusPollTimer = setInterval(async () => {
+        if (!this.activeRoomId || !this.activeChannelId) return;
+        const st = await NS.Api.nativeStatus();
+        if (!st || !st.ok) return;
+        let changed = false;
+        let presDirty = false;
+        if (st.callWindowOpen) {
+          this._callMissingStreak = 0;
+          this._wasCallWindowOpen = true;
+        } else if (this._wasCallWindowOpen) {
+          this._callMissingStreak++;
+          if (this._callMissingStreak >= 2) {
+            const prevCh = this.activeChannelId;
+            this.activeRoomId = null;
+            this.callStartedAt = 0;
+            this.selfCamera = false;
+            this.selfStreaming = false;
+            this.selfStreamMode = null;
+            this.selfHdStream = null;
+            this.watchingHdStream = null;
+            this.selfSpeaking = false;
+            this.liveCallOpen = false;
+            this._wasCallWindowOpen = false;
+            this._callMissingStreak = 0;
+            this.stopMicVad();
+            if (NS.VoiceFx) NS.VoiceFx.stopAll();
+            if (NS.HdRtc) NS.HdRtc.stopAll();
+            else NS.Api.nativeHdStreamStop();
+            if (prevCh) this.publishPresence(prevCh, true, false);
+            NS.Sounds.leave();
+            this.emit();
+            return;
+          }
+        }
+        if (st.callWindowOpen !== this.liveCallOpen) {
+          this.liveCallOpen = !!st.callWindowOpen;
+          changed = true;
+        }
+        if (this.selfStreamMode === "hd") {
+          const hdSt = await NS.Api.nativeHdStreamStatus();
+          const pastGrace = Date.now() - this._hdLaunchedAt > 4500;
+          const rtcAlive = !!(NS.HdRtc && NS.HdRtc.isStreaming());
+          if (hdSt && hdSt.ok && pastGrace && !hdSt.active && !rtcAlive) {
+            this.selfStreamMode = null;
+            this.selfHdStream = null;
+            this.selfStreaming = false;
+            changed = true;
+            presDirty = true;
+          }
+        } else if (!this.watchingHdStream && typeof st.isScreenSharing === "boolean") {
+          if (st.isScreenSharing && !this.selfStreaming) {
+            this.selfStreaming = true;
+            this.selfStreamMode = "telemost";
+            changed = true;
+            presDirty = true;
+          } else if (!st.isScreenSharing && this.selfStreaming && Date.now() - this._lastLocalStreamAt > 10000) {
+            this.selfStreaming = false;
+            this.selfStreamMode = null;
+            changed = true;
+            presDirty = true;
+          }
+        }
+        if (st.micToggleOn === 0 || st.micToggleOn === 1) {
+          const nativeMuted = st.micToggleOn === 1;
+          if (this.isSelfServerMuted(this.activeChannelId)) {
+            if (!nativeMuted) {
+              this.selfMuted = true;
+              this.selfSpeaking = false;
+              await NS.Api.nativeCallAction("toggle_mic");
+              presDirty = true;
+              changed = true;
+            }
+          } else if (this.isVoiceFxTransmitting()) {
+            if (!nativeMuted) {
+              await this._applyNativeMicMuted(true);
+            }
+          } else if (Date.now() - this._lastLocalMuteAt > 2500 && nativeMuted !== this.selfMuted) {
+            this.selfMuted = nativeMuted;
+            changed = true;
+            presDirty = true;
+          }
+        }
+        if (changed) {
+          if (presDirty) this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+          this.emit();
+        }
+      }, 2000);
+
+      setTimeout(() => {
+        if (this.updaterState.autoCheck) {
+          this.checkForUpdates(true).catch(() => {});
+        }
+      }, 4500);
+
+      window.addEventListener("beforeunload", () => {
+        this.stopMicVad();
+        NS.Api.nativeStreamPreview({ enabled: false });
+        NS.Api.nativeHdStreamStop();
+        if (this.activeChannelId) {
+          this.activeRoomId = null;
+          this.selfStreaming = false;
+          this.selfSpeaking = false;
+          this.publishPresence(this.activeChannelId, true, true);
+        }
+      });
+
+      this.refreshAll();
+    }
+
+    getHotkeys() {
+      return this._hotkeys;
+    }
+
+    _saveHotkeys() {
+      localStorage.setItem("tc_hotkeys_v4", JSON.stringify(this._hotkeys));
+    }
+
+    addHotkey(action = "toggle_mic") {
+      const item = {
+        id: "hk-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+        action,
+        modifiers: 0,
+        vk: 0,
+        label: "",
+        enabled: true
+      };
+      this._hotkeys.push(item);
+      this._saveHotkeys();
+      this.syncHotkeysToNative();
+      this.emit();
+      return item;
+    }
+
+    async updateHotkey(id, patch) {
+      const idx = this._hotkeys.findIndex((h) => h.id === id);
+      if (idx === -1) return;
+      this._hotkeys[idx] = { ...this._hotkeys[idx], ...patch };
+      this._saveHotkeys();
+      await this.syncHotkeysToNative();
+      this.emit();
+    }
+
+    async removeHotkey(id) {
+      this._hotkeys = this._hotkeys.filter((h) => h.id !== id);
+      this._saveHotkeys();
+      await this.syncHotkeysToNative();
+      this.emit();
+    }
+
+    async setHotkey(action, binding) {
+      const existing = this._hotkeys.find((h) => h.action === action);
+      if (existing) {
+        await this.updateHotkey(existing.id, {
+          modifiers: (binding && binding.modifiers) || 0,
+          vk: (binding && binding.vk) || 0,
+          label: (binding && binding.label) || ""
+        });
+      } else if (binding && binding.vk) {
+        this._hotkeys.push({
+          id: "hk-" + Math.random().toString(36).slice(2, 7),
+          action,
+          modifiers: binding.modifiers || 0,
+          vk: binding.vk,
+          label: binding.label || "",
+          enabled: true
+        });
+        this._saveHotkeys();
+        await this.syncHotkeysToNative();
+        this.emit();
+      }
+    }
+
+    async setHotkeysPaused(paused) {
+      this._hotkeysPaused = !!paused;
+      await this.syncHotkeysToNative();
+    }
+
+    async setHotkeysRecording(recording) {
+      this._hotkeysRecording = !!recording;
+      await this.syncHotkeysToNative();
+    }
+
+    async syncHotkeysToNative() {
+      await NS.Api.nativeSetHotkeysPayload({
+        paused: this._hotkeysPaused,
+        recording: this._hotkeysRecording,
+        bindings: this._hotkeys
+          .filter((h) => h.enabled !== false && h.vk)
+          .map((h) => ({
+            id: h.id,
+            action: h.action,
+            modifiers: h.modifiers || 0,
+            vk: h.vk,
+            enabled: true
+          }))
+      });
+    }
+
+    getOverlayConfig() {
+      return { ...this._overlayCfg };
+    }
+
+    async updateOverlayConfig(patch) {
+      this._overlayCfg = { ...this._overlayCfg, ...patch };
+      const persist = { ...this._overlayCfg, preview: false, locked: true };
+      localStorage.setItem("tc_overlay_cfg_v8", JSON.stringify(persist));
+      const res = await NS.Api.nativeOverlayConfig(this._overlayCfg);
+      if (res && res.ok) {
+        if (typeof res.customX === "number") this._overlayCfg.customX = res.customX;
+        if (typeof res.customY === "number") this._overlayCfg.customY = res.customY;
+        if (res.corner) this._overlayCfg.corner = res.corner;
+      }
+      this.syncOverlayState(true);
+      this.emit();
+      return res;
+    }
+
+    syncOverlayState(force = false) {
+      const chId = this.activeChannelId;
+      const roomId = this.activeRoomId;
+      const inCall = !!(chId && roomId);
+      const myGuid = NS.Api.getMyGuid();
+      let roomName = "";
+      let members = [];
+      if (inCall) {
+        const view = this.channelCache.get(chId);
+        const rm = view && view.rooms && view.rooms.find((r) => r.id === roomId);
+        roomName = (rm && rm.name) || "Голосовая комната";
+        const occs = (view && view.presenceByRoom && view.presenceByRoom.get(roomId)) || [];
+        members = occs.map((occ) => {
+          const isMe = occ.guid === myGuid;
+          const isMuted = isMe ? (this.selfMuted || this.isSelfServerMuted(chId)) : (!!occ.muted || !!occ.serverMuted);
+          const isDeaf = isMe ? this.selfDeafened : !!occ.deafened;
+          const isSpeak = isMe ? (this.selfSpeaking && !isMuted && !isDeaf) : (!!occ.speaking && !isMuted && !isDeaf);
+          const role = this.getMemberRole(chId, occ.guid);
+          const vfx = isMe ? (this.audioPrefs.voiceEffect || "none") : (occ.voiceFx || "none");
+          return {
+            guid: occ.guid,
+            name: this.getDisplayName(chId, occ.guid),
+            avatarUrl: this.getMemberAvatarUrl(chId, occ.guid) || "",
+            status: NS.Api.getUserPresenceStatus(occ.guid, chId),
+            muted: isMuted,
+            serverMuted: isMe ? this.isSelfServerMuted(chId) : !!occ.serverMuted,
+            deafened: isDeaf,
+            camera: isMe ? !!this.selfCamera : !!occ.cam,
+            streaming: isMe ? (this.selfStreaming || !!this.selfHdStream) : (!!occ.stream || !!occ.hdStream),
+            hdStreaming: isMe ? !!(this.selfStreamMode === "hd" && this.selfHdStream) : !!(occ.hdStream && occ.hdStream.id),
+            speaking: isSpeak,
+            isAdmin: !!(view && view.adminGuid === occ.guid),
+            roleName: role && role.id ? role.label : "",
+            roleColor: (role && role.color) || "",
+            voiceFx: vfx !== "none" ? vfx : ""
+          };
+        });
+      }
+      const payload = { inCall, roomName, members };
+      const key = JSON.stringify(payload);
+      if (force || key !== this._lastOverlayStateKey) {
+        this._lastOverlayStateKey = key;
+        NS.Api.nativeOverlayState(payload);
+      }
+    }
+
+    getMemberLiveStatus(guid, chatId = null) {
+      if (!guid) return null;
+      const serverNow = NS.Api.getServerNowMs();
+      let rec = null;
+      if (chatId) {
+        const v = this.channelCache.get(chatId);
+        if (v && v.telecordPresence && v.telecordPresence.has(guid)) {
+          rec = v.telecordPresence.get(guid);
+        }
+      }
+      if (!rec && this._latestPresenceByGuid.has(guid)) {
+        rec = this._latestPresenceByGuid.get(guid);
+      }
+      if (!rec) return null;
+      const age = rec.msgServerMs > 0 ? (serverNow - rec.msgServerMs) : (Date.now() - (rec.ts || 0));
+      if (age > PRESENCE_TTL_MS) return null;
+      if (rec.online === false || rec.status === "offline") return "offline";
+      if (rec.status === "away" || rec.status === "dnd" || rec.status === "online") return rec.status;
+      return "online";
+    }
+
+    isSelfServerMuted(chatId = null) {
+      const ch = chatId || this.activeChannelId;
+      const myGuid = NS.Api.getMyGuid();
+      if (!ch || !myGuid) return false;
+      const v = this.channelCache.get(ch);
+      return !!(v && v.serverMuted && v.serverMuted[myGuid]);
+    }
+
+    async setMyStatus(statusKey) {
+      const norm = await NS.Api.setMyUserStatus(statusKey);
+      if (this.activeChannelId) {
+        await this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+      }
+      this.emit();
+      return norm;
+    }
+
+    onChange(fn) {
+      this.listeners.add(fn);
+      return () => this.listeners.delete(fn);
+    }
+
+    emit() {
+      this.syncOverlayState();
+      for (const fn of this.listeners) {
+        try { fn(); } catch (e) { console.error("[TeleCord] listener err:", e); }
+      }
+    }
+
+    scheduleRefresh() {
+      if (this._refreshTimer) return;
+      this._refreshTimer = setTimeout(() => {
+        this._refreshTimer = null;
+        this.refreshAll();
+      }, 120);
+    }
+
+    _upsertFetchedMessages(chatId, msgs) {
+      if (!chatId || !Array.isArray(msgs) || msgs.length === 0) return;
+      let map = this.fetchedMessagesByChat.get(chatId);
+      if (!map) {
+        map = new Map();
+        this.fetchedMessagesByChat.set(chatId, map);
+      }
+      for (const m of msgs) {
+        if (!m || !m.timestamp) continue;
+        NS.Api.updateServerClockFromMessage(m);
+        const prev = map.get(m.timestamp);
+        if (isNewerMsg(m, prev)) {
+          map.set(m.timestamp, m);
+        }
+      }
+    }
+
+    async syncChannelNow(chatId, includeMembers = false) {
+      if (!chatId) return null;
+      const hist = await NS.Api.fetchChatHistory(chatId, 60);
+      if (hist && Array.isArray(hist.messages)) {
+        this._upsertFetchedMessages(chatId, hist.messages);
+      }
+      if (includeMembers) {
+        const users = await NS.Api.fetchChatMembers(chatId);
+        if (Array.isArray(users) && users.length > 0) {
+          this.membersByChat.set(chatId, users.map((u) => u && u.guid).filter(Boolean));
+        }
+        this._lastMembersSyncAt.set(chatId, Date.now());
+      }
+      const prevDigest = this._lastChannelDigests.get(chatId);
+      const prevNicksDigest = this._lastNicksDigests.get(chatId);
+      const view = this.parseChannel(chatId);
+      const nextNicksDigest = JSON.stringify(view.nicks || {});
+      if (prevNicksDigest !== undefined && prevNicksDigest !== nextNicksDigest && NS.UI && NS.UI.rescanChatDom) {
+        NS.UI.rescanChatDom();
+      }
+      this._lastNicksDigests.set(chatId, nextNicksDigest);
+      const nextDigest = this._computeViewDigest(view);
+      if (nextDigest !== prevDigest) {
+        this._lastChannelDigests.set(chatId, nextDigest);
+        this.emit();
+      } else {
+        this.syncOverlayState();
+      }
+      return view;
+    }
+
+    isVoiceFxTransmitting() {
+      const fx = this.audioPrefs && this.audioPrefs.voiceEffect;
+      return !!(this.activeRoomId && fx && fx !== "none" && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted());
+    }
+
+    setUpdaterPref(key, val) {
+      if (key === "autoCheck") {
+        this.updaterState.autoCheck = !!val;
+        localStorage.setItem("tc_upd_autocheck", val ? "1" : "0");
+      } else if (key === "autoInstall") {
+        this.updaterState.autoInstall = !!val;
+        localStorage.setItem("tc_upd_autoinstall", val ? "1" : "0");
+      }
+      this.emit();
+    }
+
+    async checkForUpdates(silent = false) {
+      if (this.updaterState.checking) return this.updaterState;
+      this.updaterState.checking = true;
+      this.updaterState.error = "";
+      if (!silent) this.emit();
+      try {
+        const res = await NS.Api.nativeUpdaterCheck();
+        this.updaterState.checking = false;
+        this.updaterState.checked = true;
+        if (res && res.ok) {
+          this.updaterState.ok = true;
+          this.updaterState.currentVersion = res.currentVersion || this.updaterState.currentVersion;
+          this.updaterState.latestVersion = res.latestVersion || "";
+          this.updaterState.hasUpdate = !!res.hasUpdate;
+          this.updaterState.assetName = res.assetName || "";
+          this.updaterState.assetSize = res.assetSize || 0;
+          this.updaterState.downloadUrl = res.downloadUrl || "";
+          this.updaterState.releaseUrl = res.releaseUrl || this.updaterState.releaseUrl;
+          this.updaterState.changelog = res.changelog || "";
+          this.updaterState.error = "";
+          if (this.updaterState.hasUpdate && silent) {
+            NS.UI && NS.UI.toast && NS.UI.toast(`Доступно обновление YanTrixcord v${this.updaterState.latestVersion}!`, "info");
+            if (this.updaterState.autoInstall && this.updaterState.downloadUrl) {
+              this.installUpdate().catch(() => {});
+            }
+          }
+        } else {
+          this.updaterState.ok = false;
+          this.updaterState.error = (res && res.error) || "Не удалось проверить обновления";
+        }
+      } catch (err) {
+        this.updaterState.checking = false;
+        this.updaterState.error = (err && err.message) || "Ошибка проверки обновлений";
+      }
+      this.emit();
+      return this.updaterState;
+    }
+
+    async installUpdate() {
+      if (this.updaterState.installing || !this.updaterState.downloadUrl) return;
+      this.updaterState.installing = true;
+      this.updaterState.error = "";
+      this.updaterState.progress = { state: "downloading", percent: 0, downloadedBytes: 0, totalBytes: 0, error: "" };
+      this.emit();
+      const res = await NS.Api.nativeUpdaterInstall(this.updaterState.downloadUrl);
+      if (!res || !res.ok) {
+        this.updaterState.installing = false;
+        this.updaterState.error = (res && res.error) || "Не удалось запустить обновление";
+        this.emit();
+        return;
+      }
+      const poll = setInterval(async () => {
+        const p = await NS.Api.nativeUpdaterProgress();
+        if (p && p.ok) {
+          this.updaterState.progress = p;
+          if (p.state === "error") {
+            this.updaterState.installing = false;
+            this.updaterState.error = p.error || "Ошибка загрузки";
+            clearInterval(poll);
+          } else if (p.state === "applying") {
+            clearInterval(poll);
+          }
+          this.emit();
+        }
+      }, 280);
+    }
+
+    _computeViewDigest(view) {
+      if (!view) return "";
+      const occs = [];
+      for (const [rid, list] of view.presenceByRoom.entries()) {
+        occs.push([rid, list.map((o) => `${o.guid}:${o.muted?1:0}${o.deafened?1:0}${o.cam?1:0}${o.stream?1:0}${o.speaking?1:0}${o.serverMuted?1:0}:${o.hdStream ? o.hdStream.id : ""}`)]);
+      }
+      const statuses = {};
+      for (const g of view.members) {
+        statuses[g] = NS.Api.getUserPresenceStatus(g, view.chatId);
+      }
+      return JSON.stringify({
+        r: view.rooms.map((x) => `${x.id}:${x.name}:${x.icon || ""}:${x.url}`),
+        n: view.nicks,
+        sm: view.serverMuted,
+        cr: view.customRoles,
+        mr: view.memberRoles,
+        tb: view.tipBlocked,
+        bn: view.banned,
+        av: view.customAvatars,
+        ca: view.channelAvatar || (view.chat && view.chat.avatar_id) || "",
+        m: view.members,
+        o: occs,
+        s: statuses,
+        ic: view.icon || ""
+      });
+    }
+
+    _startLiveSyncLoop() {
+      if (this._livePollTimer) return;
+      const tick = async () => {
+        if (!this._pollBusy) {
+          this._pollBusy = true;
+          try {
+            const chId = this.activeChannelId;
+            if (chId) {
+              const lastMem = this._lastMembersSyncAt.get(chId) || 0;
+              await this.syncChannelNow(chId, Date.now() - lastMem > 15000);
+            }
+            if (Date.now() - this._lastBgChannelPollAt > 12000) {
+              this._lastBgChannelPollAt = Date.now();
+              const others = this.getChannels().filter((c) => c.chat_id !== chId);
+              if (others.length > 0) {
+                const bg = others[this._bgChannelCursor % others.length];
+                this._bgChannelCursor++;
+                if (bg && bg.chat_id) await this.syncChannelNow(bg.chat_id, false);
+              }
+            }
+          } catch {}
+          this._pollBusy = false;
+        }
+        const fast = Date.now() < this._fastRtcUntil;
+        const hdStreaming = !!(NS.HdRtc && NS.HdRtc.isStreaming());
+        const delay = document.hidden ? 4500 : (fast ? 420 : (hdStreaming ? 1100 : LIVE_POLL_MS));
+        this._livePollTimer = setTimeout(tick, delay);
+      };
+      this._livePollTimer = setTimeout(tick, LIVE_POLL_MS);
+    }
+
+    async ensureChannelLoaded(chatId) {
+      if (!chatId) return;
+      const firstLoad = !this.fetchedChats.has(chatId);
+      this.fetchedChats.add(chatId);
+      const hist = await NS.Api.fetchChatHistory(chatId, 100);
+      if (hist && Array.isArray(hist.messages)) {
+        this._upsertFetchedMessages(chatId, hist.messages);
+      }
+      if (firstLoad || Date.now() - (this._lastMembersSyncAt.get(chatId) || 0) > 15000) {
+        const users = await NS.Api.fetchChatMembers(chatId);
+        if (Array.isArray(users) && users.length > 0) {
+          this.membersByChat.set(chatId, users.map((u) => u && u.guid).filter(Boolean));
+        }
+        this._lastMembersSyncAt.set(chatId, Date.now());
+      }
+      const st = NS.Api.getState();
+      const chat = st && st.chats && st.chats[chatId];
+      if (firstLoad && chat && Array.isArray(chat.pinned_messages)) {
+        for (const ts of chat.pinned_messages) {
+          const pm = await NS.Api.fetchMessage(chatId, ts);
+          if (pm) this._upsertFetchedMessages(chatId, [pm]);
+        }
+      }
+      const view = this.parseChannel(chatId);
+      this._lastChannelDigests.set(chatId, this._computeViewDigest(view));
+      this.emit();
+      if (chatId === this.activeChannelId) {
+        if (!this._initPresChats) this._initPresChats = new Set();
+        if (!this._initPresChats.has(chatId)) {
+          this._initPresChats.add(chatId);
+          this.publishPresence(chatId, !this.activeRoomId, false);
+        }
+      }
+    }
+
+    getChannels() {
+      const myGuid = NS.Api.getMyGuid();
+      return NS.Api.getGroupChats().filter((c) => {
+        if (!c || !c.chat_id) return false;
+        const v = this.channelCache.get(c.chat_id);
+        if (v && v.banned && myGuid && v.banned[myGuid] && myGuid !== v.adminGuid) {
+          return false;
+        }
+        return true;
+      });
+    }
+
+    async joinChannelByInvite(input) {
+      if (this._joinLeaveBusy) throw new Error("Операция уже выполняется");
+      this._joinLeaveBusy = true;
+      try {
+        const chat = await NS.Api.joinByInviteInput(input);
+        if (!chat || !chat.chat_id) throw new Error("Не удалось получить данные канала");
+        const chatId = chat.chat_id;
+        await this.ensureChannelLoaded(chatId);
+        const view = this.getChannelView(chatId);
+        const myGuid = NS.Api.getMyGuid();
+        if (view && view.banned && myGuid && view.banned[myGuid] && myGuid !== view.adminGuid) {
+          try { await NS.Api.leaveChannel(chatId); } catch {}
+          this._purgeLocalChannel(chatId);
+          throw new Error("Вы заблокированы на этом канале и не можете войти");
+        }
+        this.setActiveChannel(chatId);
+        return chat;
+      } finally {
+        this._joinLeaveBusy = false;
+      }
+    }
+
+    _purgeLocalChannel(chatId) {
+      this.fetchedChats.delete(chatId);
+      this.fetchedMessagesByChat.delete(chatId);
+      this.membersByChat.delete(chatId);
+      this.channelCache.delete(chatId);
+      this._serverMutedByChat.delete(chatId);
+      NS.Api.extraChats.delete(chatId);
+      if (this.activeChannelId === chatId) {
+        this.activeChannelId = null;
+        const next = this.getChannels()[0];
+        if (next && next.chat_id) {
+          this.activeChannelId = next.chat_id;
+          localStorage.setItem("tc_last_channel", next.chat_id);
+        } else {
+          localStorage.removeItem("tc_last_channel");
+          this.homeMode = true;
+        }
+      }
+    }
+
+    async leaveChannelClean(chatId) {
+      if (!chatId || this._joinLeaveBusy) return;
+      this._joinLeaveBusy = true;
+      try {
+        if (this.activeChannelId === chatId && this.activeRoomId) {
+          await this.leaveRoom();
+        }
+        await this.publishPresence(chatId, true, true);
+        try { await NS.Api.leaveChannel(chatId); } catch {}
+        this._purgeLocalChannel(chatId);
+        this.refreshAll();
+      } finally {
+        this._joinLeaveBusy = false;
+      }
+    }
+
+    refreshAll() {
+      const chats = this.getChannels();
+      const dms = NS.Api.getDirectChats();
+      NS.Api.subscribeOnline(dms.map((d) => d.partnerGuid).filter(Boolean));
+
+      for (const c of NS.Api.getGroupChats()) {
+        this.parseChannel(c.chat_id);
+      }
+
+      const visibleChats = this.getChannels();
+      if (this.activeChannelId && !visibleChats.some((c) => c.chat_id === this.activeChannelId)) {
+        this.activeChannelId = null;
+      }
+      if (!this.homeMode && !this.activeChannelId) {
+        if (visibleChats.length > 0) {
+          const saved = localStorage.getItem("tc_last_channel");
+          const found = visibleChats.find((c) => c.chat_id === saved) || visibleChats[0];
+          this.activeChannelId = found.chat_id;
+          this.ensureChannelLoaded(this.activeChannelId);
+          NS.Api.navigateToChat(this.activeChannelId);
+        } else {
+          this.homeMode = true;
+        }
+      }
+      this.emit();
+    }
+
+    setHomeMode(dmChatId = null) {
+      this.homeMode = true;
+      if (dmChatId) {
+        this.activeDmChatId = dmChatId;
+        NS.Api.navigateToChat(dmChatId);
+      } else {
+        const dms = NS.Api.getDirectChats();
+        if (!this.activeDmChatId && dms[0]) this.activeDmChatId = dms[0].chat.chat_id;
+        if (this.activeDmChatId) NS.Api.navigateToChat(this.activeDmChatId);
+      }
+      this.emit();
+    }
+
+    setActiveChannel(chatId) {
+      if (!chatId) return;
+      this.homeMode = false;
+      this.activeChannelId = chatId;
+      localStorage.setItem("tc_last_channel", chatId);
+      this.ensureChannelLoaded(chatId);
+      NS.Api.navigateToChat(chatId);
+      this.emit();
+    }
+
+    parseChannel(chatId) {
+      const st = NS.Api.getState();
+      const chat = (st && st.chats && st.chats[chatId]) || NS.Api.extraChats.get(chatId);
+      const msgStore = st && st.messages && st.messages.chats && st.messages.chats[chatId];
+      const cache = (msgStore && msgStore.cache) || {};
+      const fetchedMap = this.fetchedMessagesByChat.get(chatId);
+      const finalMerged = new Map();
+      for (const m of Object.values(cache)) {
+        if (m && m.timestamp && !m.deleted) finalMerged.set(m.timestamp, m);
+      }
+      if (fetchedMap) {
+        for (const [ts, m] of fetchedMap.entries()) {
+          if (!m || m.deleted) continue;
+          const prev = finalMerged.get(ts);
+          if (isNewerMsg(m, prev)) {
+            finalMerged.set(ts, m);
+          }
+        }
+      }
+      const allMsgs = Array.from(finalMerged.values()).filter((m) => m && m.data && m.data.text);
+
+      const stateMsgs = [];
+      const presByGuid = new Map();
+      const avatarEntries = new Map();
+      const modMsgs = [];
+      const tipMsgs = [];
+      const rtcMsgs = [];
+      const myOwnPresMsgs = [];
+      const myGuid = NS.Api.getMyGuid();
+
+      for (const m of allMsgs) {
+        const txt = extractText(m);
+        if (!txt) continue;
+        const fromGuid = (m.from && m.from.guid) || m.fromGuid || null;
+
+        if (txt.startsWith(STATE_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(STATE_PREFIX.length));
+          if (parsed && typeof parsed === "object") {
+            stateMsgs.push({ msg: m, fromGuid, data: parsed });
+          }
+        } else if (txt.startsWith(PRES_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(PRES_PREFIX.length));
+          if (parsed && typeof parsed === "object" && fromGuid) {
+            if (fromGuid === myGuid) myOwnPresMsgs.push(m);
+            const prev = presByGuid.get(fromGuid);
+            if (!prev || isNewerMsg(m, prev.msg)) {
+              presByGuid.set(fromGuid, { msg: m, data: parsed });
+            }
+          }
+        } else if (txt.startsWith(AVATAR_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(AVATAR_PREFIX.length));
+          if (parsed && typeof parsed === "object" && parsed.target) {
+            const prev = avatarEntries.get(parsed.target);
+            if (!prev || isNewerMsg(m, prev.msg)) {
+              avatarEntries.set(parsed.target, { msg: m, fromGuid, data: parsed });
+            }
+          }
+        } else if (txt.startsWith(MOD_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(MOD_PREFIX.length));
+          if (parsed && typeof parsed === "object" && fromGuid && parsed.target) {
+            modMsgs.push({ msg: m, fromGuid, data: parsed });
+          }
+        } else if (txt.startsWith(TIP_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(TIP_PREFIX.length));
+          if (parsed && typeof parsed === "object" && fromGuid && parsed.to) {
+            tipMsgs.push({ msg: m, fromGuid, data: parsed });
+          }
+        } else if (txt.startsWith(RTC_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(RTC_PREFIX.length));
+          if (parsed && typeof parsed === "object" && fromGuid && parsed.t) {
+            rtcMsgs.push({ msg: m, fromGuid, data: parsed });
+          }
+        }
+      }
+
+      const defaultAdmin = getCreatorAdminGuid(chat, stateMsgs, myGuid);
+
+      stateMsgs.sort((a, b) => {
+        const ta = getMsgServerMs(a.msg) || (a.msg.timestamp || 0);
+        const tb = getMsgServerMs(b.msg) || (b.msg.timestamp || 0);
+        return tb - ta;
+      });
+      let chosenState = null;
+      const pinned = (chat && chat.pinned_messages) || [];
+
+      for (const item of stateMsgs) {
+        const isCreator = defaultAdmin ? (item.fromGuid === defaultAdmin) : isChannelAdminByChat(chat, item.fromGuid);
+        if (isCreator) {
+          if (!chosenState || pinned.includes(item.msg.timestamp)) {
+            chosenState = item;
+            if (pinned.includes(item.msg.timestamp)) break;
+          }
+        }
+      }
+
+      const rawState = (chosenState && chosenState.data) || {};
+      const customRoles = Array.isArray(rawState.customRoles)
+        ? rawState.customRoles.filter((r) => r && r.id && r.name).slice(0, 16)
+        : [];
+      const memberRoles = rawState.memberRoles && typeof rawState.memberRoles === "object"
+        ? { ...rawState.memberRoles }
+        : {};
+      if (defaultAdmin && memberRoles[defaultAdmin]) {
+        delete memberRoles[defaultAdmin];
+      }
+      const tipBlocked = rawState.tipBlocked && typeof rawState.tipBlocked === "object"
+        ? { ...rawState.tipBlocked }
+        : {};
+      const banned = rawState.banned && typeof rawState.banned === "object"
+        ? { ...rawState.banned }
+        : {};
+
+      const isModUser = (g) => !!g && memberRoles[g] === "moder";
+
+      const customAvatars = {};
+      const avatarMsgs = new Map();
+      let channelAvatar = null;
+      for (const [targetKey, item] of avatarEntries.entries()) {
+        const isAuth = item.fromGuid === defaultAdmin || isChannelAdminByChat(chat, item.fromGuid);
+        const isModAuth = (targetKey !== "channel" && targetKey !== defaultAdmin) && isModUser(item.fromGuid);
+        if (isAuth || isModAuth) {
+          avatarMsgs.set(targetKey, item.msg);
+          const urlData = typeof item.data.data === "string" && item.data.data.startsWith("data:image/") ? item.data.data : null;
+          if (targetKey === "channel") {
+            channelAvatar = urlData;
+          } else if (urlData) {
+            customAvatars[targetKey] = urlData;
+          }
+        }
+      }
+
+      const rooms = Array.isArray(rawState.rooms)
+        ? rawState.rooms.slice(0, MAX_ROOMS).map((r) => ({
+            id: String(r.id || ""),
+            name: String(r.name || "Комната"),
+            icon: String(r.icon || ""),
+            url: String(r.url || ""),
+            createdAt: r.createdAt || 0
+          })).filter((r) => r.id && r.url)
+        : [];
+
+      const nicks = rawState.nicks && typeof rawState.nicks === "object" ? { ...rawState.nicks } : {};
+      const serverMuted = rawState.serverMuted && typeof rawState.serverMuted === "object" ? { ...rawState.serverMuted } : {};
+
+      // Apply Moderator actions (nick, mute, unmute) chronologically if issued by current Moderator on non-Admin
+      modMsgs.sort((a, b) => (getMsgServerMs(a.msg) || a.msg.timestamp || 0) - (getMsgServerMs(b.msg) || b.msg.timestamp || 0));
+      const freshModMuteCmds = [];
+      for (const mm of modMsgs) {
+        if (!isModUser(mm.fromGuid)) continue;
+        const tgt = mm.data.target;
+        if (!tgt || tgt === defaultAdmin) continue;
+        if (mm.data.action === "nick") {
+          const clean = String(mm.data.value || "").trim().slice(0, 32);
+          if (clean) nicks[tgt] = clean;
+          else delete nicks[tgt];
+        } else if (mm.data.action === "mute") {
+          serverMuted[tgt] = true;
+          if (tgt === myGuid) freshModMuteCmds.push({ cmd: { seq: mm.data.seq, target: tgt, type: "mute", ts: mm.data.ts }, ms: getMsgServerMs(mm.msg) });
+        } else if (mm.data.action === "unmute") {
+          delete serverMuted[tgt];
+          if (tgt === myGuid) freshModMuteCmds.push({ cmd: { seq: mm.data.seq, target: tgt, type: "unmute", ts: mm.data.ts }, ms: getMsgServerMs(mm.msg) });
+        }
+      }
+      this._serverMutedByChat.set(chatId, serverMuted);
+
+      const serverNow = NS.Api.getServerNowMs();
+      const telecordPresence = new Map();
+      const presenceByRoom = new Map();
+
+      for (const [guid, entry] of presByGuid.entries()) {
+        const p = entry.data;
+        const msgServerMs = getMsgServerMs(entry.msg);
+        const ageMs = msgServerMs > 0 ? (serverNow - msgServerMs) : (Date.now() - (p.ts || 0));
+
+        const presRec = {
+          guid,
+          online: p.online !== false && p.status !== "offline",
+          status: p.status || (p.online === false ? "offline" : "online"),
+          roomId: p.roomId || null,
+          muted: !!p.muted || !!serverMuted[guid],
+          serverMuted: !!serverMuted[guid],
+          deafened: !!p.deafened,
+          cam: !!p.cam,
+          voiceFx: p.voiceFx || "none",
+          stream: !!p.stream || !!(p.hdStream && p.hdStream.id),
+          hdStream: (p.hdStream && p.hdStream.id) ? p.hdStream : null,
+          speaking: !!p.speaking && !p.muted && !p.deafened && !serverMuted[guid] && (guid === myGuid ? this.selfSpeaking : ageMs <= SPEAKING_REMOTE_TTL_MS),
+          msgServerMs,
+          ts: p.ts || 0
+        };
+
+        telecordPresence.set(guid, presRec);
+        const prevGlobal = this._latestPresenceByGuid.get(guid);
+        if (!prevGlobal || msgServerMs >= (prevGlobal.msgServerMs || 0)) {
+          this._latestPresenceByGuid.set(guid, presRec);
+        }
+
+        if (!presRec.roomId || !presRec.online) continue;
+        if (ageMs > PRESENCE_TTL_MS) continue;
+        if (!rooms.some((r) => r.id === presRec.roomId)) continue;
+        if (!presenceByRoom.has(presRec.roomId)) presenceByRoom.set(presRec.roomId, []);
+        presenceByRoom.get(presRec.roomId).push(presRec);
+      }
+
+      // Ensure local user always shows in activeRoomId immediately even before server echo arrives
+      if (myGuid && this.activeChannelId === chatId && this.activeRoomId && rooms.some((r) => r.id === this.activeRoomId)) {
+        const list = presenceByRoom.get(this.activeRoomId) || [];
+        const existingIdx = list.findIndex((x) => x.guid === myGuid);
+        const myRec = {
+          guid: myGuid,
+          online: true,
+          status: NS.Api._myManualStatus || "online",
+          roomId: this.activeRoomId,
+          muted: this.selfMuted || !!serverMuted[myGuid],
+          serverMuted: !!serverMuted[myGuid],
+          deafened: this.selfDeafened,
+          cam: this.selfCamera,
+          voiceFx: (this.audioPrefs && this.audioPrefs.voiceEffect) || "none",
+          stream: this.selfStreaming || !!this.selfHdStream,
+          hdStream: (this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
+          speaking: this.selfSpeaking && !this.selfMuted && !this.selfDeafened && !serverMuted[myGuid],
+          msgServerMs: serverNow,
+          ts: Date.now()
+        };
+        if (existingIdx >= 0) list[existingIdx] = myRec;
+        else list.push(myRec);
+        presenceByRoom.set(this.activeRoomId, list);
+      }
+
+      myOwnPresMsgs.sort((a, b) => {
+        const va = a.version || 0, vb = b.version || 0;
+        if (va !== vb) return vb - va;
+        return (b.timestamp || 0) - (a.timestamp || 0);
+      });
+
+      const memberSet = new Set();
+      for (const g of (this.membersByChat.get(chatId) || [])) memberSet.add(g);
+      if (chat && Array.isArray(chat.members)) {
+        for (const g of chat.members) memberSet.add(g);
+      }
+      for (const occs of presenceByRoom.values()) {
+        for (const o of occs) memberSet.add(o.guid);
+      }
+      if (defaultAdmin) memberSet.add(defaultAdmin);
+      if (myGuid) memberSet.add(myGuid);
+
+      const members = Array.from(memberSet);
+      NS.Api.subscribeOnline(members);
+
+      const cmdList = Array.isArray(rawState.cmds) ? rawState.cmds.slice(-8) : [];
+      if (rawState.cmd && !cmdList.some((c) => c && c.seq === rawState.cmd.seq)) {
+        cmdList.push(rawState.cmd);
+      }
+
+      const view = {
+        chatId,
+        chat,
+        adminGuid: defaultAdmin,
+        isAdmin: !!defaultAdmin && defaultAdmin === myGuid,
+        isModer: isModUser(myGuid),
+        stateMsg: chosenState ? chosenState.msg : null,
+        myPresMsg: myOwnPresMsgs[0] || null,
+        icon: rawState.icon || null,
+        color: rawState.color || null,
+        channelAvatar,
+        customAvatars,
+        avatarMsgs,
+        rooms,
+        nicks,
+        serverMuted,
+        customRoles,
+        memberRoles,
+        tipBlocked,
+        banned,
+        members,
+        telecordPresence,
+        presenceByRoom,
+        cmd: rawState.cmd || null,
+        cmds: cmdList
+      };
+
+      this.channelCache.set(chatId, view);
+
+      if (myGuid && view.banned[myGuid] && myGuid !== view.adminGuid) {
+        this._enforceBan(chatId, view);
+        return view;
+      }
+
+      if (this.activeChannelId === chatId && this.activeRoomId) {
+        this._syncVoiceFxRoomPeers(chatId, presenceByRoom);
+      }
+
+      if (this.activeChannelId === chatId && this.watchingHdStream) {
+        const occList = this.activeRoomId ? (presenceByRoom.get(this.activeRoomId) || []) : [];
+        const sOcc = occList.find((o) => o.guid === this.watchingHdStream.streamerGuid);
+        if (!this.activeRoomId || !sOcc || !sOcc.hdStream || sOcc.hdStream.id !== this.watchingHdStream.id) {
+          this.stopWatchingHdStream();
+        }
+      }
+
+      if (this.activeChannelId === chatId) {
+        this._enforceServerMute(chatId, view);
+      }
+
+      if (chosenState && chosenState.fromGuid === view.adminGuid && cmdList.length > 0) {
+        const stateMsgServerMs = getMsgServerMs(chosenState.msg);
+        for (const c of cmdList) {
+          this._handleAdminCommand(chatId, c, stateMsgServerMs);
+        }
+      }
+
+      for (const mc of freshModMuteCmds) {
+        this._handleAdminCommand(chatId, mc.cmd, mc.ms);
+      }
+
+      // Handle incoming Tips addressed to me
+      for (const tm of tipMsgs) {
+        const d = tm.data;
+        if (!d || d.to !== myGuid || !d.seq || this.executedSeqs.has("tip:" + d.seq)) continue;
+        if (tipBlocked[tm.fromGuid]) continue;
+        const msgMs = getMsgServerMs(tm.msg);
+        if (msgMs > 0 && (serverNow - msgMs > 30000 || (this._bootServerMs && msgMs < this._bootServerMs - 10000))) continue;
+        if (msgMs === 0 && d.ts && Math.abs(Date.now() - d.ts) > 30000) continue;
+
+        this.executedSeqs.add("tip:" + d.seq);
+        if (!this.isUserLocallyMuted(tm.fromGuid)) {
+          NS.Sounds.playTip();
+          const senderName = this.getDisplayName(chatId, tm.fromGuid);
+          NS.UI && NS.UI.toast && NS.UI.toast(`🔔 ${senderName} типнул(а) вас!`, "info");
+          NS.UI && NS.UI.pulseAvatar && NS.UI.pulseAvatar(tm.fromGuid);
+        }
+      }
+
+      // Handle WebRTC HD stream & Voice FX signaling
+      if (rtcMsgs.length > 0) {
+        for (const rm of rtcMsgs) {
+          const d = rm.data;
+          if (!d || (d.to && d.to !== myGuid)) continue;
+          const sigKey = "rtc:" + (rm.msg.messageId || rm.msg.timestamp) + ":" + d.t + ":" + (d.id || "");
+          if (this.executedSeqs.has(sigKey)) continue;
+          const msgMs = getMsgServerMs(rm.msg);
+          if (msgMs > 0 && (serverNow - msgMs > 25000 || (this._bootServerMs && msgMs < this._bootServerMs - 8000))) continue;
+          this.executedSeqs.add(sigKey);
+          if (d.kind === "vfx" && NS.VoiceFx) {
+            NS.VoiceFx.handleSignal(chatId, rm.fromGuid, d).catch(() => {});
+          } else if (NS.HdRtc) {
+            NS.HdRtc.handleSignal(chatId, rm.fromGuid, d).catch((err) => {
+              console.warn("[YanTrixcord] RTC signal handle warning:", err);
+            });
+          }
+        }
+      }
+
+      return view;
+    }
+
+    getChannelView(chatId) {
+      return this.channelCache.get(chatId) || this.parseChannel(chatId);
+    }
+
+    getDisplayName(chatId, guid) {
+      if (!guid) return "Участник";
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      if (view && view.nicks && view.nicks[guid]) return view.nicks[guid];
+      const u = NS.Api.getUser(guid);
+      return (u && (u.display_name || u.public_name || u.nickname)) || "Участник";
+    }
+
+    getMemberAvatarUrl(chatId, guid) {
+      if (!guid) return null;
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      if (view && view.customAvatars && view.customAvatars[guid]) {
+        return view.customAvatars[guid];
+      }
+      return NS.Api.getAvatarUrl(NS.Api.getUser(guid));
+    }
+
+    getChannelAvatarUrl(chatId) {
+      if (!chatId) return null;
+      const view = this.channelCache.get(chatId);
+      if (view && view.channelAvatar) return view.channelAvatar;
+      return NS.Api.getAvatarUrl(view && view.chat);
+    }
+
+    async _commitAvatarMessage(chatId, targetKey, dataUrl) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      const isModAllowed = targetKey !== "channel" && targetKey !== view.adminGuid && this.isModerator(chatId, myGuid);
+      if (!view.isAdmin && view.adminGuid && view.adminGuid !== myGuid && !isModAllowed) {
+        throw new Error("Недостаточно прав для смены аватарки");
+      }
+      const payload = { v: 1, target: targetKey, data: dataUrl || null };
+      const text = AVATAR_PREFIX + JSON.stringify(payload);
+      const existing = view.avatarMsgs && view.avatarMsgs.get(targetKey);
+      let res = null;
+      if (existing && existing.timestamp) {
+        try {
+          res = await NS.Api.editSilentMessage(chatId, existing, text);
+        } catch {
+          res = await NS.Api.sendSilentMessage(chatId, text);
+        }
+      } else {
+        res = await NS.Api.sendSilentMessage(chatId, text);
+      }
+      if (res && res.timestamp) {
+        this._upsertFetchedMessages(chatId, [{
+          chatId,
+          messageId: res.messageId,
+          timestamp: res.timestamp,
+          editTimestamp: Math.floor(NS.Api.getServerNowMs() * 1000),
+          version: res.version || 1,
+          from: { guid: myGuid },
+          type: "plain",
+          data: { text: { message_text: text } }
+        }]);
+      }
+      const h = await NS.Api.fetchChatHistory(chatId, 40);
+      if (h && h.messages) this._upsertFetchedMessages(chatId, h.messages);
+      this.parseChannel(chatId);
+      if (NS.UI && NS.UI.rescanChatDom) NS.UI.rescanChatDom();
+      this.emit();
+    }
+
+    getMemberRole(chatId, guid) {
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      if (!view || !guid) return { type: "member", id: null, label: "Участник", color: null };
+      if (guid === view.adminGuid) {
+        return { type: "admin", id: "admin", label: "Админ", color: "#f0b232" };
+      }
+      const rid = view.memberRoles && view.memberRoles[guid];
+      if (!rid) return { type: "member", id: null, label: "Участник", color: null };
+      if (rid === "moder") {
+        return { type: "moder", id: "moder", label: "Модер", color: "#5865f2" };
+      }
+      const cr = Array.isArray(view.customRoles) ? view.customRoles.find((x) => x.id === rid) : null;
+      if (cr) {
+        return { type: "custom", id: cr.id, label: cr.name, color: cr.color || "#23a55a" };
+      }
+      return { type: "member", id: null, label: "Участник", color: null };
+    }
+
+    isModerator(chatId, guid) {
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      return !!(view && guid && view.memberRoles && view.memberRoles[guid] === "moder");
+    }
+
+    canModerateTarget(chatId, actorGuid, targetGuid) {
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      if (!view || !actorGuid || !targetGuid) return false;
+      if (actorGuid === view.adminGuid) return true;
+      return this.isModerator(chatId, actorGuid) && targetGuid !== view.adminGuid;
+    }
+
+    async _sendModAction(chatId, targetGuid, action, value = null) {
+      const seq = Date.now() + Math.floor(Math.random() * 100);
+      const myGuid = NS.Api.getMyGuid();
+      const text = MOD_PREFIX + JSON.stringify({ v: 1, seq, ts: Date.now(), target: targetGuid, action, value });
+      const res = await NS.Api.sendSilentMessage(chatId, text);
+      if (res && res.timestamp) {
+        this._upsertFetchedMessages(chatId, [{
+          chatId,
+          messageId: res.messageId,
+          timestamp: res.timestamp,
+          version: res.version || 1,
+          from: { guid: myGuid },
+          type: "plain",
+          data: { text: { message_text: text } }
+        }]);
+        this.parseChannel(chatId);
+        this.emit();
+      }
+    }
+
+    async createCustomRole(chatId, name, color = "#23a55a") {
+      const clean = String(name || "").trim().slice(0, 24);
+      if (!clean) throw new Error("Введите название роли");
+      const role = { id: "cr-" + Math.random().toString(36).slice(2, 8), name: clean, color: color || "#23a55a" };
+      await this._commitState(chatId, (s) => {
+        if (!Array.isArray(s.customRoles)) s.customRoles = [];
+        s.customRoles.push(role);
+      });
+      return role;
+    }
+
+    async deleteCustomRole(chatId, roleId) {
+      await this._commitState(chatId, (s) => {
+        s.customRoles = (s.customRoles || []).filter((r) => r.id !== roleId);
+        if (s.memberRoles) {
+          for (const [g, rid] of Object.entries(s.memberRoles)) {
+            if (rid === roleId) delete s.memberRoles[g];
+          }
+        }
+      });
+    }
+
+    async assignMemberRole(chatId, targetGuid, roleIdOrNull) {
+      await this._commitState(chatId, (s) => {
+        if (!s.memberRoles || typeof s.memberRoles !== "object") s.memberRoles = {};
+        if (roleIdOrNull) s.memberRoles[targetGuid] = roleIdOrNull;
+        else delete s.memberRoles[targetGuid];
+      });
+    }
+
+    async setTipBlocked(chatId, targetGuid, blocked) {
+      await this._commitState(chatId, (s) => {
+        if (!s.tipBlocked || typeof s.tipBlocked !== "object") s.tipBlocked = {};
+        if (blocked) s.tipBlocked[targetGuid] = true;
+        else delete s.tipBlocked[targetGuid];
+      });
+    }
+
+    async sendTip(chatId, targetGuid) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      if (!myGuid || !targetGuid || targetGuid === myGuid) return;
+      if (view.tipBlocked && view.tipBlocked[myGuid]) {
+        throw new Error("Администратор ограничил вам возможность типать");
+      }
+      const lastAt = this._lastTipSentAt.get(targetGuid) || 0;
+      if (Date.now() - lastAt < 3000) {
+        throw new Error("Подождите пару секунд перед следующим Типом");
+      }
+      this._lastTipSentAt.set(targetGuid, Date.now());
+      const seq = Date.now() + Math.floor(Math.random() * 100);
+      const text = TIP_PREFIX + JSON.stringify({ v: 1, seq, ts: Date.now(), from: myGuid, to: targetGuid });
+      await NS.Api.sendSilentMessage(chatId, text);
+    }
+
+    async setChannelAvatar(chatId, srcOrFile) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      if (!view.isAdmin && view.adminGuid && view.adminGuid !== myGuid) {
+        throw new Error("Только администратор может менять аватарку канала");
+      }
+      if (!srcOrFile) {
+        await this._commitAvatarMessage(chatId, "channel", null);
+        return;
+      }
+      const dataUrl = await NS.Api.prepareAvatarDataUrl(srcOrFile, 108, 3500);
+      try {
+        const blob = await NS.Api.prepareSquareBlob(srcOrFile, 256);
+        await NS.Api.uploadChatAvatar(chatId, blob);
+      } catch (err) {
+        console.warn("[TeleCord] Yandex uploadChatAvatar optional note:", err);
+      }
+      if (view.icon) {
+        await this._commitState(chatId, (s) => { s.icon = undefined; });
+      }
+      await this._commitAvatarMessage(chatId, "channel", dataUrl);
+    }
+
+    async setMemberAvatar(chatId, targetGuid, srcOrFile) {
+      if (!targetGuid) return;
+      if (!srcOrFile) {
+        await this._commitAvatarMessage(chatId, targetGuid, null);
+        return;
+      }
+      const dataUrl = await NS.Api.prepareAvatarDataUrl(srcOrFile, 96, 3500);
+      await this._commitAvatarMessage(chatId, targetGuid, dataUrl);
+    }
+
+    async _commitState(chatId, mutator) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      if (!view.isAdmin && view.adminGuid && view.adminGuid !== myGuid) {
+        throw new Error("Только администратор канала может менять настройки");
+      }
+      const next = {
+        v: 1,
+        creator: view.adminGuid || myGuid,
+        admin: view.adminGuid || myGuid,
+        icon: view.icon || undefined,
+        color: view.color || undefined,
+        rooms: view.rooms.slice(0, MAX_ROOMS),
+        nicks: { ...view.nicks },
+        serverMuted: { ...(view.serverMuted || {}) },
+        customRoles: Array.isArray(view.customRoles) ? view.customRoles.slice(0, 16) : [],
+        memberRoles: { ...(view.memberRoles || {}) },
+        tipBlocked: { ...(view.tipBlocked || {}) },
+        banned: { ...(view.banned || {}) },
+        cmds: Array.isArray(view.cmds) ? view.cmds.slice(-8) : [],
+        cmd: view.cmd || undefined
+      };
+      mutator(next);
+      next.rooms = (next.rooms || []).slice(0, MAX_ROOMS);
+      if (Array.isArray(next.cmds)) next.cmds = next.cmds.slice(-8);
+
+      const text = STATE_PREFIX + JSON.stringify(next);
+      if (view.stateMsg && view.stateMsg.timestamp) {
+        try {
+          const edited = await NS.Api.editSilentMessage(chatId, view.stateMsg, text);
+          if (edited && edited.timestamp) {
+            this._upsertFetchedMessages(chatId, [{
+              chatId,
+              messageId: edited.messageId,
+              timestamp: edited.timestamp,
+              version: edited.version,
+              from: { guid: myGuid },
+              type: "plain",
+              data: { text: { message_text: text } }
+            }]);
+          }
+          const h = await NS.Api.fetchChatHistory(chatId, 40);
+          if (h && h.messages) this._upsertFetchedMessages(chatId, h.messages);
+          this.parseChannel(chatId);
+          this.emit();
+          return;
+        } catch (err) {
+          console.warn("[TeleCord] edit state failed, posting fresh:", err);
+        }
+      }
+      const sent = await NS.Api.sendSilentMessage(chatId, text);
+      if (sent && sent.timestamp) {
+        this._upsertFetchedMessages(chatId, [{
+          chatId,
+          messageId: sent.messageId,
+          timestamp: sent.timestamp,
+          version: sent.version || 1,
+          from: { guid: myGuid },
+          type: "plain",
+          data: { text: { message_text: text } }
+        }]);
+        await NS.Api.pinMessage(chatId, sent.timestamp);
+      }
+      const h2 = await NS.Api.fetchChatHistory(chatId, 40);
+      if (h2 && h2.messages) this._upsertFetchedMessages(chatId, h2.messages);
+      this.parseChannel(chatId);
+      this.emit();
+    }
+
+    async createRoom(chatId, roomName, icon = "") {
+      const view = this.getChannelView(chatId);
+      if (!view.isAdmin) throw new Error("Только администратор может создавать комнаты");
+      if (view.rooms.length >= MAX_ROOMS) {
+        throw new Error(`Достигнут лимит: максимум ${MAX_ROOMS} комнат в канале`);
+      }
+      const conf = await NS.Api.createRoomConference(chatId);
+      const room = {
+        id: "r-" + Math.random().toString(36).slice(2, 8),
+        name: (roomName || `Комната ${view.rooms.length + 1}`).trim().slice(0, 40),
+        icon: String(icon || "").slice(0, 8),
+        url: conf.url,
+        createdAt: Date.now()
+      };
+      await this._commitState(chatId, (s) => {
+        if (s.rooms.length >= MAX_ROOMS) throw new Error(`Максимум ${MAX_ROOMS} комнат`);
+        s.rooms.push(room);
+      });
+      return room;
+    }
+
+    async renameRoom(chatId, roomId, newName, icon) {
+      await this._commitState(chatId, (s) => {
+        const r = s.rooms.find((x) => x.id === roomId);
+        if (r) {
+          if (typeof newName === "string" && newName.trim()) r.name = newName.trim().slice(0, 40);
+          if (icon !== undefined) r.icon = String(icon || "").slice(0, 8);
+        }
+      });
+    }
+
+    async setRoomIcon(chatId, roomId, icon) {
+      await this._commitState(chatId, (s) => {
+        const r = s.rooms.find((x) => x.id === roomId);
+        if (r) r.icon = String(icon || "").slice(0, 8);
+      });
+    }
+
+    async deleteRoom(chatId, roomId) {
+      await this._commitState(chatId, (s) => {
+        s.rooms = s.rooms.filter((x) => x.id !== roomId);
+      });
+      if (this.activeChannelId === chatId && this.activeRoomId === roomId) {
+        await this.leaveRoom();
+      }
+    }
+
+    async updateChannelStyle(chatId, { name, description, icon, color }) {
+      const view = this.getChannelView(chatId);
+      const nameChanged = typeof name === "string" && name.trim() && view.chat && view.chat.name !== name.trim();
+      const descChanged = typeof description === "string" && view.chat && view.chat.description !== description;
+      if (nameChanged || descChanged) {
+        await NS.Api.setChatInfo(chatId, nameChanged ? name.trim() : undefined, descChanged ? description : undefined);
+      }
+      await this._commitState(chatId, (s) => {
+        if (icon !== undefined) s.icon = icon || undefined;
+        if (color !== undefined) s.color = color || undefined;
+      });
+    }
+
+    async setMemberNickname(chatId, targetGuid, nickname) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      if (!view.isAdmin && this.isModerator(chatId, myGuid) && targetGuid !== view.adminGuid) {
+        await this._sendModAction(chatId, targetGuid, "nick", (nickname || "").trim().slice(0, 32));
+        return;
+      }
+      await this._commitState(chatId, (s) => {
+        const clean = (nickname || "").trim().slice(0, 32);
+        if (clean) s.nicks[targetGuid] = clean;
+        else delete s.nicks[targetGuid];
+      });
+    }
+
+    async sendModerationCommand(chatId, targetGuid, type, extra = {}) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      if (!view.isAdmin && this.isModerator(chatId, myGuid) && (type === "mute" || type === "unmute") && targetGuid !== view.adminGuid) {
+        await this._sendModAction(chatId, targetGuid, type, null);
+        return;
+      }
+      const seq = Date.now() + Math.floor(Math.random() * 100);
+      const cmdObj = { seq, target: targetGuid, type, ts: Date.now(), ...extra };
+      await this._commitState(chatId, (s) => {
+        s.cmd = cmdObj;
+        s.cmds = [...(Array.isArray(s.cmds) ? s.cmds : []), cmdObj].slice(-8);
+        if (!s.serverMuted || typeof s.serverMuted !== "object") s.serverMuted = {};
+        if (type === "mute") {
+          s.serverMuted[targetGuid] = true;
+        } else if (type === "unmute") {
+          delete s.serverMuted[targetGuid];
+        } else if (type === "kick") {
+          delete s.serverMuted[targetGuid];
+        }
+      });
+      if (type === "kick" || type === "ban") {
+        try {
+          await NS.Api.kickMemberFromChat(chatId, targetGuid);
+          const users = await NS.Api.fetchChatMembers(chatId);
+          if (Array.isArray(users) && users.length > 0) {
+            this.membersByChat.set(chatId, users.map((u) => u && u.guid).filter(Boolean));
+          }
+          this.parseChannel(chatId);
+          this.emit();
+        } catch (err) {
+          console.warn("[YanTrixcord] kickMemberFromChat warning:", err);
+        }
+      }
+    }
+
+    async banMember(chatId, targetGuid) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      if (!view.isAdmin || !targetGuid || targetGuid === myGuid || targetGuid === view.adminGuid) {
+        throw new Error("Недостаточно прав для бана");
+      }
+      const dName = this.getDisplayName(chatId, targetGuid);
+      const seq = Date.now() + Math.floor(Math.random() * 100);
+      const cmdObj = { seq, target: targetGuid, type: "ban", ts: Date.now() };
+      await this._commitState(chatId, (s) => {
+        if (!s.banned || typeof s.banned !== "object") s.banned = {};
+        s.banned[targetGuid] = { name: dName, at: Date.now(), by: myGuid };
+        if (s.memberRoles) delete s.memberRoles[targetGuid];
+        if (s.serverMuted) delete s.serverMuted[targetGuid];
+        s.cmd = cmdObj;
+        s.cmds = [...(Array.isArray(s.cmds) ? s.cmds : []), cmdObj].slice(-8);
+      });
+      try {
+        await NS.Api.kickMemberFromChat(chatId, targetGuid);
+        const users = await NS.Api.fetchChatMembers(chatId);
+        if (Array.isArray(users) && users.length > 0) {
+          this.membersByChat.set(chatId, users.map((u) => u && u.guid).filter(Boolean));
+        }
+      } catch (err) {
+        console.warn("[YanTrixcord] kickMemberFromChat on ban warning:", err);
+      }
+      this.parseChannel(chatId);
+      this.emit();
+    }
+
+    async unbanMember(chatId, targetGuid) {
+      const view = this.getChannelView(chatId);
+      const myGuid = NS.Api.getMyGuid();
+      if (!view.isAdmin || !targetGuid) {
+        throw new Error("Недостаточно прав для разбана");
+      }
+      await this._commitState(chatId, (s) => {
+        if (s.banned && typeof s.banned === "object") {
+          delete s.banned[targetGuid];
+        }
+      });
+      this.parseChannel(chatId);
+      this.emit();
+    }
+
+    async _enforceBan(chatId, view) {
+      if (this._banNotifiedChats.has(chatId)) return;
+      this._banNotifiedChats.add(chatId);
+      NS.Sounds.leave();
+      NS.UI && NS.UI.toast && NS.UI.toast(`Вы заблокированы администратором канала «${(view.chat && view.chat.name) || "Канал"}»`, "error");
+      if (this.activeChannelId === chatId && this.activeRoomId) {
+        await this.leaveRoom().catch(() => {});
+      }
+      await this.publishPresence(chatId, true, true).catch(() => {});
+      try { await NS.Api.leaveChannel(chatId); } catch {}
+      this._purgeLocalChannel(chatId);
+      this.refreshAll();
+    }
+
+    async _enforceServerMute(chatId, view) {
+      const myGuid = NS.Api.getMyGuid();
+      const lockedMuted = !!(view && view.serverMuted && myGuid && view.serverMuted[myGuid]);
+      const prev = this.selfServerMuted;
+      this.selfServerMuted = lockedMuted;
+      if (lockedMuted && this.activeChannelId === chatId && this.activeRoomId) {
+        if (!this.selfMuted) {
+          this.selfMuted = true;
+          this.selfSpeaking = false;
+          this._lastLocalMuteAt = Date.now();
+          await this._applyNativeMicMuted(true);
+          this.publishPresence(chatId, false, false);
+          this.emit();
+        }
+      } else if (prev && !lockedMuted && this.activeChannelId === chatId) {
+        this.emit();
+      }
+    }
+
+    async _applyNativeMicMuted(wantMuted) {
+      if (!this.activeRoomId) return;
+      try {
+        const st = await NS.Api.nativeStatus();
+        if (st && st.ok && (st.micToggleOn === 0 || st.micToggleOn === 1)) {
+          const nativeMuted = st.micToggleOn === 1;
+          if (nativeMuted !== !!wantMuted) {
+            await NS.Api.nativeCallAction("toggle_mic");
+          }
+          return;
+        }
+      } catch {}
+      await NS.Api.nativeCallAction("toggle_mic");
+    }
+
+    async _handleAdminCommand(chatId, cmd, msgServerMs = 0) {
+      const myGuid = NS.Api.getMyGuid();
+      if (!cmd || cmd.target !== myGuid) return;
+      if (!cmd.seq || this.executedSeqs.has(cmd.seq)) return;
+
+      const serverNow = NS.Api.getServerNowMs();
+      if (msgServerMs > 0) {
+        if (serverNow - msgServerMs > 90000) return;
+        if (this._bootServerMs && msgServerMs < this._bootServerMs - 15000) return;
+      } else if (cmd.ts && Math.abs(Date.now() - cmd.ts) > 90000) {
+        return;
+      }
+
+      this.executedSeqs.add(cmd.seq);
+      const arr = Array.from(this.executedSeqs).slice(-60);
+      localStorage.setItem("tc_exec_seqs", JSON.stringify(arr));
+
+      if (cmd.type === "mute") {
+        this.selfServerMuted = true;
+        this.selfSpeaking = false;
+        if (!this.selfMuted) {
+          this.selfMuted = true;
+          this._lastLocalMuteAt = Date.now();
+          await this._applyNativeMicMuted(true);
+        }
+        this.publishPresence(chatId, !this.activeRoomId, false);
+        NS.Sounds.mute();
+        NS.UI && NS.UI.toast("Администратор заглушил вам микрофон", "warn");
+        this.emit();
+      } else if (cmd.type === "unmute") {
+        this.selfServerMuted = false;
+        if (this.selfMuted && !this.selfDeafened) {
+          this.selfMuted = false;
+          this._lastLocalMuteAt = Date.now();
+          await this._applyNativeMicMuted(false);
+        }
+        this.publishPresence(chatId, !this.activeRoomId, false);
+        NS.Sounds.unmute();
+        NS.UI && NS.UI.toast("Администратор снял с вас серверный мьют", "success");
+        this.emit();
+      } else if (cmd.type === "move" && cmd.roomId) {
+        const view = this.getChannelView(chatId);
+        const room = view.rooms.find((r) => r.id === cmd.roomId);
+        if (room) {
+          NS.Sounds.notify();
+          NS.UI && NS.UI.toast(`Администратор перенёс вас в «${room.name}»`, "warn");
+          await this.joinRoom(chatId, room.id);
+        }
+      } else if (cmd.type === "kick" || cmd.type === "ban") {
+        const isBan = cmd.type === "ban";
+        NS.Sounds.leave();
+        NS.UI && NS.UI.toast(isBan ? "Вы заблокированы на канале" : "Администратор исключил вас из канала", "error");
+        if (isBan) this._banNotifiedChats.add(chatId);
+        if (this.activeChannelId === chatId && this.activeRoomId) {
+          await this.leaveRoom();
+        }
+        await this.publishPresence(chatId, true, true);
+        try { await NS.Api.leaveChannel(chatId); } catch {}
+        this._purgeLocalChannel(chatId);
+        this.refreshAll();
+      }
+    }
+
+    async publishPresence(chatId, leaving = false, goingOffline = false) {
+      if (!chatId) return;
+      this._lastPresPublishAt = Date.now();
+      const view = this.getChannelView(chatId);
+      const isInRoom = !leaving && !goingOffline && this.activeChannelId === chatId && !!this.activeRoomId;
+      const serverMuted = this.isSelfServerMuted(chatId);
+      const effMuted = this.selfMuted || serverMuted;
+      const payload = {
+        v: 2,
+        online: !goingOffline,
+        status: goingOffline ? "offline" : (NS.Api._myManualStatus || "online"),
+        roomId: isInRoom ? this.activeRoomId : null,
+        muted: effMuted,
+        deafened: this.selfDeafened,
+        cam: isInRoom ? this.selfCamera : false,
+        voiceFx: isInRoom ? ((this.audioPrefs && this.audioPrefs.voiceEffect) || "none") : "none",
+        stream: isInRoom ? (this.selfStreaming || !!this.selfHdStream) : false,
+        hdStream: (isInRoom && this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
+        speaking: isInRoom && !effMuted && !this.selfDeafened && !!this.selfSpeaking,
+        ts: Date.now()
+      };
+      const text = PRES_PREFIX + JSON.stringify(payload);
+      const myGuid = NS.Api.getMyGuid();
+      try {
+        let res = null;
+        if (view.myPresMsg && view.myPresMsg.timestamp) {
+          res = await NS.Api.editSilentMessage(chatId, view.myPresMsg, text);
+        } else {
+          res = await NS.Api.sendSilentMessage(chatId, text);
+        }
+        if (res && res.timestamp) {
+          this._upsertFetchedMessages(chatId, [{
+            chatId,
+            messageId: res.messageId,
+            timestamp: res.timestamp,
+            editTimestamp: Math.floor(NS.Api.getServerNowMs() * 1000),
+            version: res.version || 1,
+            from: { guid: myGuid },
+            type: "plain",
+            data: { text: { message_text: text } }
+          }]);
+          this.parseChannel(chatId);
+        }
+      } catch {
+        try {
+          const res2 = await NS.Api.sendSilentMessage(chatId, text);
+          if (res2 && res2.timestamp) {
+            this._upsertFetchedMessages(chatId, [{
+              chatId,
+              messageId: res2.messageId,
+              timestamp: res2.timestamp,
+              editTimestamp: Math.floor(NS.Api.getServerNowMs() * 1000),
+              version: res2.version || 1,
+              from: { guid: myGuid },
+              type: "plain",
+              data: { text: { message_text: text } }
+            }]);
+            this.parseChannel(chatId);
+          }
+        } catch {}
+      }
+    }
+
+    _scheduleSpeakingPublish() {
+      if (!this.activeChannelId || !this.activeRoomId) return;
+      const now = Date.now();
+      if (this._presDebounceTimer) {
+        clearTimeout(this._presDebounceTimer);
+        this._presDebounceTimer = null;
+      }
+      if (this.selfSpeaking && now - this._lastPresPublishAt > 850) {
+        this.publishPresence(this.activeChannelId, false, false);
+      } else {
+        this._presDebounceTimer = setTimeout(() => {
+          this._presDebounceTimer = null;
+          if (this.activeChannelId && this.activeRoomId) {
+            this.publishPresence(this.activeChannelId, false, false);
+          }
+        }, 550);
+      }
+    }
+
+    setLocalSpeaking(flag) {
+      const next = !!flag && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted() && !!this.activeRoomId;
+      if (next === this.selfSpeaking) return;
+      this.selfSpeaking = next;
+      const myGuid = NS.Api.getMyGuid();
+      if (myGuid && NS.UI && typeof NS.UI.updateSpeakingDom === "function") {
+        NS.UI.updateSpeakingDom(myGuid, next);
+      }
+      this.syncOverlayState();
+      this._scheduleSpeakingPublish();
+    }
+
+    getUserVolume(guid) {
+      const rec = guid && this.userVolumes[guid];
+      return {
+        vol: rec && typeof rec.vol === "number" ? Math.max(0, Math.min(200, rec.vol)) : 100,
+        muted: !!(rec && rec.muted)
+      };
+    }
+
+    isUserLocallyMuted(guid) {
+      return !!(guid && this.userVolumes[guid] && (this.userVolumes[guid].muted || this.userVolumes[guid].vol === 0));
+    }
+
+    setUserVolume(guid, vol, muted) {
+      if (!guid) return;
+      const cleanVol = Math.max(0, Math.min(200, Math.round(Number(vol) ?? 100)));
+      const cleanMuted = !!muted;
+      this.userVolumes[guid] = { vol: cleanVol, muted: cleanMuted };
+      localStorage.setItem("tc_user_vols_v7", JSON.stringify(this.userVolumes));
+      if (NS.HdRtc) {
+        NS.HdRtc.setViewerUserVolume(guid, cleanVol, cleanMuted);
+      }
+      if (NS.VoiceFx) {
+        NS.VoiceFx.applyUserVolume(guid, cleanVol, cleanMuted, this.selfDeafened);
+      }
+      this._recomputeTelemostSessionVolume();
+      this.emit();
+    }
+
+    _recomputeTelemostSessionVolume() {
+      const base = Math.max(0, Math.min(100, Number(this.audioPrefs.callVolume ?? 100)));
+      if (!this.activeChannelId || !this.activeRoomId) {
+        NS.Api.nativeSetAppVolume(base);
+        return;
+      }
+      const view = this.channelCache.get(this.activeChannelId);
+      const occs = view ? (view.presenceByRoom.get(this.activeRoomId) || []) : [];
+      const myGuid = NS.Api.getMyGuid();
+      const remotes = occs.filter((o) => o.guid !== myGuid);
+      if (remotes.length === 1) {
+        const uv = this.getUserVolume(remotes[0].guid);
+        const eff = uv.muted ? 0 : Math.min(100, Math.round((base * Math.min(100, uv.vol)) / 100));
+        NS.Api.nativeSetAppVolume(eff);
+      } else if (remotes.length > 1 && remotes.every((r) => this.isUserLocallyMuted(r.guid))) {
+        NS.Api.nativeSetAppVolume(0);
+      } else {
+        NS.Api.nativeSetAppVolume(base);
+      }
+    }
+
+    onMicLevel(fn) {
+      this._micMeterListeners.add(fn);
+      return () => this._micMeterListeners.delete(fn);
+    }
+
+    _saveAudioPrefs() {
+      localStorage.setItem("tc_audio_prefs_v7", JSON.stringify(this.audioPrefs));
+    }
+
+    async setVoiceProfile(profile) {
+      this.audioPrefs.voiceProfile = profile || "standard";
+      this._saveAudioPrefs();
+      if (this.activeRoomId || this._vadPreviewOnly) {
+        await this.startMicVad(this._vadPreviewOnly);
+      }
+      this.emit();
+    }
+
+    async setVoiceEffect(effectId) {
+      const fx = effectId || "none";
+      this.audioPrefs.voiceEffect = fx;
+      this._saveAudioPrefs();
+      if (NS.VoiceFx) {
+        const myGuid = NS.Api.getMyGuid();
+        const view = this.activeChannelId ? this.channelCache.get(this.activeChannelId) : null;
+        const occs = (view && this.activeRoomId && view.presenceByRoom.get(this.activeRoomId)) || [];
+        const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
+        const canTx = this.isVoiceFxTransmitting();
+        await NS.VoiceFx.setEffect(fx, {
+          inRoom: !!this.activeRoomId,
+          canTransmit: canTx,
+          chatId: this.activeChannelId,
+          roomId: this.activeRoomId,
+          peerGuids
+        });
+        if (this.activeRoomId) {
+          this._lastLocalMuteAt = Date.now();
+          if (canTx) {
+            this._fastRtcUntil = Date.now() + 18000;
+            await this._applyNativeMicMuted(true);
+          } else if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted()) {
+            await this._applyNativeMicMuted(false);
+          }
+          await this.publishPresence(this.activeChannelId, false, false);
+        }
+      }
+      this.emit();
+    }
+
+    _syncVoiceFxRoomPeers(chatId, presenceByRoom) {
+      if (!NS.VoiceFx || !this.activeRoomId || this.activeChannelId !== chatId) return;
+      const myGuid = NS.Api.getMyGuid();
+      const occs = presenceByRoom.get(this.activeRoomId) || [];
+      const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
+      NS.VoiceFx.syncRoomState(chatId, this.activeRoomId, peerGuids, this.isVoiceFxTransmitting()).catch(() => {});
+    }
+
+    async setMicVolume(percent) {
+      const pct = Math.max(0, Math.min(200, Math.round(Number(percent) ?? 100)));
+      this.audioPrefs.micVolume = pct;
+      this._saveAudioPrefs();
+      await NS.Api.nativeSetMicVolume(this.audioPrefs.inputDeviceId || "", Math.min(100, pct));
+      if (this._vadGain && this._vadCtx) {
+        this._vadGain.gain.setValueAtTime(pct / 100, this._vadCtx.currentTime);
+      }
+      if (NS.VoiceFx) {
+        NS.VoiceFx.setMicVolume(pct);
+      }
+    }
+
+    setVadThreshold(percent) {
+      this.audioPrefs.vadThreshold = Math.max(0, Math.min(100, Math.round(Number(percent) ?? 22)));
+      this._saveAudioPrefs();
+    }
+
+    async setCallVolume(percent) {
+      this.audioPrefs.callVolume = Math.max(0, Math.min(100, Math.round(Number(percent) ?? 100)));
+      this._saveAudioPrefs();
+      this._recomputeTelemostSessionVolume();
+    }
+
+    async setInputDevice(winDeviceId) {
+      this.audioPrefs.inputDeviceId = winDeviceId || "";
+      localStorage.setItem("tc_mic_device_id", winDeviceId || "");
+      this._saveAudioPrefs();
+      if (winDeviceId) await NS.Api.nativeSetDefaultAudioDevice(winDeviceId);
+      await NS.Api.nativeSetMicVolume(winDeviceId || "", Math.min(100, this.audioPrefs.micVolume || 100));
+      if (this.activeRoomId || this._vadPreviewOnly) {
+        await this.startMicVad(this._vadPreviewOnly);
+      }
+    }
+
+    async setOutputDevice(winDeviceId) {
+      this.audioPrefs.outputDeviceId = winDeviceId || "";
+      this._saveAudioPrefs();
+      if (winDeviceId) await NS.Api.nativeSetDefaultAudioDevice(winDeviceId);
+      if (NS.HdRtc) await NS.HdRtc.setSinkDevice("default");
+    }
+
+    async startMicVad(previewOnly = false) {
+      this.stopMicVad();
+      this._vadPreviewOnly = !!previewOnly;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+      try {
+        const prof = this.audioPrefs.voiceProfile || "standard";
+        const isStudio = prof === "studio";
+        const constraints = {
+          audio: {
+            echoCancellation: !isStudio,
+            noiseSuppression: prof === "voice_isolation",
+            autoGainControl: !isStudio
+          }
+        };
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (!this.activeRoomId && !this._vadPreviewOnly) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const ctx = new AC();
+        const src = ctx.createMediaStreamSource(stream);
+        const gain = ctx.createGain();
+        gain.gain.value = (this.audioPrefs.micVolume || 100) / 100;
+        const an = ctx.createAnalyser();
+        an.fftSize = 256;
+        src.connect(gain);
+        gain.connect(an);
+        const buf = new Float32Array(an.fftSize);
+        this._vadStream = stream;
+        this._vadCtx = ctx;
+        this._vadGain = gain;
+        this._vadLastLoudAt = 0;
+
+        this._vadTimer = setInterval(() => {
+          an.getFloatTimeDomainData(buf);
+          let sumSq = 0;
+          for (let i = 0; i < buf.length; i++) sumSq += buf[i] * buf[i];
+          const rms = Math.sqrt(sumSq / buf.length);
+          const level = Math.min(100, Math.round(rms * 350));
+          this.currentMicLevel = level;
+          for (const fn of this._micMeterListeners) {
+            try { fn(level); } catch {}
+          }
+
+          if (!this.activeRoomId || this.selfMuted || this.selfDeafened || this.isSelfServerMuted()) {
+            this.setLocalSpeaking(false);
+            return;
+          }
+          if (this.audioPrefs.voiceProfile === "always_on") {
+            this.setLocalSpeaking(true);
+            return;
+          }
+          const th = Number(this.audioPrefs.vadThreshold ?? 22);
+          const now = Date.now();
+          if (level >= th) {
+            this._vadLastLoudAt = now;
+            this.setLocalSpeaking(true);
+          } else if (now - this._vadLastLoudAt > 300) {
+            this.setLocalSpeaking(false);
+          }
+        }, 55);
+      } catch (err) {
+        console.warn("[TeleCord] VAD mic init fallback:", err && err.message ? err.message : err);
+      }
+    }
+
+    stopMicVad() {
+      this._vadPreviewOnly = false;
+      this.currentMicLevel = 0;
+      if (this._presDebounceTimer) {
+        clearTimeout(this._presDebounceTimer);
+        this._presDebounceTimer = null;
+      }
+      if (this._vadTimer) {
+        clearInterval(this._vadTimer);
+        this._vadTimer = null;
+      }
+      this._vadGain = null;
+      if (this._vadCtx) {
+        try { this._vadCtx.close(); } catch {}
+        this._vadCtx = null;
+      }
+      if (this._vadStream) {
+        try { this._vadStream.getTracks().forEach((t) => t.stop()); } catch {}
+        this._vadStream = null;
+      }
+      this.selfSpeaking = false;
+    }
+
+    async joinRoom(chatId, roomId) {
+      const view = this.getChannelView(chatId);
+      const room = view.rooms.find((r) => r.id === roomId);
+      if (!room) throw new Error("Комната не найдена");
+
+      if (this.activeChannelId === chatId && this.activeRoomId === roomId && NS.Api.callState.inCall) {
+        NS.Api.focusMeeting();
+        return;
+      }
+
+      if (NS.Api.callState.inCall) {
+        await NS.Api.nativeCallAction("leave");
+        await new Promise((r) => setTimeout(r, 420));
+      }
+      if (NS.VoiceFx) NS.VoiceFx.stopAll();
+      if (NS.HdRtc) await NS.HdRtc.stopAll();
+      else NS.Api.nativeHdStreamStop();
+
+      this.homeMode = false;
+      this.activeChannelId = chatId;
+      this.activeRoomId = roomId;
+      this.callStartedAt = Date.now();
+      this.selfCamera = false;
+      this.selfStreaming = false;
+      this.selfStreamMode = null;
+      this.selfHdStream = null;
+      this.watchingHdStream = null;
+      this.selfSpeaking = false;
+      this.liveCallOpen = false;
+      this._wasCallWindowOpen = false;
+      this._callMissingStreak = 0;
+      const srvMuted = !!(view.serverMuted && view.serverMuted[NS.Api.getMyGuid()]);
+      this.selfServerMuted = srvMuted;
+      this.selfMuted = srvMuted || (localStorage.getItem("tc_join_muted") === "1");
+      NS.Sounds.join();
+      this.emit();
+      if (NS.UI && typeof NS.UI.forceSyncDockNow === "function") {
+        NS.UI.forceSyncDockNow();
+      }
+      await new Promise((r) => setTimeout(r, 60));
+
+      const useVfxOnJoin = this.isVoiceFxTransmitting();
+      await NS.Api.joinTelemostRoom(room.url, {
+        mic: !this.selfMuted && !useVfxOnJoin,
+        camera: false
+      });
+      this.startMicVad(false);
+      this._recomputeTelemostSessionVolume();
+      if (useVfxOnJoin && NS.VoiceFx) {
+        const myGuid = NS.Api.getMyGuid();
+        const occs = (view && view.presenceByRoom.get(roomId)) || [];
+        const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
+        this._fastRtcUntil = Date.now() + 15000;
+        NS.VoiceFx.syncRoomState(chatId, roomId, peerGuids, true).catch(() => {});
+      }
+      await this.publishPresence(chatId, false, false);
+      this.emit();
+    }
+
+    async leaveRoom() {
+      const prevCh = this.activeChannelId;
+      this.stopMicVad();
+      NS.Api.nativeStreamPreview({ enabled: false });
+      if (NS.VoiceFx) NS.VoiceFx.stopAll();
+      if (NS.HdRtc) await NS.HdRtc.stopAll();
+      else NS.Api.nativeHdStreamStop();
+      this.activeRoomId = null;
+      this.callStartedAt = 0;
+      this.selfCamera = false;
+      this.selfStreaming = false;
+      this.selfStreamMode = null;
+      this.selfHdStream = null;
+      this.watchingHdStream = null;
+      this.selfSpeaking = false;
+      this.liveCallOpen = false;
+      this._wasCallWindowOpen = false;
+      this._callMissingStreak = 0;
+      NS.Sounds.leave();
+      await NS.Api.nativeCallAction("leave");
+      if (prevCh) await this.publishPresence(prevCh, true, false);
+      this.emit();
+    }
+
+    async toggleMute() {
+      if (this.selfMuted && this.isSelfServerMuted()) {
+        NS.UI && NS.UI.toast("Ваш микрофон заглушён администратором канала", "warn");
+        return;
+      }
+      this._lastLocalMuteAt = Date.now();
+      this.selfMuted = !this.selfMuted;
+      if (this.selfMuted) {
+        this.selfSpeaking = false;
+        NS.Sounds.mute();
+      } else {
+        NS.Sounds.unmute();
+      }
+      const vfxActive = !!(this.audioPrefs && this.audioPrefs.voiceEffect && this.audioPrefs.voiceEffect !== "none");
+      if (vfxActive && this.activeRoomId) {
+        await this._applyNativeMicMuted(true);
+        const view = this.activeChannelId ? this.channelCache.get(this.activeChannelId) : null;
+        if (view) this._syncVoiceFxRoomPeers(this.activeChannelId, view.presenceByRoom);
+      } else {
+        await NS.Api.nativeCallAction("toggle_mic");
+      }
+      if (this.activeChannelId) {
+        this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+      }
+      this.emit();
+    }
+
+    async toggleDeafen() {
+      this._lastLocalMuteAt = Date.now();
+      this.selfDeafened = !this.selfDeafened;
+      const vfxActive = !!(this.audioPrefs && this.audioPrefs.voiceEffect && this.audioPrefs.voiceEffect !== "none");
+      if (this.selfDeafened) {
+        this._mutedBeforeDeafen = this.selfMuted;
+        if (!this.selfMuted) {
+          this.selfMuted = true;
+          await this._applyNativeMicMuted(true);
+        }
+        this.selfSpeaking = false;
+        NS.Sounds.deafen();
+        await NS.Api.nativeSetDeafen(true);
+      } else {
+        NS.Sounds.undeafen();
+        await NS.Api.nativeSetDeafen(false);
+        if (!this._mutedBeforeDeafen && this.selfMuted && !this.isSelfServerMuted()) {
+          this.selfMuted = false;
+          if (!vfxActive) await this._applyNativeMicMuted(false);
+        }
+      }
+      if (this.activeChannelId && this.activeRoomId) {
+        const view = this.channelCache.get(this.activeChannelId);
+        if (view) this._syncVoiceFxRoomPeers(this.activeChannelId, view.presenceByRoom);
+        if (NS.VoiceFx) {
+          for (const g of Object.keys(this.userVolumes)) {
+            const uv = this.getUserVolume(g);
+            NS.VoiceFx.applyUserVolume(g, uv.vol, uv.muted, this.selfDeafened);
+          }
+        }
+      }
+      if (this.activeChannelId) {
+        this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+      }
+      this.emit();
+    }
+
+    async toggleCamera() {
+      if (!this.activeRoomId) return;
+      this.selfCamera = !this.selfCamera;
+      await NS.Api.nativeCallAction("toggle_cam");
+      if (this.activeChannelId) this.publishPresence(this.activeChannelId, false, false);
+      this.emit();
+    }
+
+    async startTelemostStream() {
+      if (!this.activeRoomId) return;
+      if (this.selfStreamMode === "hd") await this.stopStream();
+      this._lastLocalStreamAt = Date.now();
+      this.selfStreamMode = "telemost";
+      this.selfStreaming = true;
+      NS.Sounds.stream();
+      await NS.Api.nativeCallAction("toggle_share");
+      if (this.activeChannelId) this.publishPresence(this.activeChannelId, false, false);
+      this.emit();
+    }
+
+    async startHdStream(opts = {}) {
+      if (!this.activeRoomId || !this.activeChannelId) return;
+      if (this.selfStreamMode === "telemost" && this.selfStreaming) {
+        await this.stopStream();
+      }
+      this.watchingHdStream = null;
+      this._hdLaunchedAt = Date.now();
+      this._fastRtcUntil = Date.now() + 20000;
+
+      const info = await NS.HdRtc.startCapture(this.activeChannelId, NS.Api.getMyGuid(), opts);
+      this.selfStreamMode = "hd";
+      this.selfStreaming = true;
+      this.selfHdStream = info;
+      this.showSelfHdInStage = true;
+      NS.Sounds.stream();
+      await this.publishPresence(this.activeChannelId, false, false);
+      this.emit();
+      NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
+    }
+
+    async watchHdStream(streamerGuid, hdInfo) {
+      if (!this.activeRoomId || !this.activeChannelId || !hdInfo || !hdInfo.id) return;
+      if (this.selfStreamMode === "hd") {
+        throw new Error("Сначала остановите свой HD-стрим");
+      }
+      this._hdLaunchedAt = Date.now();
+      this._fastRtcUntil = Date.now() + 15000;
+      this.watchingHdStream = { streamerGuid, ...hdInfo };
+      const uv = this.getUserVolume(streamerGuid);
+      await NS.HdRtc.joinRemoteStream(this.activeChannelId, NS.Api.getMyGuid(), streamerGuid, hdInfo, uv.vol / 100, uv.muted);
+      this.emit();
+      NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
+    }
+
+    async stopWatchingHdStream() {
+      this.watchingHdStream = null;
+      await NS.HdRtc.stopViewing();
+      this.emit();
+      NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
+    }
+
+    async stopStream() {
+      if (this.selfStreamMode === "hd") {
+        await NS.HdRtc.stopAll();
+        this.selfHdStream = null;
+        this.selfStreamMode = null;
+        this.selfStreaming = false;
+      } else if (this.selfStreaming) {
+        this._lastLocalStreamAt = Date.now();
+        this.selfStreaming = false;
+        this.selfStreamMode = null;
+        NS.Api.nativeStreamPreview({ enabled: false });
+        await NS.Api.nativeCallAction("toggle_share");
+      }
+      if (this.activeChannelId) await this.publishPresence(this.activeChannelId, false, false);
+      this.emit();
+      NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
+    }
+
+    async toggleStream() {
+      if (!this.activeRoomId) return;
+      if (this.selfStreaming || this.selfHdStream) {
+        await this.stopStream();
+        NS.UI && NS.UI.toast("Демонстрация экрана остановлена", "info");
+        return;
+      }
+      if (NS.UI && typeof NS.UI.openStreamPickerModal === "function") {
+        NS.UI.openStreamPickerModal();
+      } else {
+        await this.startTelemostStream();
+      }
+    }
+  }
+
+  NS.Sync = new SyncEngine();
+})();

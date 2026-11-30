@@ -1,0 +1,1157 @@
+(function () {
+  "use strict";
+
+  const NS = (window.TeleCord = window.YanTrixcord = window.TeleCord || {});
+
+  const TELEMOST_APP_VERSION = "3.6.4.10616";
+  let wreq = null;
+
+  function getWreq() {
+    if (wreq) return wreq;
+    const chunk = window.webpackChunk_yandex_int_messenger;
+    if (!chunk || typeof chunk.push !== "function") return null;
+    try {
+      chunk.push([[Symbol("tc_probe")], {}, (r) => { wreq = r; }]);
+    } catch {}
+    return wreq;
+  }
+
+  function findExport(substrs, pred) {
+    const r = getWreq();
+    if (!r || !r.m) return null;
+    for (const [mid, fn] of Object.entries(r.m)) {
+      const s = fn.toString();
+      if (!substrs.every((x) => s.includes(x))) continue;
+      try {
+        const exp = r(mid);
+        if (!exp) continue;
+        if (pred(exp)) return exp;
+        for (const k of Object.keys(exp)) {
+          try {
+            if (exp[k] && pred(exp[k])) return exp[k];
+          } catch {}
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function findStoreViaReactFiber() {
+    const appEl = document.getElementById("app");
+    if (!appEl) return null;
+    const rk = Object.keys(appEl).find((k) => k.startsWith("__react"));
+    if (!rk) return null;
+    const q = [appEl[rk]];
+    let seen = 0;
+    while (q.length && seen < 400) {
+      const f = q.shift();
+      seen++;
+      if (!f || typeof f !== "object") continue;
+      const p = f.memoizedProps || f.pendingProps;
+      if (p && p.store && typeof p.store.getState === "function") return p.store;
+      if (p && p.value && p.value.store && typeof p.value.store.getState === "function") return p.value.store;
+      if (f.stateNode && f.stateNode.store && typeof f.stateNode.store.getState === "function") return f.stateNode.store;
+      if (f.child) q.push(f.child);
+      if (f.sibling) q.push(f.sibling);
+      if (f.current) q.push(f.current);
+    }
+    return null;
+  }
+
+  class YandexApi {
+    constructor() {
+      this.store = null;
+      this.apiClient = null;
+      this.msgClient = null;
+      this.cloudApi = null;
+      this.meetingService = null;
+      this.navFn = null;
+      this.onlineService = null;
+      this.userStatusesController = null;
+      this.setStatusController = null;
+      this.avatarResolver = null;
+      this.appConfig = null;
+      this.bridgeListeners = new Set();
+      this._bridgeHooked = false;
+      this._onlineHooked = false;
+      this._onPresenceChange = null;
+      this._serverTimeOffsetMs = 0;
+      const savedStatus = localStorage.getItem("tc_my_status");
+      this._myManualStatus = (savedStatus === "away" || savedStatus === "dnd" || savedStatus === "online") ? savedStatus : "online";
+      this.extraUsers = new Map();
+      this.extraChats = new Map();
+      this._subscribedOnline = new Set();
+      this.callState = {
+        inCall: false,
+        meetingUrl: null,
+        participantsCount: 0,
+        audioMuted: false,
+        videoMuted: true
+      };
+    }
+
+    discover() {
+      if (!this.store) {
+        const getter = findExport(
+          ["Undefined store"],
+          (v) =>
+            typeof v === "function" &&
+            v.length === 0 &&
+            v.toString().includes("Undefined store")
+        );
+        if (getter) {
+          try {
+            const s = getter();
+            if (s && typeof s.getState === "function" && typeof s.dispatch === "function") {
+              this.store = s;
+            }
+          } catch {}
+        }
+        if (!this.store) this.store = findStoreViaReactFiber();
+      }
+
+      if (!this.apiClient) {
+        this.apiClient = findExport(
+          ['"create_chat"', '"change_chat_members"', '"set_chat_info"'],
+          (v) =>
+            typeof v === "object" &&
+            typeof v.createChat === "function" &&
+            typeof v.changeChatMembers === "function"
+        );
+      }
+
+      if (!this.msgClient) {
+        this.msgClient = findExport(
+          ["ClearUserHistory", "convertMessageToPlain", "setPinnedMessage"],
+          (v) =>
+            typeof v === "object" &&
+            typeof v.sendMessage === "function" &&
+            typeof v.editMessage === "function"
+        );
+      }
+
+      if (!this.cloudApi) {
+        this.cloudApi = findExport(
+          ["createConference", "getTelemostSettings"],
+          (v) => typeof v === "object" && typeof v.createConference === "function"
+        );
+      }
+
+      if (!this.meetingService) {
+        this.meetingService = findExport(
+          ["handleMeetingConnect", "handleMeetingMute", "createMeetingRequest"],
+          (v) => typeof v === "object" && typeof v.joinMeeting === "function"
+        );
+      }
+
+      // Exact chat navigation function (mod64160.tN containing anchorTimestamp & preserveState)
+      if (!this.navFn) {
+        this.navFn = findExport(
+          ["Undefined history", "anchorTimestamp", "preserveState"],
+          (v) =>
+            typeof v === "function" &&
+            v.toString().includes("anchorTimestamp") &&
+            v.toString().includes("preserveState")
+        );
+      }
+
+      // Online presence service (mod96802.K)
+      if (!this.onlineService) {
+        this.onlineService = findExport(
+          ["getCurrentOnlineStatus", "getActiveSubscriptions"],
+          (v) =>
+            typeof v === "object" &&
+            typeof v.getCurrentOnlineStatus === "function" &&
+            typeof v.subscribe === "function"
+        );
+      }
+      if (this.onlineService && !this._onlineHooked && this.onlineService.onHeartbeat && typeof this.onlineService.onHeartbeat.addListener === "function") {
+        this._onlineHooked = true;
+        try {
+          this.onlineService.onHeartbeat.addListener(() => {
+            if (typeof this._onPresenceChange === "function") this._onPresenceChange();
+          });
+        } catch {}
+      }
+
+      // User status subscription & setter controllers (mod24675, mod40856)
+      if (!this.userStatusesController) {
+        this.userStatusesController = findExport(
+          ["UserStatusesSubscriptionController", "serverAndClientTimeDiff"],
+          (v) =>
+            typeof v === "object" &&
+            typeof v.subscribe === "function" &&
+            typeof v.handleUserStatus === "function"
+        );
+      }
+      if (!this.setStatusController) {
+        this.setStatusController = findExport(
+          ["isSetStatusAction", "set_user_status"],
+          (v) => typeof v === "object" && typeof v.setStatus === "function"
+        );
+      }
+
+      // Yandex real avatar URL resolver + config singleton
+      if (!this.avatarResolver) {
+        this.avatarResolver = findExport(
+          ["yapicAvatarUrl", "mssngrAvatarUrl", "privateAvatarUrl"],
+          (v) =>
+            typeof v === "function" &&
+            v.toString().includes("yapicAvatarUrl") &&
+            v.toString().includes("mssngrAvatarUrl")
+        );
+      }
+      if (!this.appConfig) {
+        this.appConfig = findExport(
+          ["yapicAvatarUrl", "cloudApiUrl"],
+          (v) =>
+            typeof v === "object" &&
+            typeof v.get === "function" &&
+            !!v.get("yapicAvatarUrl")
+        );
+      }
+
+      this.hookQtBridge();
+      return !!(this.store && this.apiClient && this.msgClient);
+    }
+
+    getState() {
+      return this.store ? this.store.getState() : null;
+    }
+
+    getMyGuid() {
+      const st = this.getState();
+      return st ? st.authId : null;
+    }
+
+    getUser(guid) {
+      const st = this.getState();
+      if (!guid) return null;
+      return (st && st.users && st.users[guid]) || this.extraUsers.get(guid) || null;
+    }
+
+    getAvatarUrl(userOrChat) {
+      if (!userOrChat || !userOrChat.avatar_id) return null;
+      const id = String(userOrChat.avatar_id);
+      if (id.startsWith("http")) return id;
+
+      // Primary: Yandex Messenger's own avatar URL resolver (handles yapic, mssngr, dialogs, chat_avatar, public/private!)
+      if (this.avatarResolver && this.appConfig) {
+        try {
+          const resolved = this.avatarResolver(this.appConfig, id, {
+            isPublic: !!userOrChat.public,
+            size: "small"
+          });
+          if (resolved) return resolved;
+        } catch {}
+      }
+
+      // Exact fallback rules matching Yandex Messenger CDN paths
+      const yapic = id.match(/^user_avatar\/yapic\/(.+)$/);
+      if (yapic) return `https://avatars.mds.yandex.net/get-yapic/${yapic[1]}/islands-150`;
+
+      const mssngr = id.match(/^user_avatar\/mssngr\/(.+)$/);
+      if (mssngr) return `https://avatars.mds.yandex.net/get-messenger/${mssngr[1]}/islands-150`;
+
+      if (id.startsWith("chat_avatar/") || id.startsWith("user_avatar/dialogs/")) {
+        return `https://files.messenger.yandex.net/${id}?size=small`;
+      }
+      return `https://files.messenger.yandex.net/${id}?size=small`;
+    }
+
+    onPresenceChange(fn) {
+      this._onPresenceChange = fn;
+    }
+
+    updateServerClockFromMessage(msg) {
+      if (!msg) return;
+      const rawTs = msg.editTimestamp || msg.timestamp;
+      if (typeof rawTs === "number" && rawTs > 1e14) {
+        const msgMs = Math.floor(rawTs / 1000);
+        const diff = msgMs - Date.now();
+        if (Math.abs(diff) < 86400 * 365 * 1000 && Math.abs(diff) > 1500) {
+          this._serverTimeOffsetMs = diff;
+        }
+      }
+    }
+
+    getServerNowMs() {
+      if (this.userStatusesController && typeof this.userStatusesController.getServerTime === "function") {
+        try {
+          const t = this.userStatusesController.getServerTime();
+          if (typeof t === "number" && t > 1e11) return t;
+        } catch {}
+      }
+      const st = this.getState();
+      const myGuid = this.getMyGuid();
+      const mySt = st && st.userStatuses && myGuid && st.userStatuses[myGuid];
+      if (mySt && typeof mySt.serverCurrentTime === "number" && mySt.timestamp) {
+        const diff = this.userStatusesController && typeof this.userStatusesController.serverAndClientTimeDiff === "number"
+          ? -this.userStatusesController.serverAndClientTimeDiff
+          : 0;
+        if (diff) return Date.now() + diff;
+      }
+      return Date.now() + (this._serverTimeOffsetMs || 0);
+    }
+
+    subscribeOnline(guids) {
+      if (!Array.isArray(guids)) return;
+      const myGuid = this.getMyGuid();
+      const fresh = guids.filter((g) => g && g !== myGuid && !this._subscribedOnline.has(g));
+      if (fresh.length === 0) return;
+      for (const g of fresh) {
+        this._subscribedOnline.add(g);
+        if (this.onlineService && typeof this.onlineService.subscribe === "function") {
+          try {
+            // Yandex UserHeartbeatService takes (guid, callback), NOT an array!
+            this.onlineService.subscribe(g, () => {
+              if (typeof this._onPresenceChange === "function") this._onPresenceChange();
+            });
+          } catch {}
+        }
+        if (this.userStatusesController && typeof this.userStatusesController.subscribe === "function") {
+          try {
+            this.userStatusesController.subscribe(g);
+          } catch {}
+        }
+      }
+    }
+
+    getUserPresenceStatus(guid, chatId = null) {
+      if (!guid) return "offline";
+      const st = this.getState();
+      const myGuid = this.getMyGuid();
+      if (guid === myGuid) {
+        if (this._myManualStatus) return this._myManualStatus;
+        const mySt = st && st.userStatuses && st.userStatuses[guid];
+        const av = mySt && mySt.availability;
+        if (av === "busy" || av === "do_not_disturb") return "dnd";
+        if (av === "away") return "away";
+        return "online";
+      }
+
+      // 1) TeleCord live presence heartbeat (covers online / away / dnd across friends with TeleCord)
+      const tcLive = NS.Sync && typeof NS.Sync.getMemberLiveStatus === "function"
+        ? NS.Sync.getMemberLiveStatus(guid, chatId)
+        : null;
+      if (tcLive === "online" || tcLive === "away" || tcLive === "dnd") {
+        return tcLive;
+      }
+
+      // 2) Yandex Messenger heartbeat service: getCurrentOnlineStatus returns { onlineUntil, lastSeenMs }
+      let yandexOnline = false;
+      if (this.onlineService && typeof this.onlineService.getCurrentOnlineStatus === "function") {
+        try {
+          const res = this.onlineService.getCurrentOnlineStatus(guid);
+          if (res && typeof res.onlineUntil === "number" && res.onlineUntil > Date.now()) {
+            yandexOnline = true;
+          }
+        } catch {}
+      }
+      if (yandexOnline) {
+        const uStatus = st && st.userStatuses && st.userStatuses[guid];
+        const avail = uStatus && uStatus.availability;
+        if (avail === "busy" || avail === "do_not_disturb") return "dnd";
+        if (avail === "away") return "away";
+        return "online";
+      }
+
+      return "offline";
+    }
+
+    getGroupChats() {
+      const st = this.getState();
+      const map = new Map();
+      if (st && st.chats) {
+        for (const c of Object.values(st.chats)) {
+          if (c && c.chat_id) map.set(c.chat_id, c);
+        }
+      }
+      for (const [id, c] of this.extraChats.entries()) {
+        if (!map.has(id)) map.set(id, c);
+      }
+      return Array.from(map.values())
+        .filter((c) => {
+          if (!c || !c.chat_id) return false;
+          if (c.chat_id.includes("_") || c.threadParentMessage) return false;
+          if (c.relations && c.relations.role === 0) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          const ca = st && st.conversations && st.conversations[a.chat_id];
+          const cb = st && st.conversations && st.conversations[b.chat_id];
+          const ta = (ca && ca.last_timestamp) || 0;
+          const tb = (cb && cb.last_timestamp) || 0;
+          return tb - ta;
+        });
+    }
+
+    getDirectChats() {
+      const st = this.getState();
+      if (!st || !st.chats) return [];
+      const myGuid = this.getMyGuid();
+      return Object.values(st.chats)
+        .filter((c) => {
+          if (!c || !c.chat_id || !c.chat_id.includes("_") || c.threadParentMessage) return false;
+          const partnerGuid = c.partner_guid || c.chat_id.split("_").find((x) => x !== myGuid);
+          const u = partnerGuid ? this.getUser(partnerGuid) : null;
+          if (u && u.is_robot) return false;
+          return true;
+        })
+        .map((c) => {
+          const partnerGuid = c.partner_guid || c.chat_id.split("_").find((x) => x !== myGuid);
+          const partner = partnerGuid ? this.getUser(partnerGuid) : null;
+          return { chat: c, partnerGuid, partner };
+        })
+        .sort((a, b) => {
+          const ca = st.conversations && st.conversations[a.chat.chat_id];
+          const cb = st.conversations && st.conversations[b.chat.chat_id];
+          return ((cb && cb.last_timestamp) || 0) - ((ca && ca.last_timestamp) || 0);
+        });
+    }
+
+    getUnreadCount(chatId) {
+      const st = this.getState();
+      if (!st) return 0;
+      const u = st.metastore && st.metastore.unreadCounters && st.metastore.unreadCounters[chatId];
+      if (typeof u === "number") return u;
+      if (u && typeof u.unreadCount === "number") return u.unreadCount;
+      const conv = st.conversations && st.conversations[chatId];
+      if (conv && typeof conv.unread === "number") return conv.unread;
+      return 0;
+    }
+
+    navigateToChat(chatId) {
+      if (!chatId) return;
+      if (typeof this.navFn === "function") {
+        try {
+          this.navFn({ chatId, logParams: { source: "telecord_sidebar" } });
+          return;
+        } catch (e) {
+          console.warn("[TeleCord] navFn error:", e);
+        }
+      }
+      try {
+        location.hash = "#/chats/" + encodeURIComponent(chatId);
+      } catch {}
+    }
+
+    async sendSilentMessage(chatId, text) {
+      if (!this.msgClient) throw new Error("msgClient unavailable");
+      const messageId =
+        crypto && crypto.randomUUID
+          ? crypto.randomUUID()
+          : "tc-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+      const msg = {
+        chatId,
+        messageId,
+        type: "plain",
+        data: { text: { message_text: text } }
+      };
+      const res = await this.msgClient.sendMessage(msg, {}, 1);
+      const info = res && (res.messageInfo || res.MessageInfo || res);
+      return {
+        chatId,
+        messageId,
+        timestamp: info && (info.timestamp || info.Timestamp),
+        version: (info && (info.version || info.Version)) || 1,
+        raw: res
+      };
+    }
+
+    async editSilentMessage(chatId, existingMsg, newText) {
+      if (!this.msgClient) throw new Error("msgClient unavailable");
+      if (!existingMsg || !existingMsg.timestamp) {
+        return this.sendSilentMessage(chatId, newText);
+      }
+      const msg = {
+        chatId,
+        messageId: existingMsg.messageId,
+        timestamp: existingMsg.timestamp,
+        version: existingMsg.version || 1,
+        type: "plain",
+        data: { text: { message_text: newText } }
+      };
+      const res = await this.msgClient.editMessage(msg, {});
+      const info = res && (res.messageInfo || res.MessageInfo || res);
+      return {
+        chatId,
+        messageId: existingMsg.messageId,
+        timestamp: existingMsg.timestamp,
+        version: (info && (info.version || info.Version)) || (existingMsg.version || 1) + 1,
+        raw: res
+      };
+    }
+
+    async pinMessage(chatId, timestamp) {
+      if (!this.msgClient || !timestamp) return;
+      try {
+        await this.msgClient.setPinnedMessage(chatId, timestamp);
+      } catch {}
+    }
+
+    async fetchChatHistory(chatId, limit = 80) {
+      if (!this.msgClient) return null;
+      try {
+        const res = await this.msgClient.requestChatHistory({
+          ChatId: chatId,
+          Limit: limit,
+          DropPersonalFields: false
+        });
+        return res && res.histories && res.histories[0] ? res.histories[0] : null;
+      } catch {
+        return null;
+      }
+    }
+
+    async fetchMessage(chatId, timestamp) {
+      if (!this.msgClient || !timestamp) return null;
+      try {
+        return await this.msgClient.requestMessage({ chatId, timestamp });
+      } catch {
+        return null;
+      }
+    }
+
+    async fetchChatMembers(chatId) {
+      if (!this.apiClient) return [];
+      try {
+        const res = await this.apiClient.getChatMembers({ chat_id: chatId, limit: 100 });
+        const users = (res && res.users) || [];
+        for (const u of users) {
+          if (u && u.guid) this.extraUsers.set(u.guid, u);
+        }
+        this.subscribeOnline(users.map((u) => u && u.guid).filter(Boolean));
+        return users;
+      } catch {
+        return [];
+      }
+    }
+
+    async searchUsers(query) {
+      const q = String(query || "").trim();
+      const results = [];
+      const seen = new Set();
+      const addU = (u) => {
+        if (!u || !u.guid || u.is_robot || seen.has(u.guid)) return;
+        seen.add(u.guid);
+        this.extraUsers.set(u.guid, u);
+        results.push(u);
+      };
+
+      const st = this.getState();
+      const lq = q.toLowerCase();
+      for (const u of [...Object.values((st && st.users) || {}), ...this.extraUsers.values()]) {
+        const nm = (u.display_name || u.public_name || u.nickname || "").toLowerCase();
+        if (!lq || nm.includes(lq) || (u.nickname && u.nickname.toLowerCase().includes(lq))) {
+          addU(u);
+        }
+      }
+
+      if (q.length >= 2 && this.apiClient) {
+        if (q.startsWith("@") && typeof this.apiClient.getUserByNickname === "function") {
+          try {
+            const u = await this.apiClient.getUserByNickname(q.slice(1));
+            if (u) addU(u);
+          } catch {}
+        }
+        if (typeof this.apiClient.suggest === "function") {
+          try {
+            const res = await this.apiClient.suggest({ query: q, search_type: "users_and_chats" });
+            if (res && Array.isArray(res.users)) res.users.forEach(addU);
+          } catch {}
+        }
+      }
+      return results;
+    }
+
+    async openOrCreateDM(userGuid) {
+      if (!this.apiClient || !userGuid) throw new Error("Недостаточно данных");
+      const res = await this.apiClient.createPrivateChat(userGuid, true);
+      const chat = res && res.chat ? res.chat : res;
+      if (chat && chat.chat_id) {
+        this.extraChats.set(chat.chat_id, chat);
+        return chat;
+      }
+      const myGuid = this.getMyGuid();
+      return { chat_id: `${myGuid}_${userGuid}` };
+    }
+
+    async startDirectCall(userGuid, video = false) {
+      if (!this.apiClient) throw new Error("apiClient unavailable");
+      const res = await this.apiClient.createPersonalMeeting({
+        userGuid,
+        callType: video ? "video" : "audio",
+        supportedFeatures: ["goloom", "end_action"]
+      });
+      const url = res && res.meetingInfo && res.meetingInfo.meetingId;
+      if (!url) throw new Error("Не удалось создать звонок");
+      await this.joinTelemostRoom(url, { mic: true, camera: !!video });
+      return url;
+    }
+
+    async setMyUserStatus(statusKey, text = "", emoji = "") {
+      const norm = statusKey === "default" ? "online" : (statusKey === "away" || statusKey === "dnd" ? statusKey : "online");
+      this._myManualStatus = norm;
+      localStorage.setItem("tc_my_status", norm);
+
+      const myGuid = this.getMyGuid();
+      const availStr = norm === "away" ? "away" : norm === "dnd" ? "do_not_disturb" : "default";
+      const notifStr = norm === "dnd" ? "disabled" : "default";
+      const tsMicro = Math.floor(this.getServerNowMs() * 1000);
+      const userStatusObj = {
+        guid: myGuid,
+        availability: availStr,
+        notificationMode: notifStr,
+        timestamp: tsMicro,
+        duration: 0
+      };
+      if (text) userStatusObj.customStatus = { text, emoji: emoji || "" };
+
+      // Dispatch immediately into Redux so UI & Yandex widgets reflect it without lag
+      try {
+        if (this.userStatusesController && typeof this.userStatusesController.handleUserStatus === "function") {
+          this.userStatusesController.handleUserStatus({ ...userStatusObj, serverCurrentTime: Math.floor(tsMicro / 1000) });
+        } else if (this.store) {
+          this.store.dispatch({ type: "userStatuses/update", payload: { userStatus: userStatusObj, force: true } });
+        }
+      } catch {}
+
+      try {
+        if (this.setStatusController && typeof this.setStatusController.setStatus === "function") {
+          await new Promise((resolve) => {
+            try {
+              this.setStatusController.setStatus(userStatusObj, () => resolve());
+              setTimeout(resolve, 1200);
+            } catch {
+              resolve();
+            }
+          });
+        } else if (this.msgClient && typeof this.msgClient.setUserStatus === "function") {
+          await this.msgClient.setUserStatus(userStatusObj);
+        }
+      } catch (err) {
+        console.warn("[TeleCord] Yandex setUserStatus remote sync note:", err);
+      }
+      return norm;
+    }
+
+    async getMediaDevices() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+      try {
+        return await navigator.mediaDevices.enumerateDevices();
+      } catch {
+        return [];
+      }
+    }
+
+    async createGroupChannel(name, description, memberGuids = []) {
+      if (!this.apiClient) throw new Error("apiClient unavailable");
+      const res = await this.apiClient.createChat({
+        name: name.trim(),
+        description: description || "",
+        channel: false,
+        public: true,
+        is_public: false,
+        permissions: {
+          users: memberGuids.map((guid) => ({ guid, role: 2 })),
+          groups: [],
+          departments: []
+        }
+      });
+      const chat = res && res.chat ? res.chat : res;
+      if (chat && chat.chat_id) {
+        const myGuid = this.getMyGuid();
+        if (!chat.relations) chat.relations = { role: 2, rights: 50200542 };
+        else if (!chat.relations.role || chat.relations.role < 2) chat.relations.role = 2;
+        if (myGuid) {
+          chat.roles = { ...(chat.roles || {}), admin: Array.from(new Set([...((chat.roles && chat.roles.admin) || []), myGuid])) };
+        }
+        this.extraChats.set(chat.chat_id, chat);
+        await this.fetchChatHistory(chat.chat_id, 20);
+      }
+      return chat;
+    }
+
+    async setChatInfo(chatId, name, description, extra = {}) {
+      if (!this.apiClient) throw new Error("apiClient unavailable");
+      const st = this.getState();
+      const chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      const payload = {
+        chat_id: chatId,
+        version: (chat && chat.version) || 1
+      };
+      if (chat) {
+        if (typeof chat.name === "string") payload.name = chat.name;
+        if (typeof chat.description === "string") payload.description = chat.description;
+        if (typeof chat.public === "boolean") payload.public = chat.public;
+        payload.channel = typeof chat.channel === "boolean" ? chat.channel : false;
+      } else {
+        payload.channel = false;
+      }
+      if (typeof name === "string") payload.name = name;
+      if (typeof description === "string") payload.description = description;
+      if (extra && typeof extra === "object") {
+        Object.assign(payload, extra);
+      }
+      const updated = await this.apiClient.setChatInfo(payload);
+      if (updated && updated.chat_id) {
+        this.extraChats.set(chatId, updated);
+      }
+      return updated;
+    }
+
+    _formatJoinUrl(inviteHash) {
+      if (!inviteHash) return null;
+      if (this.appConfig && typeof this.appConfig.get === "function") {
+        try {
+          const url = this.appConfig.get("joinUrl", { encodedInviteHash: encodeURIComponent(inviteHash) });
+          if (url && typeof url === "string") return url;
+        } catch {}
+      }
+      return "https://yandex.ru/chat/#/join/" + encodeURIComponent(inviteHash);
+    }
+
+    async getInviteLink(chatId, renew = false) {
+      if (!this.apiClient || !chatId) return null;
+      const st = this.getState();
+      const chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      if (!renew && chat && chat.invite_hash) {
+        return this._formatJoinUrl(chat.invite_hash);
+      }
+      let fresh = chat;
+      if (typeof this.apiClient.getGroupChatInfo === "function") {
+        try {
+          const info = await this.apiClient.getGroupChatInfo({ chatId });
+          if (info && info.chat_id) {
+            this.extraChats.set(chatId, info);
+            fresh = info;
+          }
+        } catch {}
+      }
+      if (!renew && fresh && fresh.invite_hash) {
+        return this._formatJoinUrl(fresh.invite_hash);
+      }
+      if (!fresh || !fresh.invite_hash) {
+        try {
+          const enabled = await this.setChatInfo(chatId, undefined, undefined, { public: true });
+          if (enabled && enabled.invite_hash) {
+            if (!renew) return this._formatJoinUrl(enabled.invite_hash);
+            fresh = enabled;
+          }
+        } catch (err) {
+          console.warn("[TeleCord] setChatInfo public:true failed:", err);
+        }
+      }
+      if (renew) {
+        try {
+          const rotated = await this.apiClient.renewInviteHash({
+            chat_id: chatId,
+            version: (fresh && fresh.version) || (chat && chat.version) || 1
+          });
+          if (rotated && rotated.chat_id) this.extraChats.set(chatId, rotated);
+          if (rotated && rotated.invite_hash) {
+            return this._formatJoinUrl(rotated.invite_hash);
+          }
+        } catch (err) {
+          console.warn("[TeleCord] renewInviteHash failed:", err);
+        }
+      }
+      return (fresh && fresh.invite_hash) ? this._formatJoinUrl(fresh.invite_hash) : null;
+    }
+
+    extractInviteHash(input) {
+      const raw = String(input || "").trim();
+      if (!raw) return null;
+      // Reject Telemost video call room links (/j/<digits>) — those are not invite channels
+      if (/telemost\.yandex\.[a-z.]+\/j\/\d+/i.test(raw)) return null;
+
+      // Match /join#<hash>, /join/<hash>, #/join/<hash>
+      const m = raw.match(/(?:\/join[\/#]|#\/join\/)([a-zA-Z0-9_-]{8,128})/i);
+      if (m && m[1]) return decodeURIComponent(m[1]);
+
+      // Match query ?invite_hash=<hash> or ?hash=<hash>
+      const qm = raw.match(/[?&](?:invite_hash|hash)=([a-zA-Z0-9_-]{8,128})/i);
+      if (qm && qm[1]) return decodeURIComponent(qm[1]);
+
+      // Bare UUID or hash token (without URL slashes)
+      const uuidMatch = raw.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+      if (uuidMatch) return uuidMatch[1];
+
+      if (/^[a-zA-Z0-9_-]{12,128}$/.test(raw) && !/^https?:/i.test(raw)) {
+        return raw;
+      }
+      return null;
+    }
+
+    isValidInviteLink(input) {
+      const raw = String(input || "").trim();
+      if (!raw) return false;
+      if (/^(?:https?:\/\/)?(?:telemost\.yandex\.[a-z.]+|yandex\.[a-z.]+\/chat|messenger\.yandex\.[a-z.]+)\/.*\/?join[\/#][a-zA-Z0-9_-]{8,128}/i.test(raw)) {
+        return true;
+      }
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw);
+    }
+
+    async joinByInviteInput(input) {
+      if (!this.apiClient) throw new Error("Клиент API ещё не готов");
+      const raw = String(input || "").trim();
+      if (/telemost\.yandex\.[a-z.]+\/j\/\d+/i.test(raw)) {
+        throw new Error("Это ссылка на видеозвонок, а не приглашение на канал");
+      }
+      const hash = this.extractInviteHash(raw);
+      if (!hash) {
+        throw new Error("Неверный формат ссылки или кода приглашения");
+      }
+
+      // Check if we are already in a chat with this invite_hash
+      const st = this.getState();
+      const allKnown = [
+        ...Object.values((st && st.chats) || {}),
+        ...Array.from(this.extraChats.values())
+      ];
+      const existing = allKnown.find((c) => c && c.invite_hash === hash);
+      if (existing && existing.chat_id) {
+        return existing;
+      }
+
+      try {
+        const chat = await this.apiClient.joinByHash(hash);
+        if (chat && chat.chat_id) this.extraChats.set(chat.chat_id, chat);
+        return chat;
+      } catch (err) {
+        const status = (err && (err.status || (err.response && err.response.status))) || 0;
+        const msg = String((err && err.message) || err || "");
+        if (status === 404 || msg.includes("404")) {
+          throw new Error("Канал не найден или ссылка приглашения устарела (404)");
+        }
+        if (status === 403 || msg.includes("403")) {
+          throw new Error("Доступ к каналу ограничен (403)");
+        }
+        if (status === 409 || /already/i.test(msg)) {
+          const fallback = allKnown.find((c) => c && c.invite_hash === hash);
+          if (fallback) return fallback;
+        }
+        throw err;
+      }
+    }
+
+    async _loadImageElement(srcOrFile) {
+      let dataSrc = null;
+      if (typeof srcOrFile === "string") {
+        const clean = srcOrFile.trim();
+        if (clean.startsWith("data:") || clean.startsWith("blob:")) {
+          dataSrc = clean;
+        } else if (/^https?:\/\//i.test(clean)) {
+          const fetched = await this.nativeFetchImage(clean);
+          if (!fetched || !fetched.ok || !fetched.dataUrl) {
+            throw new Error("Не удалось скачать изображение по ссылке");
+          }
+          dataSrc = fetched.dataUrl;
+        } else {
+          throw new Error("Некорректный формат изображения");
+        }
+      } else if (srcOrFile && typeof srcOrFile.size === "number") {
+        dataSrc = await new Promise((resolve, reject) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(fr.result);
+          fr.onerror = () => reject(new Error("Ошибка чтения файла"));
+          fr.readAsDataURL(srcOrFile);
+        });
+      } else {
+        throw new Error("Файл или ссылка не выбраны");
+      }
+
+      return await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error("Не удалось декодировать изображение"));
+        img.src = dataSrc;
+      });
+    }
+
+    _drawSquareCanvas(img, size) {
+      const c = document.createElement("canvas");
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext("2d");
+      const iw = img.naturalWidth || img.width || size;
+      const ih = img.naturalHeight || img.height || size;
+      const side = Math.min(iw, ih);
+      const sx = Math.floor((iw - side) / 2);
+      const sy = Math.floor((ih - side) / 2);
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+      return c;
+    }
+
+    async prepareAvatarDataUrl(srcOrFile, maxSize = 96, maxDataLen = 3500) {
+      const img = await this._loadImageElement(srcOrFile);
+      const sizes = [maxSize, Math.min(maxSize, 80), 64];
+      const quals = [0.76, 0.66, 0.56, 0.44, 0.34];
+      for (const sz of sizes) {
+        const canvas = this._drawSquareCanvas(img, sz);
+        for (const q of quals) {
+          const d = canvas.toDataURL("image/jpeg", q);
+          if (d.length <= maxDataLen) return d;
+        }
+      }
+      return this._drawSquareCanvas(img, 56).toDataURL("image/jpeg", 0.32);
+    }
+
+    async prepareSquareBlob(srcOrFile, size = 256) {
+      const img = await this._loadImageElement(srcOrFile);
+      const canvas = this._drawSquareCanvas(img, size);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error("Не удалось сформировать PNG/JPEG"));
+        }, "image/jpeg", 0.9);
+      });
+    }
+
+    async uploadChatAvatar(chatId, blob) {
+      if (!this.apiClient || typeof this.apiClient.uploadChatAvatar !== "function") {
+        throw new Error("uploadChatAvatar unavailable");
+      }
+      const res = await this.apiClient.uploadChatAvatar(chatId, blob);
+      if (typeof this.apiClient.getGroupChatInfo === "function") {
+        try {
+          const info = await this.apiClient.getGroupChatInfo({ chatId });
+          if (info && info.chat_id) this.extraChats.set(chatId, info);
+        } catch {}
+      }
+      return res;
+    }
+
+    async addMemberToChat(chatId, userGuid) {
+      if (!this.apiClient) throw new Error("apiClient unavailable");
+      const st = this.getState();
+      const chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      return this.apiClient.changeChatMembers({
+        chat_id: chatId,
+        version: (chat && chat.version) || 1,
+        users: { add: [{ guid: userGuid, role: 2 }], remove: [] }
+      });
+    }
+
+    async kickMemberFromChat(chatId, userGuid) {
+      if (!this.apiClient) throw new Error("apiClient unavailable");
+      const st = this.getState();
+      let chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      if (typeof this.apiClient.getGroupChatInfo === "function") {
+        try {
+          const fresh = await this.apiClient.getGroupChatInfo({ chatId });
+          if (fresh && fresh.chat_id) {
+            this.extraChats.set(chatId, fresh);
+            chat = fresh;
+          }
+        } catch {}
+      }
+      const res = await this.apiClient.changeChatMembers({
+        chat_id: chatId,
+        version: (chat && chat.version) || 1,
+        users: { add: [], remove: [userGuid] }
+      });
+      if (res && res.chat && res.chat.chat_id) {
+        this.extraChats.set(chatId, res.chat);
+      }
+      const errs = (res && Array.isArray(res.errors)) ? res.errors : [];
+      return { ok: errs.length === 0, errors: errs, raw: res };
+    }
+
+    async leaveChannel(chatId) {
+      if (!this.apiClient) throw new Error("apiClient unavailable");
+      const st = this.getState();
+      const chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      this.extraChats.delete(chatId);
+      return this.apiClient.leaveChat(chatId, (chat && chat.version) || 1);
+    }
+
+    async createRoomConference(chatId) {
+      if (this.cloudApi && typeof this.cloudApi.createConference === "function") {
+        try {
+          const info = await this.cloudApi.createConference({}, true, TELEMOST_APP_VERSION);
+          if (info && info.meetingId) {
+            return { url: info.meetingId, roomId: info.roomId || null };
+          }
+        } catch (err) {
+          console.warn("[TeleCord] cloudApi.createConference failed, trying fallback:", err);
+        }
+      }
+      if (this.apiClient && typeof this.apiClient.createMeeting === "function") {
+        const info = await this.apiClient.createMeeting({
+          chatId,
+          supportedFeatures: ["goloom"]
+        });
+        if (info && info.meetingId) {
+          return { url: info.meetingId, roomId: info.roomId || null };
+        }
+      }
+      throw new Error("Не удалось создать комнату Telemost");
+    }
+
+    hookQtBridge() {
+      if (this._bridgeHooked) return;
+      if (!window.bridge || !window.bridge.onMessageIncoming) return;
+      this._bridgeHooked = true;
+      try {
+        window.bridge.onMessageIncoming.connect((raw) => {
+          try {
+            const msg = typeof raw === "string" ? JSON.parse(raw) : raw;
+            if (!msg || msg.type !== "request" || !msg.data) return;
+            const { method, payload } = msg.data;
+            if (method === "handleMeetingConnect") {
+              this.callState.inCall = true;
+              this.callState.meetingUrl = (payload && payload.meetingId) || this.callState.meetingUrl;
+            } else if (method === "handleMeetingDisconnect") {
+              this.callState.inCall = false;
+              this.callState.meetingUrl = null;
+              this.callState.participantsCount = 0;
+            } else if (method === "handleMute" && payload) {
+              if (payload.type === "audio") this.callState.audioMuted = !!payload.value;
+              if (payload.type === "video") this.callState.videoMuted = !!payload.value;
+            } else if (method === "handleMeetingParticipantsCountChanged" && payload) {
+              this.callState.participantsCount = payload.count || 0;
+            }
+            for (const fn of this.bridgeListeners) {
+              try { fn(method, payload, this.callState); } catch {}
+            }
+          } catch {}
+        });
+      } catch (e) {
+        console.warn("[TeleCord] Qt bridge hook warning:", e);
+      }
+    }
+
+    onBridgeEvent(fn) {
+      this.bridgeListeners.add(fn);
+      return () => this.bridgeListeners.delete(fn);
+    }
+
+    sendQtBridge(method, payload = {}) {
+      return new Promise((resolve, reject) => {
+        if (!window.bridge || typeof window.bridge.sendMessage !== "function") {
+          return reject(new Error("QtWebChannel bridge unavailable"));
+        }
+        const id = "tc-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+        let done = false;
+        const timer = setTimeout(() => {
+          if (!done) {
+            done = true;
+            try { window.bridge.onMessageIncoming.disconnect(handler); } catch {}
+            resolve({ timeout: true });
+          }
+        }, 4000);
+        const handler = (raw) => {
+          try {
+            const msg = typeof raw === "string" ? JSON.parse(raw) : raw;
+            if (msg && msg.id === id) {
+              done = true;
+              clearTimeout(timer);
+              try { window.bridge.onMessageIncoming.disconnect(handler); } catch {}
+              resolve(msg.data || msg);
+            }
+          } catch {}
+        };
+        try {
+          window.bridge.onMessageIncoming.connect(handler);
+          window.bridge.sendMessage({ id, type: "request", data: { method, payload } });
+        } catch (err) {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    }
+
+    async joinTelemostRoom(meetingUrl, opts = {}) {
+      this.callState.meetingUrl = meetingUrl;
+      return this.sendQtBridge("joinMeeting", {
+        meetingId: meetingUrl,
+        mic: opts.mic !== undefined ? !!opts.mic : true,
+        camera: opts.camera !== undefined ? !!opts.camera : false,
+        autoJoin: true,
+        isOneOnOne: false,
+        canAddMembers: true,
+        addMemberOnStart: false,
+        showCopyLinkButton: true
+      });
+    }
+
+    focusMeeting() {
+      return this.sendQtBridge("focusMeeting", {});
+    }
+
+    nativeCall(path, method = "GET", body = null, timeoutMs = 3000) {
+      if (typeof window.__tcNativeSend !== "function") {
+        return Promise.resolve(null);
+      }
+      if (!this._nativePending) {
+        this._nativePending = new Map();
+        window.__tcNativeRecv = (reqId, res) => {
+          const entry = this._nativePending.get(reqId);
+          if (entry) {
+            clearTimeout(entry.timer);
+            this._nativePending.delete(reqId);
+            entry.resolve(res);
+          }
+        };
+      }
+      const reqId = "nr-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this._nativePending.delete(reqId);
+          resolve(null);
+        }, timeoutMs);
+        this._nativePending.set(reqId, { resolve, timer });
+        try {
+          window.__tcNativeSend(JSON.stringify({ reqId, method, path, body: body || {} }));
+        } catch {
+          clearTimeout(timer);
+          this._nativePending.delete(reqId);
+          resolve(null);
+        }
+      });
+    }
+
+    nativeStatus() { return this.nativeCall("/api/status", "GET"); }
+    nativeSetDeafen(deafened) { return this.nativeCall("/api/deafen", "POST", { deafened: !!deafened }); }
+    nativeCallAction(action) { return this.nativeCall("/api/call/action", "POST", { action }); }
+    nativeDock(dockCfg) { return this.nativeCall("/api/call/dock", "POST", dockCfg); }
+    nativeSetHotkeys(bindings) { return this.nativeCall("/api/hotkeys", "POST", { bindings }); }
+    nativeSetHotkeysPayload(payload) { return this.nativeCall("/api/hotkeys", "POST", payload); }
+    nativeOverlayConfig(cfg) { return this.nativeCall("/api/overlay/config", "POST", cfg); }
+    nativeOverlayState(state) { return this.nativeCall("/api/overlay/state", "POST", state); }
+    nativeOverlayStatus() { return this.nativeCall("/api/overlay/status", "GET"); }
+    nativeSetPerfBoost(enabled) { return this.nativeCall("/api/perf", "POST", { enabled: !!enabled }); }
+    nativeListWindows() { return this.nativeCall("/api/windows/list", "GET"); }
+    nativeStreamPreview(cfg) { return this.nativeCall("/api/preview/set", "POST", cfg); }
+    nativeHdSources() { return this.nativeCall("/api/hdstream/sources", "GET", null, 8000); }
+    nativeHdStreamStart(payload) { return this.nativeCall("/api/hdstream/start", "POST", payload, 6000); }
+    nativeHdStreamStop() { return this.nativeCall("/api/hdstream/stop", "POST", {}, 4000); }
+    nativeHdKeyframe() { return this.nativeCall("/api/hdstream/keyframe", "POST", {}); }
+    nativeHdStreamDock(cfg) { return this.nativeCall("/api/hdstream/dock", "POST", cfg); }
+    nativeHdStreamStatus() { return this.nativeCall("/api/hdstream/status", "GET"); }
+    nativeAudioDevices() { return this.nativeCall("/api/audio/devices", "GET"); }
+    nativeSetMicVolume(deviceId, volume) { return this.nativeCall("/api/audio/set-mic-volume", "POST", { deviceId: deviceId || "", volume: Math.round(volume) }); }
+    nativeSetAppVolume(volume) { return this.nativeCall("/api/audio/set-app-volume", "POST", { volume: Math.round(volume) }); }
+    nativeSetDefaultAudioDevice(deviceId) { return this.nativeCall("/api/audio/set-default-device", "POST", { deviceId }); }
+    nativeFetchImage(url) { return this.nativeCall("/api/fetch-image", "POST", { url }, 8000); }
+    nativeAuthReady() { return this.nativeCall("/api/auth/ready", "POST", {}); }
+    async nativeClipboardGet() {
+      const res = await this.nativeCall("/api/clipboard/get", "GET");
+      if (res && res.ok && typeof res.text === "string") return res.text;
+      try {
+        if (navigator.clipboard && navigator.clipboard.readText) {
+          return await navigator.clipboard.readText();
+        }
+      } catch {}
+      return "";
+    }
+    nativeUpdaterCheck() { return this.nativeCall("/api/updater/check", "GET", null, 12000); }
+    nativeUpdaterInstall(downloadUrl) { return this.nativeCall("/api/updater/install", "POST", { downloadUrl }, 6000); }
+    nativeUpdaterProgress() { return this.nativeCall("/api/updater/progress", "GET", null, 3000); }
+    nativeQuit() { return this.nativeCall("/api/app/quit", "POST", {}); }
+  }
+
+  NS.Api = new YandexApi();
+})();

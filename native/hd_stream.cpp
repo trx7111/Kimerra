@@ -1,0 +1,1407 @@
+#include "hd_stream.h"
+#include "json_util.h"
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <codecapi.h>
+#include <strmif.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <dwmapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <winhttp.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+
+namespace tc {
+
+namespace {
+
+std::string base64EncodeBytes(const uint8_t* data, size_t len) {
+    static const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    int val = 0;
+    int valb = -6;
+    for (size_t i = 0; i < len; ++i) {
+        val = (val << 8) + data[i];
+        valb += 8;
+        while (valb >= 0) {
+            out.push_back(kB64[(val >> valb) & 0x3f]);
+            valb -= 6;
+        }
+    }
+    if (valb > -6) out.push_back(kB64[((val << 8) >> (valb + 8)) & 0x3f]);
+    while (out.size() % 4) out.push_back('=');
+    return out;
+}
+
+std::string base64Encode(const std::string& in) {
+    return base64EncodeBytes(reinterpret_cast<const uint8_t*>(in.data()), in.size());
+}
+
+int getEncoderClsid(const WCHAR* mime, CLSID* pClsid) {
+    UINT num = 0, size = 0;
+    Gdiplus::GetImageEncodersSize(&num, &size);
+    if (size == 0) return -1;
+    std::vector<uint8_t> buf(size);
+    auto* info = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+    Gdiplus::GetImageEncoders(num, size, info);
+    for (UINT j = 0; j < num; ++j) {
+        if (wcscmp(info[j].MimeType, mime) == 0) {
+            *pClsid = info[j].Clsid;
+            return static_cast<int>(j);
+        }
+    }
+    return -1;
+}
+
+std::string encodeHBitmapToJpegDataUrl(HBITMAP hBmp) {
+    if (!hBmp) return {};
+    Gdiplus::Bitmap bmp(hBmp, nullptr);
+    CLSID jpgClsid{};
+    if (getEncoderClsid(L"image/jpeg", &jpgClsid) < 0) return {};
+
+    IStream* istm = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &istm)) || !istm) return {};
+
+    Gdiplus::EncoderParameters ep{};
+    ep.Count = 1;
+    ep.Parameter[0].Guid = Gdiplus::EncoderQuality;
+    ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+    ep.Parameter[0].NumberOfValues = 1;
+    ULONG quality = 58;
+    ep.Parameter[0].Value = &quality;
+
+    std::string dataUrl;
+    if (bmp.Save(istm, &jpgClsid, &ep) == Gdiplus::Ok) {
+        STATSTG st{};
+        if (SUCCEEDED(istm->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 && st.cbSize.QuadPart < 256 * 1024) {
+            HGLOBAL hMem = nullptr;
+            if (SUCCEEDED(GetHGlobalFromStream(istm, &hMem)) && hMem) {
+                void* p = GlobalLock(hMem);
+                if (p) {
+                    dataUrl = "data:image/jpeg;base64," +
+                              base64EncodeBytes(static_cast<const uint8_t*>(p), static_cast<size_t>(st.cbSize.QuadPart));
+                    GlobalUnlock(hMem);
+                }
+            }
+        }
+    }
+    istm->Release();
+    return dataUrl;
+}
+
+struct MonEntry {
+    HMONITOR hMon = nullptr;
+    RECT rc{};
+    bool primary = false;
+    int idx = 0;
+};
+
+BOOL CALLBACK enumMonProc(HMONITOR hMon, HDC, LPRECT, LPARAM lp) {
+    auto* list = reinterpret_cast<std::vector<MonEntry>*>(lp);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hMon, &mi)) {
+        MonEntry e;
+        e.hMon = hMon;
+        e.rc = mi.rcMonitor;
+        e.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        e.idx = static_cast<int>(list->size());
+        list->push_back(e);
+    }
+    return TRUE;
+}
+
+struct WinEnumList {
+    DWORD excludePid1 = 0;
+    DWORD excludePid2 = 0;
+    std::vector<HWND> hwnds;
+};
+
+BOOL CALLBACK enumSrcWinProc(HWND h, LPARAM lp) {
+    auto* ctx = reinterpret_cast<WinEnumList*>(lp);
+    if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+    if (GetWindow(h, GW_OWNER) != nullptr) return TRUE;
+
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) != 0) return TRUE;
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return TRUE;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == ctx->excludePid1 || pid == ctx->excludePid2) return TRUE;
+
+    RECT rc{};
+    if (!GetWindowRect(h, &rc)) return TRUE;
+    if ((rc.right - rc.left) < 160 || (rc.bottom - rc.top) < 120) return TRUE;
+
+    wchar_t title[256]{};
+    if (GetWindowTextW(h, title, 255) <= 0) return TRUE;
+    ctx->hwnds.push_back(h);
+    return TRUE;
+}
+
+std::string captureMonitorThumb(const RECT& rc) {
+    int sw = rc.right - rc.left;
+    int sh = rc.bottom - rc.top;
+    if (sw <= 0 || sh <= 0) return {};
+    int tw = 192;
+    int th = std::max(64, (sh * tw) / sw);
+
+    HDC scr = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(scr);
+    HBITMAP bmp = CreateCompatibleBitmap(scr, tw, th);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    SetStretchBltMode(mem, HALFTONE);
+    SetBrushOrgEx(mem, 0, 0, nullptr);
+    StretchBlt(mem, 0, 0, tw, th, scr, rc.left, rc.top, sw, sh, SRCCOPY | CAPTUREBLT);
+    SelectObject(mem, old);
+    std::string out = encodeHBitmapToJpegDataUrl(bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, scr);
+    return out;
+}
+
+std::string captureWindowThumb(HWND h) {
+    RECT rc{};
+    if (!GetWindowRect(h, &rc)) return {};
+    int sw = rc.right - rc.left;
+    int sh = rc.bottom - rc.top;
+    if (sw <= 0 || sh <= 0) return {};
+
+    HDC scr = GetDC(nullptr);
+    HDC fullDc = CreateCompatibleDC(scr);
+    HBITMAP fullBmp = CreateCompatibleBitmap(scr, sw, sh);
+    HGDIOBJ oldFull = SelectObject(fullDc, fullBmp);
+    BOOL printed = PrintWindow(h, fullDc, PW_RENDERFULLCONTENT);
+    if (!printed) printed = PrintWindow(h, fullDc, 0);
+    if (!printed) {
+        BitBlt(fullDc, 0, 0, sw, sh, scr, rc.left, rc.top, SRCCOPY);
+    }
+
+    int tw = 192;
+    int th = std::max(64, (sh * tw) / sw);
+    HDC thumbDc = CreateCompatibleDC(scr);
+    HBITMAP thumbBmp = CreateCompatibleBitmap(scr, tw, th);
+    HGDIOBJ oldThumb = SelectObject(thumbDc, thumbBmp);
+    SetStretchBltMode(thumbDc, HALFTONE);
+    SetBrushOrgEx(thumbDc, 0, 0, nullptr);
+    StretchBlt(thumbDc, 0, 0, tw, th, fullDc, 0, 0, sw, sh, SRCCOPY);
+
+    SelectObject(thumbDc, oldThumb);
+    SelectObject(fullDc, oldFull);
+    std::string out = encodeHBitmapToJpegDataUrl(thumbBmp);
+    DeleteObject(thumbBmp);
+    DeleteDC(thumbDc);
+    DeleteObject(fullBmp);
+    DeleteDC(fullDc);
+    ReleaseDC(nullptr, scr);
+    return out;
+}
+
+void compositeCursorBgra(uint8_t* bgra, int w, int h, int originX, int originY) {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || !ci.hCursor) return;
+
+    ICONINFO ii{};
+    if (!GetIconInfo(ci.hCursor, &ii)) return;
+
+    int cx = ci.ptScreenPos.x - originX - static_cast<int>(ii.xHotspot);
+    int cy = ci.ptScreenPos.y - originY - static_cast<int>(ii.yHotspot);
+    int cw = 32, ch = 32;
+    BITMAP bm{};
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+        cw = std::min(64, std::max(1, static_cast<int>(bm.bmWidth)));
+        ch = std::min(64, std::max(1, static_cast<int>(bm.bmHeight)));
+    } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+        cw = std::min(64, std::max(1, static_cast<int>(bm.bmWidth)));
+        ch = std::min(64, std::max(1, static_cast<int>(bm.bmHeight / 2)));
+    }
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+
+    if (cx + cw <= 0 || cy + ch <= 0 || cx >= w || cy >= h) return;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = cw;
+    bmi.bmiHeader.biHeight = -ch;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pBlack = nullptr;
+    void* pWhite = nullptr;
+    HDC scr = GetDC(nullptr);
+    HDC dcB = CreateCompatibleDC(scr);
+    HDC dcW = CreateCompatibleDC(scr);
+    HBITMAP bmpB = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &pBlack, nullptr, 0);
+    HBITMAP bmpW = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &pWhite, nullptr, 0);
+    if (bmpB && bmpW && pBlack && pWhite) {
+        HGDIOBJ ob = SelectObject(dcB, bmpB);
+        HGDIOBJ ow = SelectObject(dcW, bmpW);
+        RECT rc{0, 0, cw, ch};
+        FillRect(dcB, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        FillRect(dcW, &rc, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        DrawIconEx(dcB, 0, 0, ci.hCursor, cw, ch, 0, nullptr, DI_NORMAL);
+        DrawIconEx(dcW, 0, 0, ci.hCursor, cw, ch, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+
+        const auto* pb = static_cast<const uint8_t*>(pBlack);
+        const auto* pw = static_cast<const uint8_t*>(pWhite);
+        for (int y = 0; y < ch; ++y) {
+            int dy = cy + y;
+            if (dy < 0 || dy >= h) continue;
+            for (int x = 0; x < cw; ++x) {
+                int dx = cx + x;
+                if (dx < 0 || dx >= w) continue;
+                int si = (y * cw + x) * 4;
+                int di = (dy * w + dx) * 4;
+                // Alpha recovery from black vs white background rendering
+                int db = pw[si + 0] - pb[si + 0];
+                int dg = pw[si + 1] - pb[si + 1];
+                int dr = pw[si + 2] - pb[si + 2];
+                int bgCov = (db + dg + dr) / 3; // 255 = fully transparent, 0 = opaque
+                int a = std::clamp(255 - bgCov, 0, 255);
+                if (a == 0) continue;
+                if (a >= 250) {
+                    bgra[di + 0] = pb[si + 0];
+                    bgra[di + 1] = pb[si + 1];
+                    bgra[di + 2] = pb[si + 2];
+                } else {
+                    int inv = 255 - a;
+                    bgra[di + 0] = static_cast<uint8_t>((pb[si + 0] * 255 + bgra[di + 0] * inv) / 255);
+                    bgra[di + 1] = static_cast<uint8_t>((pb[si + 1] * 255 + bgra[di + 1] * inv) / 255);
+                    bgra[di + 2] = static_cast<uint8_t>((pb[si + 2] * 255 + bgra[di + 2] * inv) / 255);
+                }
+            }
+        }
+        SelectObject(dcB, ob);
+        SelectObject(dcW, ow);
+    }
+    if (bmpB) DeleteObject(bmpB);
+    if (bmpW) DeleteObject(bmpW);
+    DeleteDC(dcB);
+    DeleteDC(dcW);
+    ReleaseDC(nullptr, scr);
+}
+
+void scaleBgraToNv12(const uint8_t* src, int sw, int sh, int srcStride, uint8_t* nv12, int dw, int dh) {
+    uint8_t* yPlane = nv12;
+    uint8_t* uvPlane = nv12 + static_cast<size_t>(dw) * dh;
+    const uint32_t stepX = (static_cast<uint32_t>(sw) << 16) / static_cast<uint32_t>(dw);
+    const uint32_t stepY = (static_cast<uint32_t>(sh) << 16) / static_cast<uint32_t>(dh);
+
+    uint32_t fy = 0;
+    for (int y = 0; y < dh; ++y, fy += stepY) {
+        int sy = std::min(sh - 1, static_cast<int>(fy >> 16));
+        const uint8_t* row = src + static_cast<size_t>(sy) * srcStride;
+        uint8_t* yRow = yPlane + static_cast<size_t>(y) * dw;
+        uint32_t fx = 0;
+        if ((y & 1) == 0) {
+            uint8_t* uvRow = uvPlane + static_cast<size_t>(y >> 1) * dw;
+            for (int x = 0; x < dw; x += 2) {
+                int sx0 = std::min(sw - 1, static_cast<int>(fx >> 16));
+                fx += stepX;
+                int sx1 = std::min(sw - 1, static_cast<int>(fx >> 16));
+                fx += stepX;
+
+                const uint8_t* p0 = row + sx0 * 4;
+                const uint8_t* p1 = row + sx1 * 4;
+
+                int b0 = p0[0], g0 = p0[1], r0 = p0[2];
+                int b1 = p1[0], g1 = p1[1], r1 = p1[2];
+
+                yRow[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
+                yRow[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+
+                int rAvg = (r0 + r1) >> 1;
+                int gAvg = (g0 + g1) >> 1;
+                int bAvg = (b0 + b1) >> 1;
+                uvRow[x]     = static_cast<uint8_t>(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128);
+                uvRow[x + 1] = static_cast<uint8_t>(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128);
+            }
+        } else {
+            for (int x = 0; x < dw; ++x, fx += stepX) {
+                int sx = std::min(sw - 1, static_cast<int>(fx >> 16));
+                const uint8_t* p = row + sx * 4;
+                yRow[x] = static_cast<uint8_t>(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
+            }
+        }
+    }
+}
+
+void computeOutputDims(int sw, int sh, int reqW, int reqH, int& outW, int& outH) {
+    if (sw <= 0 || sh <= 0) {
+        outW = 1280;
+        outH = 720;
+        return;
+    }
+    if (reqW <= 0 || reqH <= 0) {
+        outW = std::min(2560, sw);
+        outH = std::min(1440, sh);
+        if (sw > outW || sh > outH) {
+            double sc = std::min(static_cast<double>(outW) / sw, static_cast<double>(outH) / sh);
+            outW = static_cast<int>(std::floor(sw * sc));
+            outH = static_cast<int>(std::floor(sh * sc));
+        }
+    } else {
+        double sc = std::min(static_cast<double>(reqW) / sw, static_cast<double>(reqH) / sh);
+        if (sc > 1.0) sc = 1.0; // don't upscale needlessly above native res
+        outW = static_cast<int>(std::floor(sw * sc));
+        outH = static_cast<int>(std::floor(sh * sc));
+    }
+    outW = std::max(64, outW & ~1);
+    outH = std::max(64, outH & ~1);
+}
+
+struct AnnexBInfo {
+    bool isKey = false;
+    std::vector<uint8_t> spsPps;
+};
+
+AnnexBInfo inspectAnnexB(const uint8_t* data, size_t len) {
+    AnnexBInfo info{};
+    size_t i = 0;
+    std::vector<size_t> starts;
+    std::vector<size_t> scLens;
+    while (i + 3 < len) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            starts.push_back(i);
+            scLens.push_back(3);
+            i += 3;
+        } else if (i + 4 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+            starts.push_back(i);
+            scLens.push_back(4);
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    for (size_t k = 0; k < starts.size(); ++k) {
+        size_t nalStart = starts[k] + scLens[k];
+        if (nalStart >= len) continue;
+        size_t nalEnd = (k + 1 < starts.size()) ? starts[k + 1] : len;
+        uint8_t ntype = data[nalStart] & 0x1F;
+        if (ntype == 5) info.isKey = true;
+        if (ntype == 7 || ntype == 8) {
+            info.spsPps.insert(info.spsPps.end(), data + starts[k], data + nalEnd);
+        }
+    }
+    return info;
+}
+
+class DxgiDup {
+public:
+    ~DxgiDup() { release(); }
+
+    bool init(HMONITOR targetMon) {
+        release();
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+            return false;
+        }
+
+        IDXGIAdapter1* chosenAdapter = nullptr;
+        IDXGIOutput* chosenOutput = nullptr;
+        for (UINT aIdx = 0;; ++aIdx) {
+            IDXGIAdapter1* ad = nullptr;
+            if (factory->EnumAdapters1(aIdx, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            for (UINT oIdx = 0;; ++oIdx) {
+                IDXGIOutput* out = nullptr;
+                if (ad->EnumOutputs(oIdx, &out) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                if (SUCCEEDED(out->GetDesc(&od))) {
+                    if (!chosenOutput) {
+                        chosenAdapter = ad;
+                        chosenAdapter->AddRef();
+                        chosenOutput = out;
+                    } else if (targetMon && od.Monitor == targetMon) {
+                        if (chosenAdapter) chosenAdapter->Release();
+                        if (chosenOutput) chosenOutput->Release();
+                        chosenAdapter = ad;
+                        chosenAdapter->AddRef();
+                        chosenOutput = out;
+                        break;
+                    } else {
+                        out->Release();
+                    }
+                } else {
+                    out->Release();
+                }
+            }
+            ad->Release();
+            if (chosenOutput && targetMon) {
+                DXGI_OUTPUT_DESC cd{};
+                if (SUCCEEDED(chosenOutput->GetDesc(&cd)) && cd.Monitor == targetMon) break;
+            }
+        }
+        factory->Release();
+
+        if (!chosenAdapter || !chosenOutput) {
+            if (chosenAdapter) chosenAdapter->Release();
+            if (chosenOutput) chosenOutput->Release();
+            release();
+            return false;
+        }
+
+        D3D_FEATURE_LEVEL fl{};
+        HRESULT hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &dev_, &fl, &ctx_);
+        chosenAdapter->Release();
+        if (FAILED(hr) || !dev_ || !ctx_) {
+            chosenOutput->Release();
+            release();
+            return false;
+        }
+
+        IDXGIOutput1* out1 = nullptr;
+        hr = chosenOutput->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&out1));
+        DXGI_OUTPUT_DESC od{};
+        chosenOutput->GetDesc(&od);
+        chosenOutput->Release();
+        if (FAILED(hr) || !out1) {
+            release();
+            return false;
+        }
+
+        hr = out1->DuplicateOutput(dev_, &dup_);
+        out1->Release();
+        if (FAILED(hr) || !dup_) {
+            release();
+            return false;
+        }
+
+        DXGI_OUTDUPL_DESC dd{};
+        dup_->GetDesc(&dd);
+        width_ = static_cast<int>(dd.ModeDesc.Width);
+        height_ = static_cast<int>(dd.ModeDesc.Height);
+        if (width_ <= 0 || height_ <= 0) {
+            width_ = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
+            height_ = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+        }
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(width_);
+        td.Height = static_cast<UINT>(height_);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &staging_)) || !staging_) {
+            release();
+            return false;
+        }
+        frameBuf_.resize(static_cast<size_t>(width_) * height_ * 4);
+        return true;
+    }
+
+    // Returns: 1 = new frame, 0 = timeout (reuse frameBuf_), -1 = lost/error
+    int acquire(std::vector<uint8_t>& outBgra) {
+        if (!dup_ || !staging_) return -1;
+        DXGI_OUTDUPL_FRAME_INFO fi{};
+        IDXGIResource* res = nullptr;
+        HRESULT hr = dup_->AcquireNextFrame(12, &fi, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            if (!hasFirst_) return 0;
+            outBgra = frameBuf_;
+            return 0;
+        }
+        if (FAILED(hr)) {
+            if (res) res->Release();
+            return -1;
+        }
+        ID3D11Texture2D* tex = nullptr;
+        if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+            ctx_->CopyResource(staging_, tex);
+            tex->Release();
+        }
+        if (res) res->Release();
+        dup_->ReleaseFrame();
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(ctx_->Map(staging_, 0, D3D11_MAP_READ, 0, &mapped))) {
+            size_t rowBytes = static_cast<size_t>(width_) * 4;
+            const auto* src = static_cast<const uint8_t*>(mapped.pData);
+            for (int y = 0; y < height_; ++y) {
+                std::memcpy(frameBuf_.data() + static_cast<size_t>(y) * rowBytes,
+                            src + static_cast<size_t>(y) * mapped.RowPitch,
+                            rowBytes);
+            }
+            ctx_->Unmap(staging_, 0);
+            hasFirst_ = true;
+            outBgra = frameBuf_;
+            return 1;
+        }
+        return -1;
+    }
+
+    void release() {
+        if (staging_) { staging_->Release(); staging_ = nullptr; }
+        if (dup_) { dup_->Release(); dup_ = nullptr; }
+        if (ctx_) { ctx_->Release(); ctx_ = nullptr; }
+        if (dev_) { dev_->Release(); dev_ = nullptr; }
+        width_ = height_ = 0;
+        hasFirst_ = false;
+        frameBuf_.clear();
+    }
+
+    int width() const { return width_; }
+    int height() const { return height_; }
+    bool ok() const { return dup_ != nullptr; }
+
+private:
+    ID3D11Device* dev_ = nullptr;
+    ID3D11DeviceContext* ctx_ = nullptr;
+    IDXGIOutputDuplication* dup_ = nullptr;
+    ID3D11Texture2D* staging_ = nullptr;
+    int width_ = 0;
+    int height_ = 0;
+    bool hasFirst_ = false;
+    std::vector<uint8_t> frameBuf_;
+};
+
+class MfH264Encoder {
+public:
+    ~MfH264Encoder() { release(); }
+
+    bool init(int w, int h, int fps, int bitrateBps) {
+        release();
+        if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) return false;
+        mfStarted_ = true;
+
+        MFT_REGISTER_TYPE_INFO inInfo{MFMediaType_Video, MFVideoFormat_NV12};
+        MFT_REGISTER_TYPE_INFO outInfo{MFMediaType_Video, MFVideoFormat_H264};
+        IMFActivate** acts = nullptr;
+        UINT32 actCount = 0;
+
+        HRESULT hr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            &inInfo, &outInfo, &acts, &actCount
+        );
+        if (FAILED(hr) || actCount == 0) {
+            release();
+            return false;
+        }
+
+        for (UINT32 i = 0; i < actCount; ++i) {
+            if (!mft_) {
+                acts[i]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&mft_));
+            }
+            acts[i]->Release();
+        }
+        CoTaskMemFree(acts);
+        if (!mft_) {
+            release();
+            return false;
+        }
+
+        ICodecAPI* api = nullptr;
+        if (SUCCEEDED(mft_->QueryInterface(__uuidof(ICodecAPI), reinterpret_cast<void**>(&api))) && api) {
+            VARIANT vTrue{};
+            vTrue.vt = VT_BOOL;
+            vTrue.boolVal = VARIANT_TRUE;
+            api->SetValue(&CODECAPI_AVLowLatencyMode, &vTrue);
+
+            VARIANT vRc{};
+            vRc.vt = VT_UI4;
+            vRc.ulVal = eAVEncCommonRateControlMode_UnconstrainedVBR;
+            api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &vRc);
+
+            VARIANT vBr{};
+            vBr.vt = VT_UI4;
+            vBr.ulVal = static_cast<ULONG>(std::clamp(bitrateBps, 2000000, 45000000));
+            api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &vBr);
+
+            VARIANT vGop{};
+            vGop.vt = VT_UI4;
+            vGop.ulVal = static_cast<ULONG>(std::max(30, fps * 2));
+            api->SetValue(&CODECAPI_AVEncMPVGOPSize, &vGop);
+            codecApi_ = api;
+        }
+
+        IMFMediaType* outType = nullptr;
+        if (FAILED(MFCreateMediaType(&outType)) || !outType) { release(); return false; }
+        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        outType->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::clamp(bitrateBps, 2000000, 45000000)));
+        MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
+        MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+        outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        hr = mft_->SetOutputType(0, outType, 0);
+        outType->Release();
+        if (FAILED(hr)) { release(); return false; }
+
+        IMFMediaType* inType = nullptr;
+        if (FAILED(MFCreateMediaType(&inType)) || !inType) { release(); return false; }
+        inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
+        MFSetAttributeRatio(inType, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+        inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        hr = mft_->SetInputType(0, inType, 0);
+        inType->Release();
+        if (FAILED(hr)) { release(); return false; }
+
+        mft_->GetOutputStreamInfo(0, &outStreamInfo_);
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        w_ = w;
+        h_ = h;
+        fps_ = fps;
+        return true;
+    }
+
+    bool encodeFrame(const uint8_t* nv12, size_t nv12Size, LONGLONG ptsHns, bool forceKey, std::vector<uint8_t>& outAu, bool& outIsKey) {
+        if (!mft_) return false;
+        outAu.clear();
+        outIsKey = false;
+
+        if (forceKey && codecApi_) {
+            VARIANT vForce{};
+            vForce.vt = VT_UI4;
+            vForce.ulVal = 1;
+            codecApi_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &vForce);
+        }
+
+        IMFMediaBuffer* inBuf = nullptr;
+        if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(nv12Size), &inBuf)) || !inBuf) return false;
+        BYTE* dst = nullptr;
+        if (SUCCEEDED(inBuf->Lock(&dst, nullptr, nullptr)) && dst) {
+            std::memcpy(dst, nv12, nv12Size);
+            inBuf->Unlock();
+            inBuf->SetCurrentLength(static_cast<DWORD>(nv12Size));
+        }
+
+        IMFSample* inSample = nullptr;
+        if (FAILED(MFCreateSample(&inSample)) || !inSample) {
+            inBuf->Release();
+            return false;
+        }
+        inSample->AddBuffer(inBuf);
+        inBuf->Release();
+        inSample->SetSampleTime(ptsHns);
+        inSample->SetSampleDuration(10000000LL / std::max(1, fps_));
+
+        HRESULT hr = mft_->ProcessInput(0, inSample, 0);
+        inSample->Release();
+        if (FAILED(hr)) return false;
+
+        bool providesSamples = (outStreamInfo_.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+        while (true) {
+            MFT_OUTPUT_DATA_BUFFER odb{};
+            odb.dwStreamID = 0;
+            IMFSample* allocSample = nullptr;
+            if (!providesSamples) {
+                IMFMediaBuffer* ob = nullptr;
+                DWORD sz = std::max<DWORD>(outStreamInfo_.cbSize, 1024 * 1024);
+                if (SUCCEEDED(MFCreateSample(&allocSample)) && SUCCEEDED(MFCreateMemoryBuffer(sz, &ob))) {
+                    allocSample->AddBuffer(ob);
+                    ob->Release();
+                } else {
+                    if (allocSample) allocSample->Release();
+                    break;
+                }
+                odb.pSample = allocSample;
+            }
+            DWORD status = 0;
+            hr = mft_->ProcessOutput(0, 1, &odb, &status);
+            if (odb.pEvents) odb.pEvents->Release();
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (allocSample) allocSample->Release();
+                break;
+            }
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (allocSample) allocSample->Release();
+                IMFMediaType* nt = nullptr;
+                if (SUCCEEDED(mft_->GetOutputAvailableType(0, 0, &nt)) && nt) {
+                    mft_->SetOutputType(0, nt, 0);
+                    nt->Release();
+                    mft_->GetOutputStreamInfo(0, &outStreamInfo_);
+                }
+                continue;
+            }
+            if (SUCCEEDED(hr) && odb.pSample) {
+                IMFMediaBuffer* contiguous = nullptr;
+                if (SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&contiguous)) && contiguous) {
+                    BYTE* p = nullptr;
+                    DWORD len = 0;
+                    if (SUCCEEDED(contiguous->Lock(&p, nullptr, &len)) && p && len > 0) {
+                        outAu.insert(outAu.end(), p, p + len);
+                        contiguous->Unlock();
+                    }
+                    contiguous->Release();
+                }
+                odb.pSample->Release();
+            } else {
+                if (allocSample) allocSample->Release();
+                break;
+            }
+        }
+
+        if (outAu.empty()) return false;
+        auto info = inspectAnnexB(outAu.data(), outAu.size());
+        if (!info.spsPps.empty()) {
+            cachedSpsPps_ = std::move(info.spsPps);
+        }
+        outIsKey = info.isKey;
+        if (outIsKey && info.spsPps.empty() && !cachedSpsPps_.empty()) {
+            std::vector<uint8_t> combined;
+            combined.reserve(cachedSpsPps_.size() + outAu.size());
+            combined.insert(combined.end(), cachedSpsPps_.begin(), cachedSpsPps_.end());
+            combined.insert(combined.end(), outAu.begin(), outAu.end());
+            outAu = std::move(combined);
+        }
+        return true;
+    }
+
+    void release() {
+        if (codecApi_) { codecApi_->Release(); codecApi_ = nullptr; }
+        if (mft_) {
+            mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            mft_->Release();
+            mft_ = nullptr;
+        }
+        if (mfStarted_) { MFShutdown(); mfStarted_ = false; }
+        cachedSpsPps_.clear();
+    }
+
+private:
+    bool mfStarted_ = false;
+    IMFTransform* mft_ = nullptr;
+    ICodecAPI* codecApi_ = nullptr;
+    MFT_OUTPUT_STREAM_INFO outStreamInfo_{};
+    std::vector<uint8_t> cachedSpsPps_;
+    int w_ = 0, h_ = 0, fps_ = 60;
+};
+
+} // namespace
+
+HdStreamManager::~HdStreamManager() {
+    stop();
+}
+
+void HdStreamManager::start(HICON) {
+    managerRunning_.store(true);
+}
+
+void HdStreamManager::stop() {
+    managerRunning_.store(false);
+    stopCapture();
+}
+
+std::string HdStreamManager::listSourcesJson(DWORD excludePid) {
+    ULONG_PTR gdiToken = 0;
+    Gdiplus::GdiplusStartupInput gsi;
+    bool gdiOk = (Gdiplus::GdiplusStartup(&gdiToken, &gsi, nullptr) == Gdiplus::Ok);
+
+    std::vector<MonEntry> mons;
+    EnumDisplayMonitors(nullptr, nullptr, &enumMonProc, reinterpret_cast<LPARAM>(&mons));
+
+    WinEnumList wlist;
+    wlist.excludePid1 = excludePid;
+    wlist.excludePid2 = GetCurrentProcessId();
+    EnumWindows(&enumSrcWinProc, reinterpret_cast<LPARAM>(&wlist));
+
+    std::string out = "{\"ok\":true,\"sources\":[";
+    bool first = true;
+
+    for (const auto& m : mons) {
+        if (!first) out.push_back(',');
+        first = false;
+        int w = m.rc.right - m.rc.left;
+        int h = m.rc.bottom - m.rc.top;
+        std::string name = "Экран " + std::to_string(m.idx + 1) + (m.primary ? " (Основной)" : "") +
+                           " • " + std::to_string(w) + "x" + std::to_string(h);
+        std::string thumb = gdiOk ? captureMonitorThumb(m.rc) : "";
+        out += "{\"id\":" + jsonEscape("mon:" + std::to_string(m.idx)) +
+               ",\"kind\":\"monitor\"" +
+               ",\"name\":" + jsonEscape(name) +
+               ",\"width\":" + std::to_string(w) +
+               ",\"height\":" + std::to_string(h) +
+               ",\"primary\":" + (m.primary ? "true" : "false") +
+               ",\"thumb\":" + jsonEscape(thumb) + "}";
+    }
+
+    int winCount = 0;
+    for (HWND hWnd : wlist.hwnds) {
+        if (winCount >= 10) break;
+        wchar_t wTitle[256]{};
+        GetWindowTextW(hWnd, wTitle, 255);
+        std::string title = wideToUtf8(wTitle);
+        if (title.empty()) continue;
+
+        RECT rc{};
+        GetWindowRect(hWnd, &rc);
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        std::string thumb = gdiOk ? captureWindowThumb(hWnd) : "";
+        if (thumb.empty()) continue;
+
+        if (!first) out.push_back(',');
+        first = false;
+        ++winCount;
+        unsigned long long hv = reinterpret_cast<unsigned long long>(hWnd);
+        out += "{\"id\":" + jsonEscape("win:" + std::to_string(hv)) +
+               ",\"kind\":\"window\"" +
+               ",\"name\":" + jsonEscape(title) +
+               ",\"width\":" + std::to_string(w) +
+               ",\"height\":" + std::to_string(h) +
+               ",\"primary\":false" +
+               ",\"thumb\":" + jsonEscape(thumb) + "}";
+    }
+
+    if (gdiOk) Gdiplus::GdiplusShutdown(gdiToken);
+    out += "]}";
+    return out;
+}
+
+bool HdStreamManager::pushJsFast(const std::string& expr) {
+    HINTERNET hWs = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(wsMtx_);
+        hWs = static_cast<HINTERNET>(wsHandle_);
+        if (!hWs) return false;
+        int id = wsCmdId_.fetch_add(1);
+        std::string cdpCmd = "{\"id\":" + std::to_string(id) +
+                             ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" +
+                             jsonEscape(expr) + ",\"awaitPromise\":false}}";
+        DWORD err = WinHttpWebSocketSend(
+            hWs,
+            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+            const_cast<char*>(cdpCmd.data()),
+            static_cast<DWORD>(cdpCmd.size())
+        );
+        return err == ERROR_SUCCESS;
+    }
+}
+
+std::string HdStreamManager::startCapture(const HdCaptureConfig& cfg, int cdpPort, const std::string& wsUrl) {
+    stopCapture();
+    if (cdpPort <= 0 || wsUrl.empty()) {
+        return R"({"ok":false,"error":"cdp_not_ready"})";
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(cfgMtx_);
+        activeCfg_ = cfg;
+        actualW_ = 0;
+        actualH_ = 0;
+        captureMode_.clear();
+    }
+    framesSent_.store(0);
+    audioChunksSent_.store(0);
+    encoderOk_.store(false);
+    keyframeRequested_.store(true);
+    capturing_.store(true);
+
+    videoThread_ = std::thread(&HdStreamManager::videoCaptureLoop, this, cfg, cdpPort, wsUrl);
+    if (cfg.audio) {
+        audioThread_ = std::thread(&HdStreamManager::audioCaptureLoop, this);
+    }
+    return R"({"ok":true,"active":true})";
+}
+
+std::string HdStreamManager::stopCapture() {
+    capturing_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(wsMtx_);
+        if (wsHandle_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsHandle_)); wsHandle_ = nullptr; }
+        if (wsConn_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsConn_)); wsConn_ = nullptr; }
+        if (wsSess_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsSess_)); wsSess_ = nullptr; }
+    }
+    if (audioThread_.joinable()) audioThread_.join();
+    if (videoThread_.joinable()) videoThread_.join();
+    encoderOk_.store(false);
+    return R"({"ok":true,"active":false})";
+}
+
+void HdStreamManager::requestKeyframe() {
+    keyframeRequested_.store(true);
+}
+
+std::string HdStreamManager::getStatusJson() {
+    std::lock_guard<std::mutex> lk(cfgMtx_);
+    return std::string("{\"ok\":true,\"active\":") + (capturing_.load() ? "true" : "false") +
+           ",\"encoderOk\":" + (encoderOk_.load() ? "true" : "false") +
+           ",\"sourceId\":" + jsonEscape(activeCfg_.sourceId) +
+           ",\"captureMode\":" + jsonEscape(captureMode_) +
+           ",\"width\":" + std::to_string(actualW_) +
+           ",\"height\":" + std::to_string(actualH_) +
+           ",\"fps\":" + std::to_string(activeCfg_.fps) +
+           ",\"framesSent\":" + std::to_string(framesSent_.load()) +
+           ",\"audioChunksSent\":" + std::to_string(audioChunksSent_.load()) + "}";
+}
+
+void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::string wsUrl) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    size_t pathPos = wsUrl.find("/devtools/");
+    if (pathPos == std::string::npos) {
+        capturing_.store(false);
+        CoUninitialize();
+        return;
+    }
+    std::wstring wPath = utf8ToWide(wsUrl.substr(pathPos));
+    HINTERNET hSess = WinHttpOpen(L"TeleCord/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    HINTERNET hConn = hSess ? WinHttpConnect(hSess, L"127.0.0.1", static_cast<INTERNET_PORT>(cdpPort), 0) : nullptr;
+    HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", wPath.c_str(), nullptr, nullptr, nullptr, 0) : nullptr;
+    HINTERNET hWs = nullptr;
+    if (hReq &&
+        WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
+        WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
+        WinHttpReceiveResponse(hReq, nullptr)) {
+        hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+    }
+    if (hReq) WinHttpCloseHandle(hReq);
+    if (!hWs) {
+        if (hConn) WinHttpCloseHandle(hConn);
+        if (hSess) WinHttpCloseHandle(hSess);
+        capturing_.store(false);
+        CoUninitialize();
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(wsMtx_);
+        wsSess_ = hSess;
+        wsConn_ = hConn;
+        wsHandle_ = hWs;
+    }
+
+    wsDrainThread_ = std::thread([this, hWs]() {
+        char buf[4096];
+        while (capturing_.load()) {
+            DWORD read = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE btype{};
+            DWORD err = WinHttpWebSocketReceive(hWs, buf, sizeof(buf), &read, &btype);
+            if (err != ERROR_SUCCESS || btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+        }
+    });
+
+    // Resolve monitor or window target
+    bool isWin = (cfg.sourceId.rfind("win:", 0) == 0);
+    HWND targetHwnd = nullptr;
+    HMONITOR targetHMon = nullptr;
+    RECT monRect{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+
+    if (isWin) {
+        unsigned long long hv = 0;
+        try { hv = std::stoull(cfg.sourceId.substr(4)); } catch (...) {}
+        targetHwnd = reinterpret_cast<HWND>(hv);
+        if (!targetHwnd || !IsWindow(targetHwnd)) isWin = false;
+    }
+    if (!isWin) {
+        int wantIdx = 0;
+        if (cfg.sourceId.rfind("mon:", 0) == 0) {
+            try { wantIdx = std::stoi(cfg.sourceId.substr(4)); } catch (...) {}
+        }
+        std::vector<MonEntry> mons;
+        EnumDisplayMonitors(nullptr, nullptr, &enumMonProc, reinterpret_cast<LPARAM>(&mons));
+        if (!mons.empty()) {
+            int i = (wantIdx >= 0 && wantIdx < static_cast<int>(mons.size())) ? wantIdx : 0;
+            targetHMon = mons[i].hMon;
+            monRect = mons[i].rc;
+        }
+    }
+
+    int srcW = monRect.right - monRect.left;
+    int srcH = monRect.bottom - monRect.top;
+    if (isWin && targetHwnd) {
+        RECT wr{};
+        if (GetWindowRect(targetHwnd, &wr)) {
+            srcW = std::max(64, static_cast<int>(wr.right - wr.left));
+            srcH = std::max(64, static_cast<int>(wr.bottom - wr.top));
+        }
+    }
+
+    DxgiDup dxgi;
+    bool useDxgi = false;
+    if (!isWin) {
+        useDxgi = dxgi.init(targetHMon);
+        if (useDxgi && dxgi.width() > 0 && dxgi.height() > 0) {
+            srcW = dxgi.width();
+            srcH = dxgi.height();
+        }
+    }
+
+    int fps = std::clamp(cfg.fps, 15, 60);
+    int outW = 0, outH = 0;
+    computeOutputDims(srcW, srcH, cfg.width, cfg.height, outW, outH);
+    {
+        std::lock_guard<std::mutex> lk(cfgMtx_);
+        actualW_ = outW;
+        actualH_ = outH;
+        captureMode_ = isWin ? "PrintWindow" : (useDxgi ? "DXGI" : "BitBlt");
+    }
+
+    MfH264Encoder enc;
+    // Encode slightly richer locally so Chrome's WebRTC RTCPeerConnection has clean input
+    int mfBitrate = std::max(cfg.bitrateKbps, 12000) * 1000;
+    if (!enc.init(outW, outH, fps, mfBitrate)) {
+        dxgi.release();
+        capturing_.store(false);
+        CoUninitialize();
+        return;
+    }
+    encoderOk_.store(true);
+
+    // GDI scratch buffer for BitBlt / PrintWindow fallback or window capture
+    HDC scrDc = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(scrDc);
+    HBITMAP dibBmp = nullptr;
+    void* dibBits = nullptr;
+    int dibW = 0, dibH = 0;
+    auto ensureDib = [&](int w, int h) -> bool {
+        if (dibBmp && dibW == w && dibH == h && dibBits) return true;
+        if (dibBmp) { DeleteObject(dibBmp); dibBmp = nullptr; }
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        dibBmp = CreateDIBSection(scrDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+        dibW = w;
+        dibH = h;
+        return dibBmp != nullptr && dibBits != nullptr;
+    };
+
+    std::vector<uint8_t> bgraBuf;
+    std::vector<uint8_t> nv12Buf(static_cast<size_t>(outW) * outH * 3 / 2);
+    std::vector<uint8_t> auBuf;
+
+    LARGE_INTEGER freq{}, tStart{}, tNow{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&tStart);
+    const double frameDurUs = 1000000.0 / fps;
+    int64_t frameIdx = 0;
+
+    while (capturing_.load()) {
+        int capW = srcW, capH = srcH;
+        bool gotBgra = false;
+
+        if (isWin) {
+            if (!IsWindow(targetHwnd)) break;
+            RECT wr{};
+            GetWindowRect(targetHwnd, &wr);
+            capW = std::max(64, static_cast<int>(wr.right - wr.left));
+            capH = std::max(64, static_cast<int>(wr.bottom - wr.top));
+            if (ensureDib(capW, capH)) {
+                HGDIOBJ old = SelectObject(memDc, dibBmp);
+                BOOL ok = PrintWindow(targetHwnd, memDc, PW_RENDERFULLCONTENT);
+                if (!ok) ok = PrintWindow(targetHwnd, memDc, 0);
+                if (!ok) BitBlt(memDc, 0, 0, capW, capH, scrDc, wr.left, wr.top, SRCCOPY);
+                GdiFlush();
+                SelectObject(memDc, old);
+                bgraBuf.resize(static_cast<size_t>(capW) * capH * 4);
+                std::memcpy(bgraBuf.data(), dibBits, bgraBuf.size());
+                if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, wr.left, wr.top);
+                gotBgra = true;
+            }
+        } else if (useDxgi) {
+            int ar = dxgi.acquire(bgraBuf);
+            if (ar < 0) {
+                dxgi.release();
+                useDxgi = dxgi.init(targetHMon);
+                {
+                    std::lock_guard<std::mutex> lk(cfgMtx_);
+                    captureMode_ = useDxgi ? "DXGI" : "BitBlt";
+                }
+            } else if (!bgraBuf.empty()) {
+                capW = dxgi.width();
+                capH = dxgi.height();
+                if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, monRect.left, monRect.top);
+                gotBgra = true;
+            }
+        }
+
+        if (!gotBgra && !isWin) {
+            capW = monRect.right - monRect.left;
+            capH = monRect.bottom - monRect.top;
+            if (ensureDib(capW, capH)) {
+                HGDIOBJ old = SelectObject(memDc, dibBmp);
+                BitBlt(memDc, 0, 0, capW, capH, scrDc, monRect.left, monRect.top, SRCCOPY | CAPTUREBLT);
+                GdiFlush();
+                SelectObject(memDc, old);
+                bgraBuf.resize(static_cast<size_t>(capW) * capH * 4);
+                std::memcpy(bgraBuf.data(), dibBits, bgraBuf.size());
+                if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, monRect.left, monRect.top);
+                gotBgra = true;
+            }
+        }
+
+        if (gotBgra && bgraBuf.size() >= static_cast<size_t>(capW) * capH * 4) {
+            scaleBgraToNv12(bgraBuf.data(), capW, capH, capW * 4, nv12Buf.data(), outW, outH);
+            QueryPerformanceCounter(&tNow);
+            int64_t tsUs = ((tNow.QuadPart - tStart.QuadPart) * 1000000LL) / freq.QuadPart;
+            LONGLONG ptsHns = tsUs * 10LL;
+            bool forceKey = keyframeRequested_.exchange(false) || (frameIdx % (fps * 2) == 0);
+            bool isKey = false;
+            if (enc.encodeFrame(nv12Buf.data(), nv12Buf.size(), ptsHns, forceKey, auBuf, isKey)) {
+                std::string b64 = base64EncodeBytes(auBuf.data(), auBuf.size());
+                std::string js = "window.__tcHdOnVideo&&window.__tcHdOnVideo(\"" + b64 + "\"," +
+                                 std::to_string(tsUs) + "," + (isKey ? "true" : "false") + "," +
+                                 std::to_string(outW) + "," + std::to_string(outH) + ")";
+                if (!pushJsFast(js)) break;
+                framesSent_.fetch_add(1);
+            }
+        }
+
+        ++frameIdx;
+        double targetElapsedUs = frameIdx * frameDurUs;
+        QueryPerformanceCounter(&tNow);
+        double actualElapsedUs = ((tNow.QuadPart - tStart.QuadPart) * 1000000.0) / freq.QuadPart;
+        double waitMs = (targetElapsedUs - actualElapsedUs) / 1000.0;
+        if (waitMs > 1.0 && capturing_.load()) {
+            Sleep(static_cast<DWORD>(std::min(waitMs, 40.0)));
+        } else if (actualElapsedUs - targetElapsedUs > frameDurUs * 4.0) {
+            // Re-sync clock if CPU stalled briefly
+            frameIdx = static_cast<int64_t>(actualElapsedUs / frameDurUs);
+        }
+    }
+
+    if (dibBmp) DeleteObject(dibBmp);
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, scrDc);
+    enc.release();
+    dxgi.release();
+    encoderOk_.store(false);
+    capturing_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(wsMtx_);
+        if (wsHandle_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsHandle_)); wsHandle_ = nullptr; }
+        if (wsConn_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsConn_)); wsConn_ = nullptr; }
+        if (wsSess_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsSess_)); wsSess_ = nullptr; }
+    }
+    if (wsDrainThread_.joinable()) wsDrainThread_.join();
+    CoUninitialize();
+}
+
+void HdStreamManager::audioCaptureLoop() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    IMMDeviceEnumerator* en = nullptr;
+    IMMDevice* dev = nullptr;
+    IAudioClient* ac = nullptr;
+    IAudioCaptureClient* cap = nullptr;
+    WAVEFORMATEX* pwfx = nullptr;
+
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) || !en) {
+        CoUninitialize();
+        return;
+    }
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) {
+        en->Release();
+        CoUninitialize();
+        return;
+    }
+    if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) || !ac) {
+        dev->Release();
+        en->Release();
+        CoUninitialize();
+        return;
+    }
+    if (FAILED(ac->GetMixFormat(&pwfx)) || !pwfx) {
+        ac->Release();
+        dev->Release();
+        en->Release();
+        CoUninitialize();
+        return;
+    }
+
+    REFERENCE_TIME dur = 400000; // 40ms buffer
+    if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, dur, 0, pwfx, nullptr)) ||
+        FAILED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cap))) || !cap) {
+        CoTaskMemFree(pwfx);
+        ac->Release();
+        dev->Release();
+        en->Release();
+        CoUninitialize();
+        return;
+    }
+
+    int inRate = static_cast<int>(pwfx->nSamplesPerSec);
+    int inCh = static_cast<int>(pwfx->nChannels);
+    bool isFloat = (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+    if (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && pwfx->cbSize >= 22) {
+        auto* ex = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(pwfx);
+        if (ex->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) isFloat = true;
+    }
+
+    ac->Start();
+
+    std::vector<int16_t> outPcm;
+    outPcm.reserve(960 * 2 * 2);
+    const size_t chunkSamples = 960 * 2; // 20ms @ 48kHz stereo
+
+    LARGE_INTEGER freq{}, tStart{}, tNow{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&tStart);
+
+    while (capturing_.load()) {
+        Sleep(10);
+        UINT32 pktLen = 0;
+        while (capturing_.load() && SUCCEEDED(cap->GetNextPacketSize(&pktLen)) && pktLen > 0) {
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            if (FAILED(cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+
+            bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+            auto readSample = [&](UINT32 f, int c) -> float {
+                if (silent || inCh <= 0) return 0.0f;
+                int ch = std::min(c, inCh - 1);
+                if (isFloat) {
+                    const float* pf = reinterpret_cast<const float*>(data);
+                    return std::clamp(pf[f * inCh + ch], -1.0f, 1.0f);
+                }
+                const int16_t* pi = reinterpret_cast<const int16_t*>(data);
+                return static_cast<float>(pi[f * inCh + ch]) / 32768.0f;
+            };
+
+            if (inRate == 48000) {
+                for (UINT32 f = 0; f < frames; ++f) {
+                    float l = readSample(f, 0);
+                    float r = (inCh > 1) ? readSample(f, 1) : l;
+                    outPcm.push_back(static_cast<int16_t>(l * 32767.0f));
+                    outPcm.push_back(static_cast<int16_t>(r * 32767.0f));
+                }
+            } else if (frames > 0) {
+                uint32_t outFrames = std::max<uint32_t>(1, static_cast<uint32_t>((static_cast<uint64_t>(frames) * 48000ULL) / inRate));
+                for (uint32_t of = 0; of < outFrames; ++of) {
+                    double srcPos = (static_cast<double>(of) * inRate) / 48000.0;
+                    UINT32 f0 = std::min(frames - 1, static_cast<UINT32>(srcPos));
+                    UINT32 f1 = std::min(frames - 1, f0 + 1);
+                    float t = static_cast<float>(srcPos - f0);
+                    float l = readSample(f0, 0) * (1.0f - t) + readSample(f1, 0) * t;
+                    float r = (inCh > 1) ? (readSample(f0, 1) * (1.0f - t) + readSample(f1, 1) * t) : l;
+                    outPcm.push_back(static_cast<int16_t>(l * 32767.0f));
+                    outPcm.push_back(static_cast<int16_t>(r * 32767.0f));
+                }
+            }
+
+            cap->ReleaseBuffer(frames);
+
+            while (outPcm.size() >= chunkSamples && capturing_.load()) {
+                QueryPerformanceCounter(&tNow);
+                int64_t tsUs = ((tNow.QuadPart - tStart.QuadPart) * 1000000LL) / freq.QuadPart;
+                std::string b64 = base64EncodeBytes(reinterpret_cast<const uint8_t*>(outPcm.data()), chunkSamples * sizeof(int16_t));
+                std::string js = "window.__tcHdOnAudio&&window.__tcHdOnAudio(\"" + b64 + "\"," +
+                                 std::to_string(tsUs) + ",48000,2)";
+                pushJsFast(js);
+                audioChunksSent_.fetch_add(1);
+                outPcm.erase(outPcm.begin(), outPcm.begin() + chunkSamples);
+            }
+        }
+    }
+
+    ac->Stop();
+    cap->Release();
+    CoTaskMemFree(pwfx);
+    ac->Release();
+    dev->Release();
+    en->Release();
+    CoUninitialize();
+}
+
+std::string fetchUrlAsImageDataUrlJson(const std::string& url) {
+    if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) {
+        return R"({"ok":false,"error":"invalid_scheme"})";
+    }
+    std::wstring wurl = utf8ToWide(url);
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{};
+    wchar_t path[1536]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 1535;
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+        return R"({"ok":false,"error":"invalid_url"})";
+    }
+
+    std::string bytes;
+    std::string mime = "image/jpeg";
+    DWORD statusCode = 0;
+
+    HINTERNET hSess = WinHttpOpen(L"TeleCord/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (hSess) {
+        WinHttpSetTimeouts(hSess, 4000, 4000, 5000, 5000);
+        HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+        if (hConn) {
+            DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
+            if (hReq) {
+                DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+                WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
+                if (WinHttpSendRequest(hReq, L"Accept: image/*,*/*;q=0.8\r\n", -1L, nullptr, 0, 0, 0) &&
+                    WinHttpReceiveResponse(hReq, nullptr)) {
+                    DWORD scLen = sizeof(statusCode);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &statusCode, &scLen, nullptr);
+                    wchar_t ctBuf[128]{};
+                    DWORD ctLen = sizeof(ctBuf);
+                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_TYPE, nullptr, ctBuf, &ctLen, nullptr)) {
+                        std::string ct = wideToUtf8(ctBuf);
+                        size_t sc = ct.find(';');
+                        if (sc != std::string::npos) ct = ct.substr(0, sc);
+                        if (ct.rfind("image/", 0) == 0) mime = ct;
+                    }
+                    DWORD avail = 0;
+                    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && bytes.size() < 2 * 1024 * 1024) {
+                        std::vector<char> buf(avail);
+                        DWORD read = 0;
+                        if (WinHttpReadData(hReq, buf.data(), avail, &read) && read > 0) {
+                            bytes.append(buf.data(), read);
+                        } else break;
+                    }
+                }
+                WinHttpCloseHandle(hReq);
+            }
+            WinHttpCloseHandle(hConn);
+        }
+        WinHttpCloseHandle(hSess);
+    }
+
+    if (statusCode < 200 || statusCode >= 400 || bytes.empty()) {
+        return std::string("{\"ok\":false,\"error\":\"http_") + std::to_string(statusCode) + "\"}";
+    }
+    std::string dataUrl = "data:" + mime + ";base64," + base64Encode(bytes);
+    return std::string("{\"ok\":true,\"dataUrl\":") + jsonEscape(dataUrl) + "}";
+}
+
+} // namespace tc

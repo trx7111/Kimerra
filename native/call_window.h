@@ -1,0 +1,114 @@
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace tc {
+
+struct DockConfig {
+    bool enabled = false;
+    bool occluded = false;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    int cropBottom = 0;
+};
+
+struct CallStatus {
+    bool mainWindowFound = false;
+    bool callWindowOpen = false;
+    bool docked = false;
+    bool isScreenSharing = false;
+    int micToggleOn = -1;
+    int camToggleOn = -1;
+    int participantsBadge = 0;
+    std::string callTitle;
+};
+
+class CallWindowManager {
+public:
+    CallWindowManager() = default;
+    ~CallWindowManager();
+
+    void start(DWORD telemostPid, HICON appIcon);
+    void stop();
+
+    void setDockConfig(const DockConfig& cfg);
+    std::string performAction(const std::string& action);
+    std::string dumpUiaControls();
+    CallStatus getStatus();
+    HWND getMainHwnd() const { return mainHwnd_.load(); }
+    bool isAppClosing() const { return appClosing_.load(); }
+    void restoreAndPause();
+    void toggleMainWindowVisibility();
+    void setAuthReady(bool ready);
+
+private:
+    void workerLoop();
+    void refreshWindows();
+    void syncDockGeometry();
+    void restoreCallWindow();
+    bool isRealCallWindow(HWND h, HWND mh, HWND currentCh);
+    bool hasVisibleOwnedChildDialog(HWND owner);
+    std::string invokeUiaAction(const std::string& action);
+    std::string collectUiaDump();
+    void inspectLiveCallState(HWND ch);
+
+    static CallWindowManager* sInstance_;
+    static void CALLBACK onWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+
+    DWORD targetPid_ = 0;
+    HICON appIcon_ = nullptr;
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+
+    std::atomic<HWND> mainHwnd_{nullptr};
+    std::atomic<HWND> callHwnd_{nullptr};
+    std::atomic<HWND> trayHwnd_{nullptr};
+    bool traySeen_ = false;
+    bool mainSeen_ = false;
+    DWORD mainMissingSince_ = 0;
+    std::atomic<bool> authReady_{false};
+    std::atomic<bool> appClosing_{false};
+    std::atomic<bool> paused_{false};
+    HWINEVENTHOOK winEventHook_ = nullptr;
+    std::atomic<bool> isScreenSharing_{false};
+    std::atomic<int> micToggleOn_{-1};
+    std::atomic<int> camToggleOn_{-1};
+    std::atomic<int> participantsBadge_{0};
+    std::atomic<int> measuredCropBottom_{0};
+    DWORD lastAutoMeasureTick_ = 0;
+    bool mainResized_ = false;
+    LONG_PTR savedCallStyle_ = 0;
+    LONG_PTR savedCallExStyle_ = 0;
+    HWND savedCallOwner_ = nullptr;
+    HWND savedCallParent_ = nullptr;
+    bool callStylesSaved_ = false;
+    bool childParented_ = false;
+    bool currentlyDocked_ = false;
+    bool currentlyHidden_ = false;
+    int lastRgnX_ = -1;
+    int lastRgnW_ = -1;
+    int lastRgnH_ = -1;
+    bool rgnApplied_ = false;
+
+    std::mutex dockMtx_;
+    DockConfig dockCfg_{};
+
+    std::mutex reqMtx_;
+    std::string pendingAction_;
+    bool actionPending_ = false;
+    bool dumpPending_ = false;
+    bool statusPending_ = false;
+    bool pausePending_ = false;
+    std::string actionResult_;
+    bool actionDone_ = false;
+    std::condition_variable reqCv_;
+};
+
+} // namespace tc
