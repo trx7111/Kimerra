@@ -133,6 +133,7 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                     }
                     std::string escScript = jsonEscape(script_);
                     sendWsTextSafe(hWs, R"({"id":1,"method":"Page.enable"})");
+                    sendWsTextSafe(hWs, R"({"id":6,"method":"Page.setBypassCSP","params":{"enabled":true}})");
                     sendWsTextSafe(hWs, R"({"id":2,"method":"Runtime.enable"})");
                     sendWsTextSafe(hWs, R"({"id":3,"method":"Runtime.addBinding","params":{"name":"__tcNativeSend"}})");
                     sendWsTextSafe(hWs, std::string(R"({"id":4,"method":"Page.addScriptToEvaluateOnNewDocument","params":{"source":)") + escScript + "}}");

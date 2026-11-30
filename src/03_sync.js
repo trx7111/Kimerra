@@ -96,6 +96,7 @@
       this.homeMode = false;
       this.activeDmChatId = null;
       this.activeChannelId = null;
+      this.voiceChannelId = null;
       this.activeRoomId = null;
       this.callStartedAt = 0;
       this.selfMuted = localStorage.getItem("tc_join_muted") === "1";
@@ -198,7 +199,9 @@
         error: "",
         progress: { state: "idle", percent: 0, downloadedBytes: 0, totalBytes: 0, error: "" },
         autoCheck: localStorage.getItem("tc_upd_autocheck") !== "0",
-        autoInstall: localStorage.getItem("tc_upd_autoinstall") === "1"
+        autoInstall: localStorage.getItem("tc_upd_autoinstall") === "1",
+        showBanner: localStorage.getItem("tc_kimerra_upd_notif") !== "0",
+        bannerDismissed: false
       };
       this.uniqueUsersState = {
         loading: false,
@@ -299,13 +302,15 @@
           }
         } else if (method === "handleMeetingConnect") {
           if (!this.callStartedAt) this.callStartedAt = Date.now();
-          if (this.activeChannelId && this.activeRoomId) {
-            this.publishPresence(this.activeChannelId);
+          const vCh = this.voiceChannelId || this.activeChannelId;
+          if (vCh && this.activeRoomId) {
+            this.publishPresence(vCh);
           }
           this.emit();
         } else if (method === "handleMeetingDisconnect") {
           if (this.activeRoomId) {
-            const ch = this.activeChannelId;
+            const ch = this.voiceChannelId || this.activeChannelId;
+            this.voiceChannelId = null;
             this.activeRoomId = null;
             this.callStartedAt = 0;
             this.selfStreaming = false;
@@ -319,15 +324,20 @@
       });
 
       this._heartbeatTimer = setInterval(() => {
-        if (this.activeChannelId) {
-          this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+        const vCh = this.voiceChannelId;
+        if (vCh && this.activeRoomId) {
+          this.publishPresence(vCh, false, false);
+        }
+        if (this.activeChannelId && this.activeChannelId !== vCh) {
+          this.publishPresence(this.activeChannelId, true, false);
         }
       }, HEARTBEAT_MS);
 
       this._startLiveSyncLoop();
 
       this._statusPollTimer = setInterval(async () => {
-        if (!this.activeRoomId || !this.activeChannelId) return;
+        const vCh = this.voiceChannelId || this.activeChannelId;
+        if (!this.activeRoomId || !vCh) return;
         const st = await NS.Api.nativeStatus();
         if (!st || !st.ok) return;
         let changed = false;
@@ -338,7 +348,7 @@
         } else if (this._wasCallWindowOpen) {
           this._callMissingStreak++;
           if (this._callMissingStreak >= 2) {
-            const prevCh = this.activeChannelId;
+            this.voiceChannelId = null;
             this.activeRoomId = null;
             this.callStartedAt = 0;
             this.selfCamera = false;
@@ -354,7 +364,7 @@
             if (NS.VoiceFx) NS.VoiceFx.stopAll();
             if (NS.HdRtc) NS.HdRtc.stopAll();
             else NS.Api.nativeHdStreamStop();
-            if (prevCh) this.publishPresence(prevCh, true, false);
+            if (vCh) this.publishPresence(vCh, true, false);
             NS.Sounds.leave();
             this.emit();
             return;
@@ -390,7 +400,7 @@
         }
         if (st.micToggleOn === 0 || st.micToggleOn === 1) {
           const nativeMuted = st.micToggleOn === 1;
-          if (this.isSelfServerMuted(this.activeChannelId)) {
+          if (this.isSelfServerMuted(vCh)) {
             if (!nativeMuted) {
               this.selfMuted = true;
               this.selfSpeaking = false;
@@ -409,7 +419,7 @@
           }
         }
         if (changed) {
-          if (presDirty) this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+          if (presDirty) this.publishPresence(vCh, false, false);
           this.emit();
         }
       }, 2000);
@@ -544,7 +554,7 @@
     }
 
     syncOverlayState(force = false) {
-      const chId = this.activeChannelId;
+      const chId = this.voiceChannelId || this.activeChannelId;
       const roomId = this.activeRoomId;
       const inCall = !!(chId && roomId);
       const myGuid = NS.Api.getMyGuid();
@@ -611,7 +621,7 @@
     }
 
     isSelfServerMuted(chatId = null) {
-      const ch = chatId || this.activeChannelId;
+      const ch = chatId || this.voiceChannelId || this.activeChannelId;
       const myGuid = NS.Api.getMyGuid();
       if (!ch || !myGuid) return false;
       const v = this.channelCache.get(ch);
@@ -620,8 +630,12 @@
 
     async setMyStatus(statusKey) {
       const norm = await NS.Api.setMyUserStatus(statusKey);
-      if (this.activeChannelId) {
-        await this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+      const vCh = this.voiceChannelId;
+      if (vCh && this.activeRoomId) {
+        await this.publishPresence(vCh, false, false);
+      }
+      if (this.activeChannelId && this.activeChannelId !== vCh) {
+        await this.publishPresence(this.activeChannelId, true, false);
       }
       this.emit();
       return norm;
@@ -741,7 +755,15 @@
       } else if (key === "autoInstall") {
         this.updaterState.autoInstall = !!val;
         localStorage.setItem("tc_upd_autoinstall", val ? "1" : "0");
+      } else if (key === "showBanner") {
+        this.updaterState.showBanner = !!val;
+        localStorage.setItem("tc_kimerra_upd_notif", val ? "1" : "0");
       }
+      this.emit();
+    }
+
+    dismissUpdateBanner() {
+      this.updaterState.bannerDismissed = true;
       this.emit();
     }
 
@@ -850,6 +872,11 @@
               const lastMem = this._lastMembersSyncAt.get(chId) || 0;
               await this.syncChannelNow(chId, Date.now() - lastMem > 15000);
             }
+            const vCh = this.voiceChannelId;
+            if (vCh && vCh !== chId) {
+              const lastVMem = this._lastMembersSyncAt.get(vCh) || 0;
+              await this.syncChannelNow(vCh, Date.now() - lastVMem > 15000);
+            }
             if (Date.now() - this._lastBgChannelPollAt > 12000) {
               this._lastBgChannelPollAt = Date.now();
               const others = this.getChannels().filter((c) => c.chat_id !== chId);
@@ -950,6 +977,7 @@
           this._purgeLocalChannel(chatId);
           throw new Error("Вы заблокированы на этом канале и не можете войти");
         }
+        localStorage.setItem("tc_joined_at_" + chatId, String(Date.now()));
         this.setActiveChannel(chatId);
         return chat;
       } finally {
@@ -1248,7 +1276,7 @@
       }
 
       // Ensure local user always shows in activeRoomId immediately even before server echo arrives
-      if (myGuid && this.activeChannelId === chatId && this.activeRoomId && rooms.some((r) => r.id === this.activeRoomId)) {
+      if (myGuid && this.voiceChannelId === chatId && this.activeRoomId && rooms.some((r) => r.id === this.activeRoomId)) {
         const list = presenceByRoom.get(this.activeRoomId) || [];
         const existingIdx = list.findIndex((x) => x.guid === myGuid);
         const myRec = {
@@ -1317,6 +1345,7 @@
         memberRoles,
         tipBlocked,
         banned,
+        kicked: rawState.kicked && typeof rawState.kicked === "object" ? { ...rawState.kicked } : {},
         avRefs: rawState.avRefs && typeof rawState.avRefs === "object" ? { ...rawState.avRefs } : {},
         members,
         telecordPresence,
@@ -1332,11 +1361,21 @@
         return view;
       }
 
-      if (this.activeChannelId === chatId && this.activeRoomId) {
+      if (myGuid && view.kicked[myGuid] && myGuid !== view.adminGuid) {
+        const kRec = view.kicked[myGuid];
+        const joinedAt = parseInt(localStorage.getItem("tc_joined_at_" + chatId) || "0", 10) || 0;
+        if (kRec && kRec.seq && !this.executedSeqs.has(kRec.seq) && (!joinedAt || !kRec.at || kRec.at > joinedAt - 2000)) {
+          const ms = chosenState ? getMsgServerMs(chosenState.msg) : 0;
+          this._handleAdminCommand(chatId, { seq: kRec.seq, target: myGuid, type: "kick", ts: kRec.at || Date.now() }, ms);
+          return view;
+        }
+      }
+
+      if (this.voiceChannelId === chatId && this.activeRoomId) {
         this._syncVoiceFxRoomPeers(chatId, presenceByRoom);
       }
 
-      if (this.activeChannelId === chatId && this.watchingHdStream) {
+      if (this.voiceChannelId === chatId && this.watchingHdStream) {
         const occList = this.activeRoomId ? (presenceByRoom.get(this.activeRoomId) || []) : [];
         const sOcc = occList.find((o) => o.guid === this.watchingHdStream.streamerGuid);
         if (!this.activeRoomId || !sOcc || !sOcc.hdStream || sOcc.hdStream.id !== this.watchingHdStream.id) {
@@ -1344,7 +1383,7 @@
         }
       }
 
-      if (this.activeChannelId === chatId) {
+      if (this.voiceChannelId === chatId) {
         this._enforceServerMute(chatId, view);
       }
 
@@ -1631,6 +1670,7 @@
         memberRoles: { ...(view.memberRoles || {}) },
         tipBlocked: { ...(view.tipBlocked || {}) },
         banned: { ...(view.banned || {}) },
+        kicked: { ...(view.kicked || {}) },
         avRefs: { ...(view.avRefs || {}) },
         cmds: Array.isArray(view.cmds) ? view.cmds.slice(-8) : [],
         cmd: view.cmd || undefined
@@ -1724,7 +1764,7 @@
       await this._commitState(chatId, (s) => {
         s.rooms = s.rooms.filter((x) => x.id !== roomId);
       });
-      if (this.activeChannelId === chatId && this.activeRoomId === roomId) {
+      if (this.voiceChannelId === chatId && this.activeRoomId === roomId) {
         await this.leaveRoom();
       }
     }
@@ -1769,15 +1809,18 @@
         s.cmd = cmdObj;
         s.cmds = [...(Array.isArray(s.cmds) ? s.cmds : []), cmdObj].slice(-8);
         if (!s.serverMuted || typeof s.serverMuted !== "object") s.serverMuted = {};
+        if (!s.kicked || typeof s.kicked !== "object") s.kicked = {};
         if (type === "mute") {
           s.serverMuted[targetGuid] = true;
         } else if (type === "unmute") {
           delete s.serverMuted[targetGuid];
         } else if (type === "kick") {
           delete s.serverMuted[targetGuid];
+          s.kicked[targetGuid] = { seq, at: Date.now() };
         }
       });
-      if (type === "kick" || type === "ban") {
+      // Kick uses client-side voluntary exit so the user can rejoin later without hitting Yandex 403 blacklist
+      if (type === "ban") {
         try {
           await NS.Api.kickMemberFromChat(chatId, targetGuid);
           const users = await NS.Api.fetchChatMembers(chatId);
@@ -1789,6 +1832,16 @@
         } catch (err) {
           console.warn("[Kimerra] kickMemberFromChat warning:", err);
         }
+      } else if (type === "kick") {
+        setTimeout(() => {
+          NS.Api.fetchChatMembers(chatId).then((users) => {
+            if (Array.isArray(users) && users.length > 0) {
+              this.membersByChat.set(chatId, users.map((u) => u && u.guid).filter(Boolean));
+              this.parseChannel(chatId);
+              this.emit();
+            }
+          }).catch(() => {});
+        }, 1200);
       }
     }
 
@@ -1833,6 +1886,10 @@
           delete s.banned[targetGuid];
         }
       });
+      // Re-add member cleanly via Yandex API so server-side 403 blacklist is also lifted
+      try {
+        await NS.Api.addMemberToChat(chatId, targetGuid);
+      } catch {}
       this.parseChannel(chatId);
       this.emit();
     }
@@ -1842,7 +1899,7 @@
       this._banNotifiedChats.add(chatId);
       NS.Sounds.leave();
       NS.UI && NS.UI.toast && NS.UI.toast(`Вы заблокированы администратором канала «${(view.chat && view.chat.name) || "Канал"}»`, "error");
-      if (this.activeChannelId === chatId && this.activeRoomId) {
+      if (this.voiceChannelId === chatId && this.activeRoomId) {
         await this.leaveRoom().catch(() => {});
       }
       await this.publishPresence(chatId, true, true).catch(() => {});
@@ -1856,7 +1913,7 @@
       const lockedMuted = !!(view && view.serverMuted && myGuid && view.serverMuted[myGuid]);
       const prev = this.selfServerMuted;
       this.selfServerMuted = lockedMuted;
-      if (lockedMuted && this.activeChannelId === chatId && this.activeRoomId) {
+      if (lockedMuted && this.voiceChannelId === chatId && this.activeRoomId) {
         if (!this.selfMuted) {
           this.selfMuted = true;
           this.selfSpeaking = false;
@@ -1865,7 +1922,7 @@
           this.publishPresence(chatId, false, false);
           this.emit();
         }
-      } else if (prev && !lockedMuted && this.activeChannelId === chatId) {
+      } else if (prev && !lockedMuted && this.voiceChannelId === chatId) {
         this.emit();
       }
     }
@@ -1938,7 +1995,7 @@
         NS.Sounds.leave();
         NS.UI && NS.UI.toast(isBan ? "Вы заблокированы на канале" : "Администратор исключил вас из канала", "error");
         if (isBan) this._banNotifiedChats.add(chatId);
-        if (this.activeChannelId === chatId && this.activeRoomId) {
+        if (this.voiceChannelId === chatId && this.activeRoomId) {
           await this.leaveRoom();
         }
         await this.publishPresence(chatId, true, true);
@@ -1952,7 +2009,7 @@
       if (!chatId) return;
       this._lastPresPublishAt = Date.now();
       const view = this.getChannelView(chatId);
-      const isInRoom = !leaving && !goingOffline && this.activeChannelId === chatId && !!this.activeRoomId;
+      const isInRoom = !leaving && !goingOffline && this.voiceChannelId === chatId && !!this.activeRoomId;
       const serverMuted = this.isSelfServerMuted(chatId);
       const effMuted = this.selfMuted || serverMuted;
       const payload = {
@@ -2012,19 +2069,20 @@
     }
 
     _scheduleSpeakingPublish() {
-      if (!this.activeChannelId || !this.activeRoomId) return;
+      const vCh = this.voiceChannelId;
+      if (!vCh || !this.activeRoomId) return;
       const now = Date.now();
       if (this._presDebounceTimer) {
         clearTimeout(this._presDebounceTimer);
         this._presDebounceTimer = null;
       }
       if (this.selfSpeaking && now - this._lastPresPublishAt > 850) {
-        this.publishPresence(this.activeChannelId, false, false);
+        this.publishPresence(vCh, false, false);
       } else {
         this._presDebounceTimer = setTimeout(() => {
           this._presDebounceTimer = null;
-          if (this.activeChannelId && this.activeRoomId) {
-            this.publishPresence(this.activeChannelId, false, false);
+          if (this.voiceChannelId && this.activeRoomId) {
+            this.publishPresence(this.voiceChannelId, false, false);
           }
         }, 550);
       }
@@ -2072,11 +2130,12 @@
 
     _recomputeTelemostSessionVolume() {
       const base = Math.max(0, Math.min(100, Number(this.audioPrefs.callVolume ?? 100)));
-      if (!this.activeChannelId || !this.activeRoomId) {
+      const vCh = this.voiceChannelId;
+      if (!vCh || !this.activeRoomId) {
         NS.Api.nativeSetAppVolume(base);
         return;
       }
-      const view = this.channelCache.get(this.activeChannelId);
+      const view = this.channelCache.get(vCh);
       const occs = view ? (view.presenceByRoom.get(this.activeRoomId) || []) : [];
       const myGuid = NS.Api.getMyGuid();
       const remotes = occs.filter((o) => o.guid !== myGuid);
@@ -2111,28 +2170,29 @@
       const clean = profile || "standard";
       this.audioPrefs.voiceProfile = clean;
       this._saveAudioPrefs();
+      const vCh = this.voiceChannelId || this.activeChannelId;
       if (NS.VoiceFx) {
         const myGuid = NS.Api.getMyGuid();
-        const view = this.activeChannelId ? this.channelCache.get(this.activeChannelId) : null;
+        const view = vCh ? this.channelCache.get(vCh) : null;
         const occs = (view && this.activeRoomId && view.presenceByRoom.get(this.activeRoomId)) || [];
         const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
         const canTx = this.isVoiceFxTransmitting();
         await NS.VoiceFx.setProfile(clean, {
           inRoom: !!this.activeRoomId,
           canTransmit: canTx,
-          chatId: this.activeChannelId,
+          chatId: vCh,
           roomId: this.activeRoomId,
           peerGuids
         });
-        if (this.activeRoomId) {
+        if (this.activeRoomId && vCh) {
           this._lastLocalMuteAt = Date.now();
           if (this._shouldMuteNativeForVoiceFx(peerGuids)) {
             this._fastRtcUntil = Date.now() + 18000;
             await this._applyNativeMicMuted(true);
-          } else if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted()) {
+          } else if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
             await this._applyNativeMicMuted(false);
           }
-          await this.publishPresence(this.activeChannelId, false, false);
+          await this.publishPresence(vCh, false, false);
         }
       }
       if (this.activeRoomId || this._vadPreviewOnly) {
@@ -2145,35 +2205,36 @@
       const fx = effectId || "none";
       this.audioPrefs.voiceEffect = fx;
       this._saveAudioPrefs();
+      const vCh = this.voiceChannelId || this.activeChannelId;
       if (NS.VoiceFx) {
         const myGuid = NS.Api.getMyGuid();
-        const view = this.activeChannelId ? this.channelCache.get(this.activeChannelId) : null;
+        const view = vCh ? this.channelCache.get(vCh) : null;
         const occs = (view && this.activeRoomId && view.presenceByRoom.get(this.activeRoomId)) || [];
         const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
         const canTx = this.isVoiceFxTransmitting();
         await NS.VoiceFx.setEffect(fx, {
           inRoom: !!this.activeRoomId,
           canTransmit: canTx,
-          chatId: this.activeChannelId,
+          chatId: vCh,
           roomId: this.activeRoomId,
           peerGuids
         });
-        if (this.activeRoomId) {
+        if (this.activeRoomId && vCh) {
           this._lastLocalMuteAt = Date.now();
           if (this._shouldMuteNativeForVoiceFx(peerGuids)) {
             this._fastRtcUntil = Date.now() + 18000;
             await this._applyNativeMicMuted(true);
-          } else if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted()) {
+          } else if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
             await this._applyNativeMicMuted(false);
           }
-          await this.publishPresence(this.activeChannelId, false, false);
+          await this.publishPresence(vCh, false, false);
         }
       }
       this.emit();
     }
 
     _syncVoiceFxRoomPeers(chatId, presenceByRoom) {
-      if (!NS.VoiceFx || !this.activeRoomId || this.activeChannelId !== chatId) return;
+      if (!NS.VoiceFx || !this.activeRoomId || this.voiceChannelId !== chatId) return;
       const myGuid = NS.Api.getMyGuid();
       const occs = presenceByRoom.get(this.activeRoomId) || [];
       const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
@@ -2235,13 +2296,13 @@
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
       try {
         const prof = this.audioPrefs.voiceProfile || "standard";
+        const isStandardPure = prof === "standard";
         const isStudio = prof === "studio";
+        // Standard mode leaves mic untouched (telemost handles AEC/NS/AGC natively; passive tap for ring only)
         const constraints = {
-          audio: {
-            echoCancellation: !isStudio,
-            noiseSuppression: prof === "voice_isolation",
-            autoGainControl: !isStudio
-          }
+          audio: isStandardPure
+            ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+            : { echoCancellation: !isStudio, noiseSuppression: prof === "voice_isolation", autoGainControl: !isStudio }
         };
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
         if (!this.activeRoomId && !this._vadPreviewOnly) {
@@ -2256,7 +2317,7 @@
         const ctx = new AC();
         const src = ctx.createMediaStreamSource(stream);
         const gain = ctx.createGain();
-        gain.gain.value = (this.audioPrefs.micVolume || 100) / 100;
+        gain.gain.value = isStandardPure ? 1.0 : ((this.audioPrefs.micVolume || 100) / 100);
         const an = ctx.createAnalyser();
         an.fftSize = 256;
         src.connect(gain);
@@ -2278,7 +2339,8 @@
             try { fn(level); } catch {}
           }
 
-          if (!this.activeRoomId || this.selfMuted || this.selfDeafened || this.isSelfServerMuted()) {
+          const vCh = this.voiceChannelId || this.activeChannelId;
+          if (!this.activeRoomId || this.selfMuted || this.selfDeafened || this.isSelfServerMuted(vCh)) {
             this.setLocalSpeaking(false);
             return;
           }
@@ -2286,7 +2348,8 @@
             this.setLocalSpeaking(true);
             return;
           }
-          const th = Number(this.audioPrefs.vadThreshold ?? 22);
+          // In Standard mode ignore vadThreshold and use a fixed low threshold solely for avatar glow ring
+          const th = this.audioPrefs.voiceProfile === "standard" ? 10 : Number(this.audioPrefs.vadThreshold ?? 22);
           const now = Date.now();
           if (level >= th) {
             this._vadLastLoudAt = now;
@@ -2328,14 +2391,21 @@
       const room = view.rooms.find((r) => r.id === roomId);
       if (!room) throw new Error("Комната не найдена");
 
-      if (this.activeChannelId === chatId && this.activeRoomId === roomId && NS.Api.callState.inCall) {
+      if (this.voiceChannelId === chatId && this.activeRoomId === roomId && NS.Api.callState.inCall) {
+        this.activeChannelId = chatId;
+        this.homeMode = false;
+        this.emit();
         NS.Api.focusMeeting();
         return;
       }
 
+      const prevVoiceCh = this.voiceChannelId;
       if (NS.Api.callState.inCall) {
         await NS.Api.nativeCallAction("leave");
         await new Promise((r) => setTimeout(r, 420));
+      }
+      if (prevVoiceCh && prevVoiceCh !== chatId) {
+        await this.publishPresence(prevVoiceCh, true, false).catch(() => {});
       }
       if (NS.VoiceFx) NS.VoiceFx.stopAll();
       if (NS.HdRtc) await NS.HdRtc.stopAll();
@@ -2343,6 +2413,7 @@
 
       this.homeMode = false;
       this.activeChannelId = chatId;
+      this.voiceChannelId = chatId;
       this.activeRoomId = roomId;
       this.callStartedAt = Date.now();
       this.selfCamera = false;
@@ -2383,12 +2454,13 @@
     }
 
     async leaveRoom() {
-      const prevCh = this.activeChannelId;
+      const prevCh = this.voiceChannelId || this.activeChannelId;
       this.stopMicVad();
       NS.Api.nativeStreamPreview({ enabled: false });
       if (NS.VoiceFx) NS.VoiceFx.stopAll();
       if (NS.HdRtc) await NS.HdRtc.stopAll();
       else NS.Api.nativeHdStreamStop();
+      this.voiceChannelId = null;
       this.activeRoomId = null;
       this.callStartedAt = 0;
       this.selfCamera = false;
@@ -2400,6 +2472,9 @@
       this.liveCallOpen = false;
       this._wasCallWindowOpen = false;
       this._callMissingStreak = 0;
+      if (NS.UI && NS.UI.stageMode === "fullscreen") {
+        NS.UI.setStageMode("embedded");
+      }
       NS.Sounds.leave();
       await NS.Api.nativeCallAction("leave");
       if (prevCh) await this.publishPresence(prevCh, true, false);
@@ -2407,7 +2482,8 @@
     }
 
     async toggleMute() {
-      if (this.selfMuted && this.isSelfServerMuted()) {
+      const vCh = this.voiceChannelId || this.activeChannelId;
+      if (this.selfMuted && this.isSelfServerMuted(vCh)) {
         NS.UI && NS.UI.toast("Ваш микрофон заглушён администратором канала", "warn");
         return;
       }
@@ -2419,25 +2495,26 @@
       } else {
         NS.Sounds.unmute();
       }
-      const view = this.activeChannelId ? this.channelCache.get(this.activeChannelId) : null;
+      const view = vCh ? this.channelCache.get(vCh) : null;
       const myGuid = NS.Api.getMyGuid();
       const occs = (view && this.activeRoomId && view.presenceByRoom.get(this.activeRoomId)) || [];
       const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
       const vfxMuteNative = this._shouldMuteNativeForVoiceFx(peerGuids);
       if (vfxMuteNative && this.activeRoomId) {
         await this._applyNativeMicMuted(true);
-        if (view) this._syncVoiceFxRoomPeers(this.activeChannelId, view.presenceByRoom);
+        if (view) this._syncVoiceFxRoomPeers(vCh, view.presenceByRoom);
       } else {
         await NS.Api.nativeCallAction("toggle_mic");
-        if (this.isVoiceFxTransmitting() && view) this._syncVoiceFxRoomPeers(this.activeChannelId, view.presenceByRoom);
+        if (this.isVoiceFxTransmitting() && view) this._syncVoiceFxRoomPeers(vCh, view.presenceByRoom);
       }
-      if (this.activeChannelId) {
-        this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+      if (vCh) {
+        this.publishPresence(vCh, !this.activeRoomId, false);
       }
       this.emit();
     }
 
     async toggleDeafen() {
+      const vCh = this.voiceChannelId || this.activeChannelId;
       this._lastLocalMuteAt = Date.now();
       this.selfDeafened = !this.selfDeafened;
       const fx = this.audioPrefs && this.audioPrefs.voiceEffect;
@@ -2455,14 +2532,14 @@
       } else {
         NS.Sounds.undeafen();
         await NS.Api.nativeSetDeafen(false);
-        if (!this._mutedBeforeDeafen && this.selfMuted && !this.isSelfServerMuted()) {
+        if (!this._mutedBeforeDeafen && this.selfMuted && !this.isSelfServerMuted(vCh)) {
           this.selfMuted = false;
           if (!vfxActive) await this._applyNativeMicMuted(false);
         }
       }
-      if (this.activeChannelId && this.activeRoomId) {
-        const view = this.channelCache.get(this.activeChannelId);
-        if (view) this._syncVoiceFxRoomPeers(this.activeChannelId, view.presenceByRoom);
+      if (vCh && this.activeRoomId) {
+        const view = this.channelCache.get(vCh);
+        if (view) this._syncVoiceFxRoomPeers(vCh, view.presenceByRoom);
         if (NS.VoiceFx) {
           for (const g of Object.keys(this.userVolumes)) {
             const uv = this.getUserVolume(g);
@@ -2470,21 +2547,23 @@
           }
         }
       }
-      if (this.activeChannelId) {
-        this.publishPresence(this.activeChannelId, !this.activeRoomId, false);
+      if (vCh) {
+        this.publishPresence(vCh, !this.activeRoomId, false);
       }
       this.emit();
     }
 
     async toggleCamera() {
+      const vCh = this.voiceChannelId || this.activeChannelId;
       if (!this.activeRoomId) return;
       this.selfCamera = !this.selfCamera;
       await NS.Api.nativeCallAction("toggle_cam");
-      if (this.activeChannelId) this.publishPresence(this.activeChannelId, false, false);
+      if (vCh) this.publishPresence(vCh, false, false);
       this.emit();
     }
 
     async startTelemostStream() {
+      const vCh = this.voiceChannelId || this.activeChannelId;
       if (!this.activeRoomId) return;
       if (this.selfStreamMode === "hd") await this.stopStream();
       this._lastLocalStreamAt = Date.now();
@@ -2492,12 +2571,13 @@
       this.selfStreaming = true;
       NS.Sounds.stream();
       await NS.Api.nativeCallAction("toggle_share");
-      if (this.activeChannelId) this.publishPresence(this.activeChannelId, false, false);
+      if (vCh) this.publishPresence(vCh, false, false);
       this.emit();
     }
 
     async startHdStream(opts = {}) {
-      if (!this.activeRoomId || !this.activeChannelId) return;
+      const vCh = this.voiceChannelId || this.activeChannelId;
+      if (!this.activeRoomId || !vCh) return;
       if (this.selfStreamMode === "telemost" && this.selfStreaming) {
         await this.stopStream();
       }
@@ -2505,19 +2585,20 @@
       this._hdLaunchedAt = Date.now();
       this._fastRtcUntil = Date.now() + 20000;
 
-      const info = await NS.HdRtc.startCapture(this.activeChannelId, NS.Api.getMyGuid(), opts);
+      const info = await NS.HdRtc.startCapture(vCh, NS.Api.getMyGuid(), opts);
       this.selfStreamMode = "hd";
       this.selfStreaming = true;
       this.selfHdStream = info;
       this.showSelfHdInStage = true;
       NS.Sounds.stream();
-      await this.publishPresence(this.activeChannelId, false, false);
+      await this.publishPresence(vCh, false, false);
       this.emit();
       NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
     }
 
     async watchHdStream(streamerGuid, hdInfo) {
-      if (!this.activeRoomId || !this.activeChannelId || !hdInfo || !hdInfo.id) return;
+      const vCh = this.voiceChannelId || this.activeChannelId;
+      if (!this.activeRoomId || !vCh || !hdInfo || !hdInfo.id) return;
       if (this.selfStreamMode === "hd") {
         throw new Error("Сначала остановите свой HD-стрим");
       }
@@ -2525,7 +2606,7 @@
       this._fastRtcUntil = Date.now() + 15000;
       this.watchingHdStream = { streamerGuid, ...hdInfo };
       const uv = this.getUserVolume(streamerGuid);
-      await NS.HdRtc.joinRemoteStream(this.activeChannelId, NS.Api.getMyGuid(), streamerGuid, hdInfo, uv.vol / 100, uv.muted);
+      await NS.HdRtc.joinRemoteStream(vCh, NS.Api.getMyGuid(), streamerGuid, hdInfo, uv.vol / 100, uv.muted);
       this.emit();
       NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
     }
@@ -2533,11 +2614,15 @@
     async stopWatchingHdStream() {
       this.watchingHdStream = null;
       await NS.HdRtc.stopViewing();
+      if (NS.UI && NS.UI.stageMode === "fullscreen") {
+        NS.UI.setStageMode("embedded");
+      }
       this.emit();
       NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
     }
 
     async stopStream() {
+      const vCh = this.voiceChannelId || this.activeChannelId;
       if (this.selfStreamMode === "hd") {
         await NS.HdRtc.stopAll();
         this.selfHdStream = null;
@@ -2550,7 +2635,10 @@
         NS.Api.nativeStreamPreview({ enabled: false });
         await NS.Api.nativeCallAction("toggle_share");
       }
-      if (this.activeChannelId) await this.publishPresence(this.activeChannelId, false, false);
+      if (NS.UI && NS.UI.stageMode === "fullscreen" && !this.watchingHdStream) {
+        NS.UI.setStageMode("embedded");
+      }
+      if (vCh) await this.publishPresence(vCh, false, false);
       this.emit();
       NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
     }

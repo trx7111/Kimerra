@@ -164,20 +164,77 @@ std::string readClipboardUtf8() {
     return out;
 }
 
-std::wstring buildChildEnvironment(int cdpPort, const std::wstring& tempOverride = L"") {
+std::wstring getSelfExePath() {
+    wchar_t p[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    return p;
+}
+
+bool readAutoStartPref() {
+    HKEY hRun = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hRun) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t buf[1024]{};
+    DWORD sz = sizeof(buf), type = 0;
+    LSTATUS st = RegQueryValueExW(hRun, L"Kimerra", nullptr, &type, reinterpret_cast<BYTE*>(buf), &sz);
+    RegCloseKey(hRun);
+    return (st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && buf[0] != 0);
+}
+
+bool writeAutoStartPref(bool enabled) {
+    HKEY hRun = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0, KEY_WRITE, nullptr, &hRun, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st = ERROR_SUCCESS;
+    if (enabled) {
+        std::wstring cmd = L"\"" + getSelfExePath() + L"\"";
+        st = RegSetValueExW(hRun, L"Kimerra", 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(cmd.c_str()),
+                            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        st = RegDeleteValueW(hRun, L"Kimerra");
+        if (st == ERROR_FILE_NOT_FOUND) st = ERROR_SUCCESS;
+    }
+    RegCloseKey(hRun);
+    return st == ERROR_SUCCESS;
+}
+
+bool readPatchGpuAccelPref() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Kimerra", 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return true;
+    }
+    DWORD val = 1, sz = sizeof(val), type = 0;
+    LSTATUS st = RegQueryValueExW(hKey, L"GpuAccel", nullptr, &type, reinterpret_cast<BYTE*>(&val), &sz);
+    RegCloseKey(hKey);
+    if (st == ERROR_SUCCESS && type == REG_DWORD) return val != 0;
+    return true;
+}
+
+bool writePatchGpuAccelPref(bool enabled) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Kimerra", 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = enabled ? 1u : 0u;
+    LSTATUS st = RegSetValueExW(hKey, L"GpuAccel", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(hKey);
+    return st == ERROR_SUCCESS;
+}
+
+std::wstring buildChildEnvironment(int cdpPort, bool gpuAccel, const std::wstring& tempOverride = L"") {
     wchar_t* envBlock = GetEnvironmentStringsW();
     std::vector<std::wstring> vars;
     std::wstring keyPrefix = L"QTWEBENGINE_REMOTE_DEBUGGING=";
-    bool hasChromiumFlags = false;
 
     if (envBlock) {
         const wchar_t* p = envBlock;
         while (*p) {
             std::wstring entry(p);
-            if (_wcsnicmp(entry.c_str(), L"QTWEBENGINE_CHROMIUM_FLAGS=", 27) == 0) {
-                hasChromiumFlags = true;
-            }
-            bool skip = (_wcsnicmp(entry.c_str(), keyPrefix.c_str(), keyPrefix.size()) == 0);
+            bool skip = (_wcsnicmp(entry.c_str(), keyPrefix.c_str(), keyPrefix.size()) == 0) ||
+                        (_wcsnicmp(entry.c_str(), L"QTWEBENGINE_CHROMIUM_FLAGS=", 27) == 0);
             if (!tempOverride.empty() &&
                 (_wcsnicmp(entry.c_str(), L"TEMP=", 5) == 0 || _wcsnicmp(entry.c_str(), L"TMP=", 4) == 0)) {
                 skip = true;
@@ -196,9 +253,18 @@ std::wstring buildChildEnvironment(int cdpPort, const std::wstring& tempOverride
         vars.push_back(L"TEMP=" + tempOverride);
         vars.push_back(L"TMP=" + tempOverride);
     }
-    if (!hasChromiumFlags) {
-        vars.push_back(L"QTWEBENGINE_CHROMIUM_FLAGS=--enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist");
+
+    // Bind CDP strictly to loopback and disable SSDP/mDNS UPnP sockets so Windows Firewall stays silent
+    std::wstring flags =
+        L"--remote-debugging-address=127.0.0.1 "
+        L"--disable-features=MediaRouter,DialMediaRouteProvider,GlobalMediaControls,WebRtcHideLocalIpsWithMdns "
+        L"--disable-component-update --no-pings";
+    if (gpuAccel) {
+        flags += L" --enable-gpu-rasterization --ignore-gpu-blocklist --disable-renderer-backgrounding --disable-background-timer-throttling";
+    } else {
+        flags += L" --disable-gpu --disable-gpu-compositing --disable-gpu-rasterization";
     }
+    vars.push_back(L"QTWEBENGINE_CHROMIUM_FLAGS=" + flags);
 
     std::wstring out;
     for (const auto& v : vars) {
@@ -314,7 +380,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         "window.__TC_CSS__=" + tc::jsonEscape(cssPayload) + ";\n" +
         jsPayload;
 
-    std::wstring env = buildChildEnvironment(cdpPort, childTempOverride);
+#ifdef YT_PORTABLE
+    bool gpuAccelPref = tc::readPortableGpuAccel(portableSession);
+#else
+    bool gpuAccelPref = readPatchGpuAccelPref();
+#endif
+    std::wstring env = buildChildEnvironment(cdpPort, gpuAccelPref, childTempOverride);
     std::wstring extraArgs = getForwardedArgs();
     std::wstring cmdLine = L"\"" + telemostExe + L"\"" + (extraArgs.empty() ? L"" : L" " + extraArgs);
 
@@ -381,6 +452,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     deafener.setTargetRootPid(pi.dwProcessId);
 
     std::atomic<bool> quitRequested{false};
+    std::atomic<bool> restartRequested{false};
 
     tc::CallWindowManager callMgr;
     callMgr.start(pi.dwProcessId, appIcon, appIconSmall, [&]() { quitRequested.store(true); });
@@ -571,6 +643,30 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 #endif
             );
         }
+        if (path == "/api/system/prefs") {
+            size_t tmpPos = 0;
+            if (tc::findJsonKeyPos(body, "gpuAccel", tmpPos)) {
+                bool g = tc::extractJsonBool(body, "gpuAccel", gpuAccelPref);
+#ifdef YT_PORTABLE
+                tc::writePortableGpuAccel(portableSession, g);
+#else
+                writePatchGpuAccelPref(g);
+#endif
+                gpuAccelPref = g;
+            }
+            if (tc::findJsonKeyPos(body, "autoStart", tmpPos)) {
+                bool a = tc::extractJsonBool(body, "autoStart", false);
+                writeAutoStartPref(a);
+            }
+            return std::string("{\"ok\":true,\"gpuAccel\":") + (gpuAccelPref ? "true" : "false") +
+                   ",\"autoStart\":" + (readAutoStartPref() ? "true" : "false") +
+                   ",\"isPortable\":" + (tc::YT_IS_PORTABLE ? "true" : "false") + "}";
+        }
+        if (path == "/api/app/restart") {
+            restartRequested.store(true);
+            quitRequested.store(true);
+            return R"({"ok":true})";
+        }
         if (path == "/api/app/quit") {
             quitRequested.store(true);
             return R"({"ok":true})";
@@ -579,8 +675,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     });
 
     // Watchdog loop: cleanly detect app exit, tray quit, or explicit /api/app/quit
-    while (WaitForSingleObject(pi.hProcess, 150) == WAIT_TIMEOUT) {
+    while (WaitForSingleObject(pi.hProcess, 120) == WAIT_TIMEOUT) {
         if (quitRequested.load() || callMgr.isAppClosing()) {
+#ifdef YT_PORTABLE
+            tc::showPortableClosingSplash();
+#endif
             if (quitRequested.load()) {
                 callMgr.performAction("leave");
             }
@@ -594,15 +693,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 HWND mh = callMgr.getMainHwnd();
                 if (mh && IsWindow(mh)) PostMessageW(mh, WM_CLOSE, 0, 0);
             }
-            if (WaitForSingleObject(pi.hProcess, 3000) == WAIT_TIMEOUT) {
+            if (WaitForSingleObject(pi.hProcess, 1200) == WAIT_TIMEOUT) {
                 terminateProcessTree(pi.dwProcessId);
-                WaitForSingleObject(pi.hProcess, 2000);
+                WaitForSingleObject(pi.hProcess, 1000);
             }
             break;
         }
     }
 
     // Clean teardown: restore audio & window styles, stop background threads
+#ifdef YT_PORTABLE
+    tc::showPortableClosingSplash();
+#endif
     if (timerActive) {
         timeEndPeriod(1);
         timerActive = false;
@@ -619,9 +721,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     CloseHandle(pi.hProcess);
     if (hJob) CloseHandle(hJob);
 #ifdef YT_PORTABLE
-    tc::finalizePortableRuntime(portableSession);
+    tc::finalizePortableRuntime(portableSession, restartRequested.load());
 #endif
     WSACleanup();
     if (hMutex) CloseHandle(hMutex);
+#ifndef YT_PORTABLE
+    if (restartRequested.load()) {
+        std::wstring selfExe = getSelfExePath();
+        STARTUPINFOW rsi{};
+        rsi.cb = sizeof(rsi);
+        PROCESS_INFORMATION rpi{};
+        std::wstring cmd = L"\"" + selfExe + L"\"";
+        if (CreateProcessW(selfExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &rsi, &rpi)) {
+            CloseHandle(rpi.hThread);
+            CloseHandle(rpi.hProcess);
+        }
+    }
+#endif
     return 0;
 }

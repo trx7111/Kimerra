@@ -362,6 +362,13 @@ void CallWindowManager::refreshWindows() {
                 SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
+    } else if (authReady_.load() && mh && IsWindow(mh)) {
+        std::wstring curTitle = getWinTextW(mh);
+        if (curTitle.find(L"Kimerra") == std::wstring::npos) {
+            if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
+            if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+            SetWindowTextW(mh, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        }
     }
 
     HWND foundCall = nullptr;
@@ -552,7 +559,7 @@ void CallWindowManager::syncDockGeometry() {
         return;
     }
 
-    if (!cfg.enabled || cfg.w < 120 || cfg.h < 120) {
+    if (!cfg.enabled) {
         if (currentlyDocked_) restoreCallWindow();
         return;
     }
@@ -562,6 +569,10 @@ void CallWindowManager::syncDockGeometry() {
             ShowWindow(ch, SW_HIDE);
             currentlyHidden_ = true;
         }
+        return;
+    }
+
+    if (cfg.w < 120 || cfg.h < 120) {
         return;
     }
 

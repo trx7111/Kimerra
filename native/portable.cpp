@@ -22,6 +22,7 @@ struct SplashState {
     std::atomic<bool> running{false};
     std::atomic<int> percent{0};
     std::mutex mtx;
+    std::wstring subtitle = L"Zero-Trace Standalone Edition";
     std::wstring status = L"\u041f\u043e\u0434\u0433\u043e\u0442\u043e\u0432\u043a\u0430 Portable \u0441\u0440\u0435\u0434\u044b...";
     HWND hwnd = nullptr;
     DWORD tid = 0;
@@ -35,10 +36,11 @@ void drawSplash(SplashState* st) {
     if (!hwnd || !IsWindow(hwnd)) return;
 
     int pct = st->percent.load();
-    std::wstring status;
+    std::wstring status, subtitle;
     {
         std::lock_guard<std::mutex> lk(st->mtx);
         status = st->status;
+        subtitle = st->subtitle;
     }
 
     const int W = 420, H = 156;
@@ -121,7 +123,7 @@ void drawSplash(SplashState* st) {
         Gdiplus::SolidBrush acc(Gdiplus::Color(255, 78, 242, 137));
 
         g.DrawString(L"Kimerra Portable", -1, &fTitle, Gdiplus::PointF(titleX, 20.0f), &wb);
-        g.DrawString(L"Zero-Trace Standalone Edition", -1, &fSub, Gdiplus::PointF(titleX + 1.0f, 47.0f), &acc);
+        g.DrawString(subtitle.c_str(), -1, &fSub, Gdiplus::PointF(titleX + 1.0f, 47.0f), &acc);
 
         Gdiplus::RectF stRect(24.0f, 84.0f, static_cast<float>(W - 110), 22.0f);
         g.DrawString(status.c_str(), -1, &fSub, stRect, nullptr, &sb);
@@ -231,6 +233,11 @@ struct JunctionMapping {
     bool parentCreated = false;
 };
 
+struct HostInstallCheck {
+    std::wstring dir;
+    bool hadExeBefore = false;
+};
+
 struct PortableInternal {
     std::wstring selfExe;
     std::wstring sandboxDir;
@@ -238,9 +245,65 @@ struct PortableInternal {
     std::string hostRunVal = "<ABSENT>";
     prt::PortableFooter footer{};
     std::vector<JunctionMapping> junctions;
+    std::vector<HostInstallCheck> hostInstalls;
+    uint64_t appExeSize = 0;
+    FILETIME appExeMtime{};
 };
 
 PortableInternal g_pi;
+SplashState g_closeSplash;
+
+bool getFileSizeAndMtime(const std::wstring& path, uint64_t& outSz, FILETIME& outFt) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    outSz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    outFt = fad.ftLastWriteTime;
+    return true;
+}
+
+bool includeRuntimeRepackFile(const std::string& relLower) {
+    if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe" ||
+        relLower == "kimerra.exe" || relLower == "kimerraportable.exe" || relLower == "kimerraportablestub.exe") return false;
+    if (relLower == "yandextelemostupdateservice.exe" || relLower == "service_update.exe" || relLower == "updater.exe") return false;
+    if (relLower.rfind("yandex\\telemetry", 0) == 0) return false;
+    if (relLower.size() >= 4) {
+        std::string ext = relLower.substr(relLower.size() - 4);
+        if (ext == ".tmp" || ext == ".log" || ext == ".bak") return false;
+    }
+    return true;
+}
+
+void removeTelemostHostShortcuts() {
+    auto cleanDir = [](const std::wstring& dir) {
+        if (dir.empty()) return;
+        for (const wchar_t* pat : {
+                L"\\*\u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442*.lnk",
+                L"\\*Telemost*.lnk"
+            }) {
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((dir + pat).c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                        DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+                    }
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+    };
+    wchar_t p[MAX_PATH]{};
+    if (SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, p) == S_OK) {
+        cleanDir(p);
+    }
+    if (SHGetFolderPathW(nullptr, CSIDL_PROGRAMS, nullptr, SHGFP_TYPE_CURRENT, p) == S_OK) {
+        cleanDir(p);
+        cleanDir(std::wstring(p) + L"\\Yandex\\Telemost");
+        cleanDir(std::wstring(p) + L"\\Yandex");
+        RemoveDirectoryW((std::wstring(p) + L"\\Yandex\\Telemost").c_str());
+        RemoveDirectoryW((std::wstring(p) + L"\\Yandex").c_str());
+    }
+}
 
 std::string readRunKeyValue() {
     HKEY hRun = nullptr;
@@ -293,11 +356,19 @@ bool shouldIncludeProfileFile(const std::string& relLower) {
     };
     if (containsSeg("cache") || containsSeg("gpucache") || containsSeg("code cache") ||
         containsSeg("dawncache") || containsSeg("graphitedawncache") ||
-        containsSeg("cachestorage") || containsSeg("dumps") || containsSeg("log") ||
+        containsSeg("dawngraphitecache") || containsSeg("dawnwebgpucache") ||
+        containsSeg("shadercache") || containsSeg("grshadercache") ||
+        containsSeg("cachestorage") || containsSeg("scriptcache") ||
+        containsSeg("videodecodestats") || containsSeg("media cache") ||
+        containsSeg("component_crx_cache") ||
+        containsSeg("dumps") || containsSeg("log") ||
         containsSeg(".sentry-native") || containsSeg("crashpad")) {
         return false;
     }
-    if (relLower.size() >= 4 && relLower.substr(relLower.size() - 4) == ".log") return false;
+    if (relLower.size() >= 4) {
+        std::string ext = relLower.substr(relLower.size() - 4);
+        if (ext == ".log" || ext == ".tmp" || ext == ".old" || ext == ".bak") return false;
+    }
     return true;
 }
 
@@ -356,8 +427,14 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
     wchar_t tempBase[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tempBase);
     DWORD pid = GetCurrentProcessId();
-    std::wstring sandbox = std::wstring(tempBase) + L"YTC_" + std::to_wstring(pid);
-    prt::deleteDirRecursiveSafe(sandbox);
+    std::wstring sandbox = std::wstring(tempBase) + L"KimerraRT";
+    if (prt::pathExistsAny(sandbox)) {
+        prt::deleteDirRecursiveSafe(sandbox);
+    }
+    if (prt::pathExistsAny(sandbox)) {
+        sandbox = std::wstring(tempBase) + L"KimerraRT_" + std::to_wstring(pid);
+        prt::deleteDirRecursiveSafe(sandbox);
+    }
     prt::ensureDirectoryTree(sandbox);
     g_pi.sandboxDir = sandbox;
 
@@ -369,7 +446,7 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
 
     SplashState splash;
     startSplash(splash);
-    updateSplash(splash, 3, L"\u0420\u0430\u0441\u043f\u0430\u043a\u043e\u0432\u043a\u0430 Yandex Telemost Runtime...");
+    updateSplash(splash, 5, L"\u0420\u0430\u0441\u043f\u0430\u043a\u043e\u0432\u043a\u0430 Yandex Telemost Runtime...");
 
     bool exOk = prt::extractChunkedArchiveFromHandle(
         hSelf,
@@ -421,10 +498,19 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
     }
     seedPortableTelemostRegistry();
 
-    // Setup zero-trace NTFS junctions for SHGetKnownFolderPath targets
     wchar_t localApp[MAX_PATH]{}, roamApp[MAX_PATH]{};
     SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localApp);
     SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, roamApp);
+
+    g_pi.hostInstalls.clear();
+    for (const std::wstring& d : {
+            std::wstring(L"C:\\Program Files\\Yandex\\YandexTelemost"),
+            std::wstring(localApp) + L"\\Yandex\\YandexTelemost",
+            std::wstring(localApp) + L"\\Programs\\Yandex\\YandexTelemost"
+        }) {
+        g_pi.hostInstalls.push_back({ d, prt::pathExistsAny(d + L"\\YandexTelemost.exe") });
+    }
+    getFileSizeAndMtime(session.telemostExePath, g_pi.appExeSize, g_pi.appExeMtime);
 
     std::wstring localYandexParent = std::wstring(localApp) + L"\\Yandex";
     std::wstring roamYandexParent = std::wstring(roamApp) + L"\\Yandex";
@@ -498,12 +584,76 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
     extractFlushExeAndLaunch(cfgPath);
 
     updateSplash(splash, 100, L"\u0417\u0430\u043f\u0443\u0441\u043a Kimerra...");
-    Sleep(220);
     stopSplash(splash);
     return true;
 }
 
 void notifyPortableTelemostPid(const PortableSession&, DWORD) {
+}
+
+void showPortableClosingSplash() {
+    if (g_closeSplash.running.load()) return;
+    g_closeSplash.percent.store(12);
+    {
+        std::lock_guard<std::mutex> lk(g_closeSplash.mtx);
+        g_closeSplash.subtitle = L"Zero-Trace \u2022 \u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u0435 \u0440\u0430\u0431\u043e\u0442\u044b";
+        g_closeSplash.status = L"\u0417\u0430\u043a\u0440\u044b\u0442\u0438\u0435 Kimerra Portable...";
+    }
+    startSplash(g_closeSplash);
+}
+
+void updatePortableClosingSplash(int pct, const std::wstring& status) {
+    if (!g_closeSplash.running.load()) return;
+    updateSplash(g_closeSplash, pct, status);
+}
+
+void hidePortableClosingSplash() {
+    if (g_closeSplash.running.load()) {
+        stopSplash(g_closeSplash);
+    }
+}
+
+bool readPortableGpuAccel(const PortableSession& session) {
+    if (session.profileDir.empty()) return true;
+    std::wstring cfg = session.profileDir + L"\\kimerra_launcher.json";
+    HANDLE hf = CreateFileW(cfg.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return true;
+    char buf[512]{};
+    DWORD rd = 0;
+    ReadFile(hf, buf, sizeof(buf) - 1, &rd, nullptr);
+    CloseHandle(hf);
+    if (rd == 0) return true;
+    return extractJsonBool(std::string(buf, rd), "gpuAccel", true);
+}
+
+bool writePortableGpuAccel(const PortableSession& session, bool enabled) {
+    if (session.profileDir.empty()) return false;
+    prt::ensureDirectoryTree(session.profileDir);
+    std::wstring cfg = session.profileDir + L"\\kimerra_launcher.json";
+    std::string body = std::string("{\"gpuAccel\":") + (enabled ? "true" : "false") + "}";
+    HANDLE hf = CreateFileW(cfg.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hf, body.data(), static_cast<DWORD>(body.size()), &wr, nullptr) && wr == body.size();
+    CloseHandle(hf);
+    return ok != FALSE;
+}
+
+static bool writeBinaryBlob(const std::wstring& path, const std::vector<uint8_t>& data) {
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    const uint8_t* p = data.data();
+    size_t rem = data.size();
+    bool ok = true;
+    while (rem > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min<size_t>)(rem, 4 * 1024 * 1024));
+        DWORD wr = 0;
+        if (!WriteFile(hf, p, chunk, &wr, nullptr) || wr != chunk) { ok = false; break; }
+        p += wr;
+        rem -= wr;
+    }
+    CloseHandle(hf);
+    return ok;
 }
 
 bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring& targetNewPortableExe) {
@@ -528,28 +678,69 @@ bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring
     if (hNew == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz{};
     GetFileSizeEx(hNew, &sz);
+
     prt::PortableFooter nf{};
-    if (!prt::readFooterFromFile(hNew, static_cast<uint64_t>(sz.QuadPart), nf)) {
-        CloseHandle(hNew);
-        return false;
+    bool hasFooter = prt::readFooterFromFile(hNew, static_cast<uint64_t>(sz.QuadPart), nf);
+    if (!hasFooter) {
+        // Stub-only update (KimerraPortableStub.exe): preserve embedded Telemost runtime without redownloading!
+        HANDLE hSelf = CreateFileW(g_pi.selfExe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hSelf == INVALID_HANDLE_VALUE) { CloseHandle(hNew); return false; }
+        LARGE_INTEGER selfSeek{};
+        selfSeek.QuadPart = static_cast<LONGLONG>(g_pi.footer.runtimeOffset);
+        SetFilePointerEx(hSelf, selfSeek, nullptr, FILE_BEGIN);
+
+        LARGE_INTEGER dstEnd{};
+        dstEnd.QuadPart = sz.QuadPart;
+        SetFilePointerEx(hNew, dstEnd, nullptr, FILE_BEGIN);
+
+        std::vector<uint8_t> buf(4 * 1024 * 1024);
+        uint64_t rem = g_pi.footer.runtimeSize;
+        bool copyOk = true;
+        while (rem > 0) {
+            DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(rem, buf.size()));
+            DWORD rd = 0, wr = 0;
+            if (!ReadFile(hSelf, buf.data(), chunk, &rd, nullptr) || rd == 0) { copyOk = false; break; }
+            if (!WriteFile(hNew, buf.data(), rd, &wr, nullptr) || wr != rd) { copyOk = false; break; }
+            rem -= rd;
+        }
+        CloseHandle(hSelf);
+        if (!copyOk) { CloseHandle(hNew); return false; }
+
+        std::memcpy(nf.magic, prt::PORTABLE_FOOTER_MAGIC, 8);
+        nf.runtimeOffset = static_cast<uint64_t>(sz.QuadPart);
+        nf.runtimeSize = g_pi.footer.runtimeSize;
+        nf.runtimeCrc = g_pi.footer.runtimeCrc;
+        nf.version = prt::PORTABLE_VERSION;
+        nf.reserved = 0;
     }
+
     uint64_t pOff = nf.runtimeOffset + nf.runtimeSize;
     LARGE_INTEGER seekPos{};
     seekPos.QuadPart = static_cast<LONGLONG>(pOff);
     SetFilePointerEx(hNew, seekPos, nullptr, FILE_BEGIN);
-    DWORD wr = 0;
-    WriteFile(hNew, profArch.data(), static_cast<DWORD>(profArch.size()), &wr, nullptr);
+
+    const uint8_t* pp = profArch.data();
+    size_t prem = profArch.size();
+    while (prem > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min<size_t>)(prem, 4 * 1024 * 1024));
+        DWORD wr = 0;
+        if (!WriteFile(hNew, pp, chunk, &wr, nullptr) || wr != chunk) break;
+        pp += wr;
+        prem -= wr;
+    }
     nf.profileOffset = pOff;
     nf.profileSize = profArch.size();
     nf.profileCrc = profCrc;
+    DWORD wr = 0;
     WriteFile(hNew, &nf, sizeof(nf), &wr, nullptr);
     SetEndOfFile(hNew);
     CloseHandle(hNew);
     return true;
 }
 
-void finalizePortableRuntime(PortableSession& session) {
+void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush) {
     if (!session.active) return;
+    updatePortableClosingSplash(28, L"\u0412\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0441\u0438\u0441\u0442\u0435\u043c\u043d\u043e\u0433\u043e \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f...");
 
     // 1. Export portable Telemost registry into portable profile (unless update already exported it)
     if (!session.skipTrailerFlush) {
@@ -571,33 +762,63 @@ void finalizePortableRuntime(PortableSession& session) {
         }
     }
 
-    // 4. Pack portable profile for fast trailer flush by ytc_flush watchdog
+    // 4. Absorb any self-update performed by Telemost into single KimerraPortable.exe & remove leftover host files
     if (!session.skipTrailerFlush) {
-        std::vector<uint8_t> profArch;
-        uint32_t profCrc = 0, fc = 0;
-        uint64_t raw = 0;
-        if (prt::writeChunkedArchive(session.profileDir, shouldIncludeProfileFile, profArch, profCrc, raw, fc) && !profArch.empty()) {
-            std::wstring profBin = session.sandboxDir + L"\\new_profile.bin";
-            HANDLE hf = CreateFileW(profBin.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hf != INVALID_HANDLE_VALUE) {
-                const uint8_t* p = profArch.data();
-                size_t rem = profArch.size();
-                while (rem > 0) {
-                    DWORD chunk = static_cast<DWORD>((std::min<size_t>)(rem, 4 * 1024 * 1024));
-                    DWORD wr = 0;
-                    if (!WriteFile(hf, p, chunk, &wr, nullptr) || wr != chunk) break;
-                    p += wr;
-                    rem -= wr;
-                }
-                CloseHandle(hf);
+        std::wstring updatedRuntimeDir;
+        std::wstring hostCleanupDir;
+        for (const auto& hi : g_pi.hostInstalls) {
+            if (!hi.hadExeBefore && prt::pathExistsAny(hi.dir + L"\\YandexTelemost.exe")) {
+                updatedRuntimeDir = hi.dir;
+                hostCleanupDir = hi.dir;
+                break;
+            }
+        }
+        if (updatedRuntimeDir.empty()) {
+            uint64_t curSz = 0;
+            FILETIME curFt{};
+            if (getFileSizeAndMtime(session.telemostExePath, curSz, curFt) &&
+                (curSz != g_pi.appExeSize || curFt.dwLowDateTime != g_pi.appExeMtime.dwLowDateTime || curFt.dwHighDateTime != g_pi.appExeMtime.dwHighDateTime)) {
+                updatedRuntimeDir = session.appDir;
+            }
+        }
+        if (!updatedRuntimeDir.empty()) {
+            updatePortableClosingSplash(50, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
+            std::vector<uint8_t> rtArch;
+            uint32_t rtCrc = 0, rfc = 0;
+            uint64_t rRaw = 0;
+            if (prt::writeChunkedArchive(updatedRuntimeDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc) && !rtArch.empty()) {
+                writeBinaryBlob(session.sandboxDir + L"\\new_runtime.bin", rtArch);
+            }
+            if (!hostCleanupDir.empty()) {
+                prt::deleteDirRecursiveSafe(hostCleanupDir);
+                removeTelemostHostShortcuts();
+                RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Yandex.Telemost");
             }
         }
     }
 
-    // 5. Mark clean restoration complete (ytc_flush.exe finishes writing trailer and deletes %TEMP%\YTC_<pid>)
+    // 5. Pack portable profile for fast trailer flush by ytc_flush watchdog
+    if (!session.skipTrailerFlush) {
+        updatePortableClosingSplash(76, L"\u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u043f\u0440\u043e\u0444\u0438\u043b\u044f \u0438 \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a...");
+        std::vector<uint8_t> profArch;
+        uint32_t profCrc = 0, fc = 0;
+        uint64_t raw = 0;
+        if (prt::writeChunkedArchive(session.profileDir, shouldIncludeProfileFile, profArch, profCrc, raw, fc) && !profArch.empty()) {
+            writeBinaryBlob(session.sandboxDir + L"\\new_profile.bin", profArch);
+        }
+    }
+
+    // 6. Mark clean restoration complete (ytc_flush.exe finishes writing trailer/runtime and deletes %TEMP%\KimerraRT*)
+    updatePortableClosingSplash(96, L"\u041e\u0447\u0438\u0441\u0442\u043a\u0430 \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u044b\u0445 \u0444\u0430\u0439\u043b\u043e\u0432...");
+    if (relaunchAfterFlush) {
+        std::wstring relaunchFlag = session.sandboxDir + L"\\relaunch.flag";
+        HANDLE hr = CreateFileW(relaunchFlag.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hr != INVALID_HANDLE_VALUE) CloseHandle(hr);
+    }
     std::wstring cleanFlag = session.sandboxDir + L"\\clean_done.flag";
     HANDLE hf = CreateFileW(cleanFlag.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    hidePortableClosingSplash();
     session.active = false;
 }
 

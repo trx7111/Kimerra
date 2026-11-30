@@ -785,12 +785,12 @@ public:
 
             VARIANT vQvS{};
             vQvS.vt = VT_UI4;
-            vQvS.ulVal = 30;
+            vQvS.ulVal = 55;
             api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &vQvS);
 
             VARIANT vGop{};
             vGop.vt = VT_UI4;
-            vGop.ulVal = static_cast<ULONG>(std::max(30, fps * 2));
+            vGop.ulVal = static_cast<ULONG>(std::max(60, fps * 4));
             api->SetValue(&CODECAPI_AVEncMPVGOPSize, &vGop);
             codecApi_ = api;
         }
@@ -803,8 +803,12 @@ public:
         MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
         MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
         hr = mft_->SetOutputType(0, outType, 0);
+        if (FAILED(hr)) {
+            outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+            hr = mft_->SetOutputType(0, outType, 0);
+        }
         outType->Release();
         if (FAILED(hr)) { release(); return false; }
 
@@ -1525,7 +1529,7 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
             QueryPerformanceCounter(&tNow);
             int64_t tsUs = ((tNow.QuadPart - tStart.QuadPart) * 1000000LL) / freq.QuadPart;
             LONGLONG ptsHns = tsUs * 10LL;
-            bool forceKey = keyframeRequested_.exchange(false) || (frameIdx % (fps * 2) == 0);
+            bool forceKey = keyframeRequested_.exchange(false) || (frameIdx % (fps * 4) == 0);
             bool isKey = false;
             if (enc.encodeFrame(nv12Buf.data(), nv12Buf.size(), ptsHns, forceKey, auBuf, isKey)) {
                 bool sent = false;

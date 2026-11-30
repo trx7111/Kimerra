@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <compressapi.h>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -11,6 +12,7 @@ namespace tc::prt {
 
 static constexpr char PORTABLE_FOOTER_MAGIC[8] = {'Y','T','C','P','R','T','0','1'};
 static constexpr char ARCHIVE_MAGIC[8]         = {'Y','T','C','A','R','0','0','1'};
+static constexpr char ARCHIVE_MAGIC_FAST[8]    = {'Y','T','C','A','R','0','0','2'};
 static constexpr uint32_t PORTABLE_VERSION = 1;
 
 #pragma pack(push, 1)
@@ -27,14 +29,27 @@ struct PortableFooter {
 };
 #pragma pack(pop)
 
+inline const std::array<uint32_t, 256>& crc32Table() {
+    static const std::array<uint32_t, 256> tbl = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    return tbl;
+}
+
 inline uint32_t crc32Update(uint32_t crc, const void* data, size_t len) {
+    const auto& tbl = crc32Table();
     uint32_t c = ~crc;
     const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < len; ++i) {
-        c ^= p[i];
-        for (int k = 0; k < 8; ++k) {
-            c = (c & 1) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
-        }
+        c = tbl[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
     }
     return ~c;
 }
@@ -55,10 +70,10 @@ inline bool readFooterFromFile(HANDLE hFile, uint64_t fileSize, PortableFooter& 
            outFooter.profileOffset + outFooter.profileSize <= fileSize - sizeof(PortableFooter);
 }
 
-inline bool compressLzmsBuffer(const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp) {
+inline bool compressWithAlgorithm(DWORD alg, const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp) {
     outComp.clear();
     COMPRESSOR_HANDLE hComp = nullptr;
-    if (!CreateCompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &hComp)) return false;
+    if (!CreateCompressor(alg, nullptr, &hComp)) return false;
     SIZE_T compCap = 0;
     Compress(hComp, raw, rawLen, nullptr, 0, &compCap);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || compCap == 0) {
@@ -77,10 +92,10 @@ inline bool compressLzmsBuffer(const uint8_t* raw, size_t rawLen, std::vector<ui
     return true;
 }
 
-inline bool decompressLzmsBuffer(const uint8_t* comp, size_t compLen, size_t expectedRawLen, std::vector<uint8_t>& outRaw) {
+inline bool decompressWithAlgorithm(DWORD alg, const uint8_t* comp, size_t compLen, size_t expectedRawLen, std::vector<uint8_t>& outRaw) {
     outRaw.clear();
     DECOMPRESSOR_HANDLE hDec = nullptr;
-    if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &hDec)) return false;
+    if (!CreateDecompressor(alg, nullptr, &hDec)) return false;
     outRaw.resize(expectedRawLen);
     SIZE_T decActual = 0;
     BOOL ok = Decompress(hDec, comp, compLen, outRaw.data(), expectedRawLen, &decActual);
@@ -90,6 +105,22 @@ inline bool decompressLzmsBuffer(const uint8_t* comp, size_t compLen, size_t exp
         return false;
     }
     return true;
+}
+
+inline bool compressLzmsBuffer(const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp) {
+    return compressWithAlgorithm(COMPRESS_ALGORITHM_LZMS, raw, rawLen, outComp);
+}
+
+inline bool decompressLzmsBuffer(const uint8_t* comp, size_t compLen, size_t expectedRawLen, std::vector<uint8_t>& outRaw) {
+    return decompressWithAlgorithm(COMPRESS_ALGORITHM_LZMS, comp, compLen, expectedRawLen, outRaw);
+}
+
+inline bool compressFastBuffer(const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp) {
+    return compressWithAlgorithm(COMPRESS_ALGORITHM_XPRESS_HUFF, raw, rawLen, outComp);
+}
+
+inline bool decompressFastBuffer(const uint8_t* comp, size_t compLen, size_t expectedRawLen, std::vector<uint8_t>& outRaw) {
+    return decompressWithAlgorithm(COMPRESS_ALGORITHM_XPRESS_HUFF, comp, compLen, expectedRawLen, outRaw);
 }
 
 } // namespace tc::prt

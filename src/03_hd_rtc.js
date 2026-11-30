@@ -102,18 +102,40 @@
     return out;
   }
 
-  function compactSdp(sdp, audioKbps = 256) {
-    // Keep essential media, candidates, ICE, DTLS, SSRCs & core codecs; strip bloated extmaps to fit Yandex message limits easily
+  function compactSdp(sdp, audioKbps = 256, videoKbps = 14000) {
+    // Keep BWE-critical extmaps (transport-wide-cc, abs-send-time, toffset, playout-delay, color-space) and inject video bitrate limits
     const lines = String(sdp || "").split(/\r?\n/).filter(Boolean);
     const out = [];
+    let inVideo = false;
+    let videoBwInjected = false;
+    const vKbps = Math.max(2500, Math.min(35000, parseInt(videoKbps, 10) || 14000));
+    const startKbps = Math.min(vKbps, 8000);
+
     for (let line of lines) {
-      if (line.startsWith("a=extmap:")) continue;
+      if (line.startsWith("m=")) {
+        inVideo = line.startsWith("m=video ");
+        videoBwInjected = false;
+      }
+      if (line.startsWith("a=extmap:")) {
+        if (!/transport-wide-cc|abs-send-time|toffset|playout-delay|color-space/i.test(line)) {
+          continue;
+        }
+      }
       if (line.startsWith("a=msid-semantic:")) continue;
-      if (line.startsWith("a=fmtp:111 ")) {
+      if (inVideo && (line.startsWith("b=AS:") || line.startsWith("b=TIAS:"))) continue;
+      if (!inVideo && line.startsWith("a=fmtp:111 ")) {
         if (!line.includes("stereo=")) line += ";stereo=1;sprop-stereo=1";
         if (!line.includes("maxaveragebitrate=")) line += `;maxaveragebitrate=${audioKbps * 1000}`;
       }
+      if (inVideo && line.startsWith("a=fmtp:") && !line.includes("apt=") && !line.includes("x-google-max-bitrate")) {
+        line += `;x-google-min-bitrate=2500;x-google-start-bitrate=${startKbps};x-google-max-bitrate=${vKbps}`;
+      }
       out.push(line);
+      if (inVideo && !videoBwInjected && line.startsWith("c=IN ")) {
+        out.push(`b=AS:${vKbps}`);
+        out.push(`b=TIAS:${vKbps * 1000}`);
+        videoBwInjected = true;
+      }
     }
     return out.join("\r\n") + "\r\n";
   }
@@ -602,6 +624,7 @@
         const pc = this.viewerPeers.get(fromGuid);
         if (pc && payload.sdp && pc.signalingState === "have-local-offer") {
           await pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+          await this._tuneSenders(pc);
           await NS.Api.nativeHdKeyframe();
         }
       } else if (payload.t === "bye" && this.viewerPeers.has(fromGuid)) {
@@ -615,7 +638,7 @@
         const ans = await pc.createAnswer();
         await pc.setLocalDescription(ans);
         await this._waitIceGather(pc, 1500);
-        const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : ans.sdp, this.prefs.audioBitrate || 256);
+        const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : ans.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 14000);
         await this._sendSignal(chatId, myGuid, fromGuid, {
           id: this.viewingInfo.id,
           t: "answer",
@@ -641,7 +664,10 @@
       this._tuneSenders(pc);
 
       pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
+        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+          this._tuneSenders(pc);
+          NS.Api.nativeHdKeyframe();
+        } else if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
           this.viewerPeers.delete(viewerGuid);
           try { pc.close(); } catch {}
         }
@@ -650,7 +676,7 @@
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       await this._waitIceGather(pc, 1500);
-      const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, this.prefs.audioBitrate || 256);
+      const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 14000);
       await NS.Api.nativeHdKeyframe();
       await this._sendSignal(chatId, myGuid, viewerGuid, {
         id: this.streamInfo.id,
@@ -679,7 +705,6 @@
     async _tuneSenders(pc) {
       const bps = (Number(this.prefs.bitrate) || 14000) * 1000;
       const fps = Number(this.prefs.fps) === 30 ? 30 : 60;
-      const degr = this.prefs.contentHint === "detail" ? "maintain-resolution" : "maintain-framerate";
       for (const sender of pc.getSenders()) {
         if (!sender.track) continue;
         try {
@@ -688,10 +713,13 @@
           if (sender.track.kind === "video") {
             p.encodings[0].maxBitrate = bps;
             p.encodings[0].maxFramerate = fps;
-            p.encodings[0].scaleResolutionDownBy = 1;
-            p.degradationPreference = degr;
+            p.encodings[0].scaleResolutionDownBy = 1.0;
+            p.encodings[0].priority = "high";
+            p.encodings[0].networkPriority = "high";
+            p.degradationPreference = "maintain-resolution";
           } else if (sender.track.kind === "audio") {
             p.encodings[0].maxBitrate = (this.prefs.audioBitrate || 256) * 1000;
+            p.encodings[0].priority = "high";
           }
           await sender.setParameters(p);
         } catch {}
@@ -728,6 +756,10 @@
       this._attachedVideoEl = videoEl;
       if (!videoEl) return;
       const stream = this.getActiveStream();
+      if (stream && videoEl.srcObject === stream && !videoEl.paused) {
+        if (this.viewing) this._setupViewerAudioGain();
+        return;
+      }
       if (stream && videoEl.srcObject !== stream) {
         videoEl.srcObject = stream;
       }
@@ -863,6 +895,10 @@
         clearInterval(this._statsTimer);
         this._statsTimer = null;
       }
+    }
+
+    compactSdp(sdp, audioKbps = 256, videoKbps = 14000) {
+      return compactSdp(sdp, audioKbps, videoKbps);
     }
   }
 

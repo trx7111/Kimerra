@@ -89,6 +89,10 @@ body.tc-active .yamb-root__layout {
   overflow: hidden !important;
   background: var(--tc-bg-rail) !important;
 }
+body.tc-active.tc-has-upd-banner .yamb-root__layout {
+  height: calc(100vh - 34px) !important;
+  margin-top: 34px !important;
+}
 
 /* Hide native left rails when Discord shell is active */
 body.tc-active .yamb-folders-tabs,
@@ -341,7 +345,9 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
 
 .tc-sidebar-body {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 10px 8px;
   display: flex;
   flex-direction: column;
@@ -750,6 +756,7 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
 
 .tc-stage-body {
   flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -786,7 +793,7 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
 .tc-switch-pill.active { background: var(--tc-green); border-color: var(--tc-green); color: #ffffff; }
 
 /* Lobby & Friends Views */
-.tc-lobby { flex: 1 1 auto; overflow-y: auto; padding: 22px; display: flex; flex-direction: column; gap: 18px; }
+.tc-lobby { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 22px; display: flex; flex-direction: column; gap: 18px; }
 .tc-lobby-hero {
   background: linear-gradient(135deg, rgba(88, 101, 242, 0.22), rgba(35, 165, 90, 0.08));
   border: 1px solid rgba(88, 101, 242, 0.35);
@@ -843,9 +850,10 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
 .tc-friend-acts { display: flex; align-items: center; gap: 6px; }
 
 /* Active Call Stage */
-.tc-call-stage { flex: 1 1 auto; display: flex; flex-direction: column; background: #0d0e11; position: relative; overflow: hidden; }
+.tc-call-stage { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: #0d0e11; position: relative; overflow: hidden; }
 #tc-dock-viewport {
   flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -853,6 +861,7 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
   padding: 16px;
   position: relative;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .tc-stage-grid { width: 100%; max-width: 980px; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .tc-stage-tile {
@@ -968,6 +977,7 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
 
 body.tc-active.tc-stage-fullscreen #tc-guild-rail,
 body.tc-active.tc-stage-fullscreen #tc-channel-sidebar,
+body.tc-active.tc-stage-fullscreen #tc-chat-resizer,
 body.tc-active.tc-stage-fullscreen .yamb-Main,
 body.tc-active.tc-stage-fullscreen .tc-room-switcher {
   display: none !important;
@@ -997,20 +1007,51 @@ body.tc-active.tc-stage-fullscreen #tc-center-stage {
 .tc-ctl-btn.hangup:hover { background: var(--tc-red-hover); }
 
 /* ==========================================================================
-   Column 4: Persistent Right-Side Channel Chat (.yamb-Main)
+   Column 4: Chat Edge Resizer & Persistent Right-Side Channel Chat (.yamb-Main)
    ========================================================================== */
 
-body.tc-active .yamb-Main {
+#tc-chat-resizer {
   order: 4;
-  flex: 0 0 clamp(245px, 27vw, var(--tc-chat-width)) !important;
-  width: clamp(245px, 27vw, var(--tc-chat-width)) !important;
+  flex: 0 0 5px;
+  width: 5px;
+  height: 100%;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 25;
+  position: relative;
+  transition: background 0.14s ease;
+}
+#tc-chat-resizer:hover,
+body.tc-resizing #tc-chat-resizer {
+  background: var(--tc-blurple);
+}
+body.tc-active.tc-chat-collapsed #tc-chat-resizer,
+body:not(.tc-active) #tc-chat-resizer {
+  display: none !important;
+}
+
+body.tc-active .yamb-Main {
+  order: 5;
+  flex: 0 0 var(--tc-chat-width) !important;
+  width: var(--tc-chat-width) !important;
   min-width: 240px !important;
-  max-width: 480px !important;
+  max-width: 620px !important;
   height: 100% !important;
   border-left: 1px solid var(--tc-border) !important;
   background: var(--tc-bg-stage) !important;
   transition: width 0.18s ease, flex-basis 0.18s ease, opacity 0.15s ease !important;
   overflow: hidden !important;
+}
+body.tc-active.tc-resizing .yamb-Main {
+  transition: none !important;
+  user-select: none !important;
+}
+.tc-drag-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 99997;
+  cursor: col-resize;
+  background: transparent;
 }
 body.tc-active.tc-chat-collapsed .yamb-Main {
   flex: 0 0 0px !important;
@@ -2056,4 +2097,134 @@ body.tc-active.tc-channel-mode .yamb-chat-header .ui-icon-button:not([data-test-
   color: #4ef289;
   font-size: 15px;
   font-weight: 800;
+}
+
+/* Top Kimerra Update Banner, Instant Rail Tooltip, Fullscreen Exit, VAD Disabled, Yandex Notif Hide */
+#tc-update-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 34px;
+  z-index: 99988;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 0 40px 0 14px;
+  background: linear-gradient(90deg, #1b222c 0%, #1e2d29 50%, #1b222c 100%);
+  border-bottom: 1px solid rgba(78, 242, 137, 0.28);
+  color: #f2f3f5;
+  font-family: var(--tc-font);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+body.tc-active.tc-has-upd-banner #tc-update-banner { display: flex; }
+.tc-upd-banner-btn {
+  height: 23px;
+  padding: 0 12px;
+  border-radius: 5px;
+  border: none;
+  background: #23a55a;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.tc-upd-banner-btn:hover { background: #1e8e4c; }
+.tc-upd-banner-close {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: var(--tc-text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.tc-upd-banner-close:hover { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
+
+#tc-rail-tooltip {
+  position: fixed;
+  z-index: 99998;
+  pointer-events: none;
+  display: none;
+  padding: 6px 11px;
+  border-radius: 6px;
+  background: #111214;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f2f3f5;
+  font-family: var(--tc-font);
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+}
+#tc-rail-tooltip::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  background: #111214;
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  transform: translateY(-50%) rotate(45deg);
+}
+
+.tc-fs-exit-fab {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  z-index: 99991;
+  display: none;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(17, 18, 22, 0.88);
+  color: #ffffff;
+  font-family: var(--tc-font);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+}
+.tc-fs-exit-fab:hover { background: var(--tc-red); border-color: var(--tc-red); }
+body.tc-active.tc-stage-fullscreen .tc-fs-exit-fab { display: inline-flex; }
+
+.tc-vad-disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.tc-settings-nav,
+.tc-settings-content,
+.tc-modal-body,
+#tc-audio-popover,
+.tc-ap-dev-list,
+.tc-vfx-dd-list,
+#tc-guild-rail,
+.tc-src-grid,
+.tc-src-grid-3,
+.tc-contact-list {
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+/* Hide Yandex native in-DOM toast/popup notifications when blocked */
+body.tc-block-ym-notif [class*="toast"]:not([id^="tc-"]):not([class*="tc-"]),
+body.tc-block-ym-notif [class*="Toast"]:not([id^="tc-"]):not([class*="tc-"]),
+body.tc-block-ym-notif [class*="notification-popup"]:not([class*="tc-"]),
+body.tc-block-ym-notif .yamb-notification-banner {
+  display: none !important;
 }

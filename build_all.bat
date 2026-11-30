@@ -25,15 +25,21 @@ cl.exe /nologo /O2 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /Ires /Inati
   /Fe:dist\ytc_packer.exe /Fo:dist\ytc_packer.obj ^
   /link /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF || exit /b 1
 
-echo [5/6] Compiling PortableStub.exe...
+echo [5/6] Compiling PortableStub.exe and KimerraPortableStub.exe...
 if not exist dist\p_obj mkdir dist\p_obj
 rc.exe /nologo /DYT_PORTABLE /fo dist\portable.res res\telecord.rc || exit /b 1
 cl.exe /nologo /O2 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /DYT_PORTABLE /Ires /Inative ^
   native\main.cpp native\audio_deafen.cpp native\call_window.cpp native\cdp_client.cpp native\hotkeys.cpp native\overlay.cpp native\stream_preview.cpp native\hd_stream.cpp native\updater.cpp native\portable.cpp ^
   dist\portable.res /Fe:dist\PortableStub.exe /Fo:dist\p_obj\ ^
   /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
+copy /Y dist\PortableStub.exe dist\KimerraPortableStub.exe >nul || exit /b 1
 
 echo [6/6] Packaging KimerraPortable.exe...
-dist\ytc_packer.exe dist\PortableStub.exe "C:\Program Files\Yandex\YandexTelemost" dist\KimerraPortable.exe || exit /b 1
+if exist "C:\Program Files\Yandex\YandexTelemost\YandexTelemost.exe" (
+  set "RUNTIME_SRC=C:\Program Files\Yandex\YandexTelemost"
+) else (
+  set "RUNTIME_SRC=%~dp0runtime-cache"
+)
+dist\ytc_packer.exe dist\PortableStub.exe "%RUNTIME_SRC%" dist\KimerraPortable.exe || exit /b 1
 
 echo ALL_BUILDS_OK

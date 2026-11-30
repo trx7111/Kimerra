@@ -11,6 +11,7 @@ dist/
 probe*.json
 node_modules/
 portable-test/
+runtime-cache/
 .vs/
 telecord.js
 telecord.css

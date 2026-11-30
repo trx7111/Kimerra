@@ -51,7 +51,7 @@ void killProcessesInsideDir(const std::wstring& dirLower) {
         HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
         if (hp) {
             TerminateProcess(hp, 0);
-            WaitForSingleObject(hp, 2000);
+            WaitForSingleObject(hp, 1500);
             CloseHandle(hp);
         }
     }
@@ -73,6 +73,145 @@ void restoreRunKey(const std::string& runVal) {
     RegCloseKey(hRun);
 }
 
+bool readFileAll(const std::wstring& path, std::vector<uint8_t>& out, uint64_t maxBytes) {
+    out.clear();
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    GetFileSizeEx(hf, &sz);
+    if (sz.QuadPart <= 0 || static_cast<uint64_t>(sz.QuadPart) > maxBytes) {
+        CloseHandle(hf);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    size_t pos = 0;
+    uint64_t rem = static_cast<uint64_t>(sz.QuadPart);
+    while (rem > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(rem, 8 * 1024 * 1024));
+        DWORD rd = 0;
+        if (!ReadFile(hf, out.data() + pos, chunk, &rd, nullptr) || rd == 0) {
+            CloseHandle(hf);
+            out.clear();
+            return false;
+        }
+        pos += rd;
+        rem -= rd;
+    }
+    CloseHandle(hf);
+    return true;
+}
+
+bool writeAllHandle(HANDLE hOut, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t rem = len;
+    while (rem > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min<size_t>)(rem, 8 * 1024 * 1024));
+        DWORD wr = 0;
+        if (!WriteFile(hOut, p, chunk, &wr, nullptr) || wr != chunk) return false;
+        p += wr;
+        rem -= wr;
+    }
+    return true;
+}
+
+bool writeFullRuntimeAndProfile(
+    const std::wstring& portableExe,
+    uint64_t expectedRuntimeOffset,
+    uint64_t expectedRuntimeSize,
+    uint32_t expectedRuntimeCrc,
+    const std::wstring& runtimeBinPath,
+    const std::wstring& profileBinPath
+) {
+    std::vector<uint8_t> rtBytes;
+    if (!readFileAll(runtimeBinPath, rtBytes, 1024ULL * 1024 * 1024)) return false;
+    uint32_t newRtCrc = tc::prt::crc32Update(0, rtBytes.data(), rtBytes.size());
+
+    std::vector<uint8_t> profBytes;
+    bool hasNewProf = readFileAll(profileBinPath, profBytes, 128ULL * 1024 * 1024);
+
+    HANDLE hOld = INVALID_HANDLE_VALUE;
+    for (int retry = 0; retry < 30; ++retry) {
+        hOld = CreateFileW(portableExe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hOld != INVALID_HANDLE_VALUE) break;
+        Sleep(40);
+    }
+    if (hOld == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER oldSz{};
+    GetFileSizeEx(hOld, &oldSz);
+    tc::prt::PortableFooter curFooter{};
+    if (!tc::prt::readFooterFromFile(hOld, static_cast<uint64_t>(oldSz.QuadPart), curFooter) ||
+        curFooter.runtimeOffset != expectedRuntimeOffset ||
+        curFooter.runtimeSize != expectedRuntimeSize ||
+        curFooter.runtimeCrc != expectedRuntimeCrc) {
+        CloseHandle(hOld);
+        return false;
+    }
+
+    if (!hasNewProf && curFooter.profileSize > 0) {
+        profBytes.resize(static_cast<size_t>(curFooter.profileSize));
+        LARGE_INTEGER ps{};
+        ps.QuadPart = static_cast<LONGLONG>(curFooter.profileOffset);
+        SetFilePointerEx(hOld, ps, nullptr, FILE_BEGIN);
+        size_t pos = 0;
+        uint64_t rem = curFooter.profileSize;
+        while (rem > 0) {
+            DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(rem, 4 * 1024 * 1024));
+            DWORD rd = 0;
+            if (!ReadFile(hOld, profBytes.data() + pos, chunk, &rd, nullptr) || rd == 0) { profBytes.clear(); break; }
+            pos += rd;
+            rem -= rd;
+        }
+    }
+
+    std::vector<uint8_t> stubBytes(static_cast<size_t>(curFooter.runtimeOffset));
+    LARGE_INTEGER zeroPos{};
+    SetFilePointerEx(hOld, zeroPos, nullptr, FILE_BEGIN);
+    size_t sPos = 0;
+    uint64_t sRem = curFooter.runtimeOffset;
+    bool okStub = true;
+    while (sRem > 0) {
+        DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(sRem, 4 * 1024 * 1024));
+        DWORD rd = 0;
+        if (!ReadFile(hOld, stubBytes.data() + sPos, chunk, &rd, nullptr) || rd == 0) { okStub = false; break; }
+        sPos += rd;
+        sRem -= rd;
+    }
+    CloseHandle(hOld);
+    if (!okStub) return false;
+
+    std::wstring tmpExe = portableExe + L".rt_tmp";
+    HANDLE hOut = CreateFileW(tmpExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hOut == INVALID_HANDLE_VALUE) return false;
+
+    tc::prt::PortableFooter nf = curFooter;
+    nf.runtimeOffset = stubBytes.size();
+    nf.runtimeSize = rtBytes.size();
+    nf.runtimeCrc = newRtCrc;
+    nf.profileOffset = nf.runtimeOffset + nf.runtimeSize;
+    nf.profileSize = profBytes.size();
+    nf.profileCrc = profBytes.empty() ? 0 : tc::prt::crc32Update(0, profBytes.data(), profBytes.size());
+
+    bool okWrite = writeAllHandle(hOut, stubBytes.data(), stubBytes.size()) &&
+                   writeAllHandle(hOut, rtBytes.data(), rtBytes.size()) &&
+                   (profBytes.empty() || writeAllHandle(hOut, profBytes.data(), profBytes.size())) &&
+                   writeAllHandle(hOut, &nf, sizeof(nf));
+    CloseHandle(hOut);
+    if (!okWrite) {
+        DeleteFileW(tmpExe.c_str());
+        return false;
+    }
+
+    for (int retry = 0; retry < 30; ++retry) {
+        if (MoveFileExW(tmpExe.c_str(), portableExe.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        Sleep(50);
+    }
+    DeleteFileW(tmpExe.c_str());
+    return false;
+}
+
 bool writeTrailerProfile(
     const std::wstring& portableExe,
     uint64_t runtimeOffset,
@@ -80,27 +219,16 @@ bool writeTrailerProfile(
     uint32_t runtimeCrc,
     const std::wstring& profileBinPath
 ) {
-    HANDLE hProf = CreateFileW(profileBinPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hProf == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER profSz{};
-    GetFileSizeEx(hProf, &profSz);
-    if (profSz.QuadPart <= 0 || profSz.QuadPart > 128LL * 1024 * 1024) {
-        CloseHandle(hProf);
-        return false;
-    }
-    std::vector<uint8_t> profBytes(static_cast<size_t>(profSz.QuadPart));
-    DWORD rd = 0;
-    BOOL okRead = ReadFile(hProf, profBytes.data(), static_cast<DWORD>(profBytes.size()), &rd, nullptr) && rd == profBytes.size();
-    CloseHandle(hProf);
-    if (!okRead) return false;
+    std::vector<uint8_t> profBytes;
+    if (!readFileAll(profileBinPath, profBytes, 128ULL * 1024 * 1024)) return false;
 
     uint32_t profCrc = tc::prt::crc32Update(0, profBytes.data(), profBytes.size());
 
     HANDLE hExe = INVALID_HANDLE_VALUE;
-    for (int retry = 0; retry < 25; ++retry) {
+    for (int retry = 0; retry < 30; ++retry) {
         hExe = CreateFileW(portableExe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hExe != INVALID_HANDLE_VALUE) break;
-        Sleep(120);
+        Sleep(40);
     }
     if (hExe == INVALID_HANDLE_VALUE) return false;
 
@@ -111,7 +239,6 @@ bool writeTrailerProfile(
         CloseHandle(hExe);
         return false;
     }
-    // Safety guard: never clobber if updater already replaced the EXE with a newer runtime
     if (curFooter.runtimeOffset != runtimeOffset || curFooter.runtimeSize != runtimeSize || curFooter.runtimeCrc != runtimeCrc) {
         CloseHandle(hExe);
         return false;
@@ -125,27 +252,13 @@ bool writeTrailerProfile(
         return false;
     }
 
-    const uint8_t* p = profBytes.data();
-    size_t rem = profBytes.size();
-    bool okWrite = true;
-    while (rem > 0) {
-        DWORD chunk = static_cast<DWORD>((std::min<size_t>)(rem, 4 * 1024 * 1024));
-        DWORD wr = 0;
-        if (!WriteFile(hExe, p, chunk, &wr, nullptr) || wr != chunk) {
-            okWrite = false;
-            break;
-        }
-        p += wr;
-        rem -= wr;
-    }
-
+    bool okWrite = writeAllHandle(hExe, profBytes.data(), profBytes.size());
     if (okWrite) {
         tc::prt::PortableFooter newFooter = curFooter;
         newFooter.profileOffset = profileOffset;
         newFooter.profileSize = profBytes.size();
         newFooter.profileCrc = profCrc;
-        DWORD wr = 0;
-        okWrite = WriteFile(hExe, &newFooter, sizeof(newFooter), &wr, nullptr) && wr == sizeof(newFooter);
+        okWrite = writeAllHandle(hExe, &newFooter, sizeof(newFooter));
         if (okWrite) SetEndOfFile(hExe);
     }
     CloseHandle(hExe);
@@ -202,8 +315,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     }
 
-    // Brief grace period for Telemost children to finish exiting, then enforce zero-trace cleanup
-    Sleep(150);
+    Sleep(30);
     std::wstring cleanFlag = sandboxDir + L"\\clean_done.flag";
     bool parentCleaned = tc::prt::pathExistsAny(cleanFlag);
     if (!parentCleaned) {
@@ -215,7 +327,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             if (!j.backup.empty() && tc::prt::pathExistsAny(j.backup)) {
                 MoveFileW(j.backup.c_str(), j.path.c_str());
             } else if (j.parentCreated && !j.parentDir.empty()) {
-                RemoveDirectoryW(j.parentDir.c_str()); // Removes only if empty
+                RemoveDirectoryW(j.parentDir.c_str());
             }
         }
         if (!regBackup.empty()) {
@@ -224,22 +336,37 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         restoreRunKey(runVal);
     }
 
+    std::wstring newRuntime = sandboxDir + L"\\new_runtime.bin";
     std::wstring newProfile = sandboxDir + L"\\new_profile.bin";
     std::wstring skipFlush = sandboxDir + L"\\skip_flush.flag";
-    if (tc::prt::pathExistsAny(newProfile) && !tc::prt::pathExistsAny(skipFlush)) {
-        writeTrailerProfile(portableExe, runtimeOffset, runtimeSize, runtimeCrc, newProfile);
-    }
-
-    // Remove entire sandbox directory from %TEMP% (0 leftover files)
-    if (!sandboxDir.empty()) {
-        for (int attempt = 0; attempt < 5; ++attempt) {
-            tc::prt::deleteDirRecursiveSafe(sandboxDir);
-            if (!tc::prt::pathExistsAny(sandboxDir)) break;
-            Sleep(120);
+    bool shouldRelaunch = !sandboxDir.empty() && tc::prt::pathExistsAny(sandboxDir + L"\\relaunch.flag");
+    if (!tc::prt::pathExistsAny(skipFlush)) {
+        if (tc::prt::pathExistsAny(newRuntime)) {
+            writeFullRuntimeAndProfile(portableExe, runtimeOffset, runtimeSize, runtimeCrc, newRuntime, newProfile);
+        } else if (tc::prt::pathExistsAny(newProfile)) {
+            writeTrailerProfile(portableExe, runtimeOffset, runtimeSize, runtimeCrc, newProfile);
         }
     }
 
-    // Self-delete this watchdog copy in %TEMP%
+    if (!sandboxDir.empty()) {
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            tc::prt::deleteDirRecursiveSafe(sandboxDir);
+            if (!tc::prt::pathExistsAny(sandboxDir)) break;
+            Sleep(45);
+        }
+    }
+
+    if (shouldRelaunch && !portableExe.empty()) {
+        STARTUPINFOW rsi{};
+        rsi.cb = sizeof(rsi);
+        PROCESS_INFORMATION rpi{};
+        std::wstring cmd = L"\"" + portableExe + L"\"";
+        if (CreateProcessW(portableExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &rsi, &rpi)) {
+            CloseHandle(rpi.hThread);
+            CloseHandle(rpi.hProcess);
+        }
+    }
+
     wchar_t selfPath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
     std::wstring selfCmd = L"cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \"" + std::wstring(selfPath) + L"\"";

@@ -14,8 +14,9 @@ namespace {
 
 bool shouldIncludeRuntimeFile(const std::string& relLower) {
     if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe" ||
-        relLower == "kimerra.exe" || relLower == "kimerraportable.exe") return false;
-    if (relLower == "yandextelemostupdateservice.exe") return false;
+        relLower == "kimerra.exe" || relLower == "kimerraportable.exe" || relLower == "kimerraportablestub.exe") return false;
+    if (relLower == "yandextelemostupdateservice.exe" || relLower == "service_update.exe" || relLower == "updater.exe") return false;
+    if (relLower.rfind("yandex\\telemetry", 0) == 0 || relLower == ".kimerra_build_cwd") return false;
     if (relLower.size() >= 4) {
         std::string ext = relLower.substr(relLower.size() - 4);
         if (ext == ".tmp" || ext == ".log" || ext == ".bak") return false;
@@ -26,8 +27,41 @@ bool shouldIncludeRuntimeFile(const std::string& relLower) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 4 && _wcsicmp(argv[1], L"--extract-runtime") == 0) {
+        std::wstring portableExe = argv[2];
+        std::wstring outDir = argv[3];
+        HANDLE hExe = CreateFileW(portableExe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hExe == INVALID_HANDLE_VALUE) {
+            std::fwprintf(stderr, L"Cannot open portable EXE: %ls\n", portableExe.c_str());
+            return 10;
+        }
+        LARGE_INTEGER exeSz{};
+        GetFileSizeEx(hExe, &exeSz);
+        tc::prt::PortableFooter footer{};
+        if (!tc::prt::readFooterFromFile(hExe, static_cast<uint64_t>(exeSz.QuadPart), footer)) {
+            CloseHandle(hExe);
+            std::fwprintf(stderr, L"Footer missing or corrupt in %ls\n", portableExe.c_str());
+            return 11;
+        }
+        tc::prt::deleteDirRecursiveSafe(outDir);
+        bool ok = tc::prt::extractChunkedArchiveFromHandle(
+            hExe,
+            footer.runtimeOffset,
+            footer.runtimeSize,
+            footer.runtimeCrc,
+            outDir
+        );
+        CloseHandle(hExe);
+        if (!ok) {
+            std::fwprintf(stderr, L"Runtime extraction failed\n");
+            return 12;
+        }
+        std::wprintf(L"EXTRACT_OK -> %ls\n", outDir.c_str());
+        return 0;
+    }
+
     if (argc < 4) {
-        std::fwprintf(stderr, L"Usage: ytc_packer.exe <stubExe> <telemostDir> <outPortableExe>\n");
+        std::fwprintf(stderr, L"Usage: ytc_packer.exe <stubExe> <telemostDir> <outPortableExe>\n       ytc_packer.exe --extract-runtime <portableExe> <outDir>\n");
         return 1;
     }
     std::wstring stubPath = argv[1];

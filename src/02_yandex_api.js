@@ -81,6 +81,7 @@
       this.extraUsers = new Map();
       this.extraChats = new Map();
       this._subscribedOnline = new Set();
+      this.blockYandexNotifications = localStorage.getItem("tc_block_ym_notif") !== "0";
       this.callState = {
         inCall: false,
         meetingUrl: null,
@@ -88,6 +89,48 @@
         audioMuted: false,
         videoMuted: true
       };
+      this.installNotificationBlocker();
+    }
+
+    setBlockYandexNotifications(flag) {
+      this.blockYandexNotifications = !!flag;
+      localStorage.setItem("tc_block_ym_notif", this.blockYandexNotifications ? "1" : "0");
+      if (document.body) {
+        document.body.classList.toggle("tc-block-ym-notif", this.blockYandexNotifications);
+      }
+    }
+
+    installNotificationBlocker() {
+      const applyCls = () => {
+        if (document.body) document.body.classList.toggle("tc-block-ym-notif", !!this.blockYandexNotifications);
+      };
+      if (document.body) applyCls();
+      else document.addEventListener("DOMContentLoaded", applyCls, { once: true });
+
+      if (this._notifInstalled || typeof window.Notification !== "function") return;
+      this._notifInstalled = true;
+      const OrigNotif = window.Notification;
+      const self = this;
+      function WrappedNotification(title, options) {
+        if (self.blockYandexNotifications) {
+          return {
+            title: String(title || ""),
+            close() {},
+            addEventListener() {},
+            removeEventListener() {},
+            dispatchEvent() { return false; }
+          };
+        }
+        return new OrigNotif(title, options);
+      }
+      WrappedNotification.permission = OrigNotif.permission;
+      WrappedNotification.requestPermission = OrigNotif.requestPermission
+        ? (...args) => OrigNotif.requestPermission.apply(OrigNotif, args)
+        : () => Promise.resolve("denied");
+      try {
+        WrappedNotification.prototype = OrigNotif.prototype;
+        window.Notification = WrappedNotification;
+      } catch {}
     }
 
     discover() {
@@ -826,7 +869,7 @@
           throw new Error("Канал не найден или ссылка приглашения устарела (404)");
         }
         if (status === 403 || msg.includes("403")) {
-          throw new Error("Доступ к каналу ограничен (403)");
+          throw new Error("Доступ к каналу ограничен (403). Попросите админа добавить вас через «Пригласить» → поиск по имени или @нику");
         }
         if (status === 409 || /already/i.test(msg)) {
           const fallback = allKnown.find((c) => c && c.invite_hash === hash);
@@ -994,6 +1037,20 @@
       if (this._bridgeHooked) return;
       if (!window.bridge || !window.bridge.onMessageIncoming) return;
       this._bridgeHooked = true;
+      const self = this;
+      if (typeof window.bridge.sendMessage === "function" && !window.bridge.__tcOrigSendMessage) {
+        const origSend = window.bridge.sendMessage.bind(window.bridge);
+        window.bridge.__tcOrigSendMessage = origSend;
+        window.bridge.sendMessage = function (msg) {
+          try {
+            const meth = msg && msg.data && msg.data.method ? String(msg.data.method) : "";
+            if (self.blockYandexNotifications && meth && /(notif|toast|alert|balloon|flash)/i.test(meth) && !/(joinMeeting|focusMeeting)/i.test(meth)) {
+              return;
+            }
+          } catch {}
+          return origSend(msg);
+        };
+      }
       try {
         window.bridge.onMessageIncoming.connect((raw) => {
           try {
@@ -1151,6 +1208,9 @@
     nativeStatsUsers(payload) { return this.nativeCall("/api/stats/users", "POST", payload || {}, 10000); }
     nativeUpdaterInstall(downloadUrl) { return this.nativeCall("/api/updater/install", "POST", { downloadUrl }, 6000); }
     nativeUpdaterProgress() { return this.nativeCall("/api/updater/progress", "GET", null, 3000); }
+    nativeGetSystemPrefs() { return this.nativeCall("/api/system/prefs", "GET"); }
+    nativeSetSystemPrefs(prefs) { return this.nativeCall("/api/system/prefs", "POST", prefs || {}); }
+    nativeRestart() { return this.nativeCall("/api/app/restart", "POST", {}); }
     nativeQuit() { return this.nativeCall("/api/app/quit", "POST", {}); }
   }
 

@@ -295,15 +295,17 @@ std::string UpdaterManager::checkLatestJson() {
     std::string releaseUrl = extractJsonString(body, "html_url");
     std::string publishedAt = extractJsonString(body, "published_at");
 
-    // Scan "assets":[ ... ] array for matching asset name
+    // Scan "assets":[ ... ] array for matching asset name (prefer stub for Portable)
     std::string downloadUrl;
     uint64_t assetSize = 0;
+    std::string matchedAssetName = YT_ASSET_NAME;
+    std::string fbDownloadUrl;
+    uint64_t fbAssetSize = 0;
     size_t assetsPos = 0;
     if (findJsonKeyPos(body, "assets", assetsPos) && assetsPos < body.size() && body[assetsPos] == '[') {
         size_t pos = assetsPos + 1;
         int arrDepth = 1;
         while (pos < body.size() && arrDepth > 0) {
-            // Find next object at depth 1
             while (pos < body.size()) {
                 char c = body[pos];
                 if (c == ']') { arrDepth = 0; break; }
@@ -330,9 +332,19 @@ std::string UpdaterManager::checkLatestJson() {
             if (_stricmp(name.c_str(), YT_ASSET_NAME) == 0) {
                 downloadUrl = extractJsonString(obj, "browser_download_url");
                 assetSize = extractJsonUint64(obj, "size", 0);
+                matchedAssetName = name;
                 break;
             }
+            if (_stricmp(name.c_str(), YT_FALLBACK_ASSET_NAME) == 0) {
+                fbDownloadUrl = extractJsonString(obj, "browser_download_url");
+                fbAssetSize = extractJsonUint64(obj, "size", 0);
+            }
         }
+    }
+    if (downloadUrl.empty() && !fbDownloadUrl.empty()) {
+        downloadUrl = fbDownloadUrl;
+        assetSize = fbAssetSize;
+        matchedAssetName = YT_FALLBACK_ASSET_NAME;
     }
 
     bool hasUpdate = (!latestVer.empty() && compareSemver(latestVer, YT_APP_VERSION) > 0 && !downloadUrl.empty());
@@ -341,7 +353,7 @@ std::string UpdaterManager::checkLatestJson() {
            ",\"tagName\":" + jsonEscape(tag) +
            ",\"hasUpdate\":" + (hasUpdate ? "true" : "false") +
            ",\"isPortable\":" + (YT_IS_PORTABLE ? "true" : "false") +
-           ",\"assetName\":" + jsonEscape(YT_ASSET_NAME) +
+           ",\"assetName\":" + jsonEscape(matchedAssetName) +
            ",\"assetSize\":" + std::to_string(assetSize) +
            ",\"downloadUrl\":" + jsonEscape(downloadUrl) +
            ",\"releaseUrl\":" + jsonEscape(releaseUrl) +
@@ -463,83 +475,100 @@ std::string UpdaterManager::startDownloadAndApply(
             busy_.store(false);
         };
 
-        std::wstring wurl = utf8ToWide(downloadUrl);
-        URL_COMPONENTSW uc{};
-        uc.dwStructSize = sizeof(uc);
-        wchar_t host[256]{};
-        wchar_t path[2048]{};
-        uc.lpszHostName = host;
-        uc.dwHostNameLength = 255;
-        uc.lpszUrlPath = path;
-        uc.dwUrlPathLength = 2047;
-        if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
-            return fail("\u041d\u0435\u043a\u043e\u0440\u0440\u0435\u043a\u0442\u043d\u0430\u044f \u0441\u0441\u044b\u043b\u043a\u0430");
-        }
-
         wchar_t tempDir[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tempDir);
         DWORD pid = GetCurrentProcessId();
-        std::wstring tempExe = std::wstring(tempDir) + L"Kimerra_upd_" + std::to_wstring(pid) + L".exe";
+        std::wstring tempExe = std::wstring(tempDir) + L"ytc_upd_" + std::to_wstring(pid) + L".exe";
 
-        HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-        if (!hSess) return fail("WinHttpOpen failed");
-        WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
-        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-        WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+        auto tryDownloadUrl = [&](const std::string& targetUrl, DWORD& outStatus) -> bool {
+            outStatus = 0;
+            std::wstring wurl = utf8ToWide(targetUrl);
+            URL_COMPONENTSW uc{};
+            uc.dwStructSize = sizeof(uc);
+            wchar_t host[256]{};
+            wchar_t path[2048]{};
+            uc.lpszHostName = host;
+            uc.dwHostNameLength = 255;
+            uc.lpszUrlPath = path;
+            uc.dwUrlPathLength = 2047;
+            if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+                return false;
+            }
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            if (!hSess) return false;
+            WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
-        bool dlOk = false;
-        uint64_t totalDownloaded = 0;
-        HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
-        if (hConn) {
-            DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
-            if (hReq) {
-                if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
-                    WinHttpReceiveResponse(hReq, nullptr)) {
-                    DWORD status = 0, stSz = sizeof(status);
-                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &stSz, nullptr);
-                    uint64_t contentLen = 0;
-                    wchar_t clBuf[64]{};
-                    DWORD clSz = sizeof(clBuf);
-                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, clBuf, &clSz, nullptr)) {
-                        contentLen = _wcstoui64(clBuf, nullptr, 10);
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(mtx_);
-                        totalBytes_ = contentLen;
-                    }
-                    if (status >= 200 && status < 300) {
-                        HANDLE hFile = CreateFileW(tempExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                        if (hFile != INVALID_HANDLE_VALUE) {
-                            std::vector<char> buf(65536);
-                            bool ioErr = false;
-                            while (true) {
-                                DWORD avail = 0;
-                                if (!WinHttpQueryDataAvailable(hReq, &avail)) { ioErr = true; break; }
-                                if (avail == 0) break;
-                                if (avail > buf.size()) avail = static_cast<DWORD>(buf.size());
-                                DWORD read = 0;
-                                if (!WinHttpReadData(hReq, buf.data(), avail, &read)) { ioErr = true; break; }
-                                if (read == 0) break;
-                                DWORD wr = 0;
-                                if (!WriteFile(hFile, buf.data(), read, &wr, nullptr) || wr != read) { ioErr = true; break; }
-                                totalDownloaded += wr;
-                                std::lock_guard<std::mutex> lk(mtx_);
-                                downloadedBytes_ = totalDownloaded;
-                                if (totalBytes_ > 0) {
-                                    percent_ = static_cast<int>((std::min<uint64_t>)(99, (downloadedBytes_ * 100) / totalBytes_));
+            bool ok = false;
+            uint64_t totalDownloaded = 0;
+            HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+            if (hConn) {
+                DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+                HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
+                if (hReq) {
+                    if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
+                        WinHttpReceiveResponse(hReq, nullptr)) {
+                        DWORD status = 0, stSz = sizeof(status);
+                        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &stSz, nullptr);
+                        outStatus = status;
+                        uint64_t contentLen = 0;
+                        wchar_t clBuf[64]{};
+                        DWORD clSz = sizeof(clBuf);
+                        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, clBuf, &clSz, nullptr)) {
+                            contentLen = _wcstoui64(clBuf, nullptr, 10);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            totalBytes_ = contentLen;
+                        }
+                        if (status >= 200 && status < 300) {
+                            HANDLE hFile = CreateFileW(tempExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            if (hFile != INVALID_HANDLE_VALUE) {
+                                std::vector<char> buf(65536);
+                                bool ioErr = false;
+                                while (true) {
+                                    DWORD avail = 0;
+                                    if (!WinHttpQueryDataAvailable(hReq, &avail)) { ioErr = true; break; }
+                                    if (avail == 0) break;
+                                    if (avail > buf.size()) avail = static_cast<DWORD>(buf.size());
+                                    DWORD read = 0;
+                                    if (!WinHttpReadData(hReq, buf.data(), avail, &read)) { ioErr = true; break; }
+                                    if (read == 0) break;
+                                    DWORD wr = 0;
+                                    if (!WriteFile(hFile, buf.data(), read, &wr, nullptr) || wr != read) { ioErr = true; break; }
+                                    totalDownloaded += wr;
+                                    std::lock_guard<std::mutex> lk(mtx_);
+                                    downloadedBytes_ = totalDownloaded;
+                                    if (totalBytes_ > 0) {
+                                        percent_ = static_cast<int>((std::min<uint64_t>)(99, (downloadedBytes_ * 100) / totalBytes_));
+                                    }
                                 }
+                                CloseHandle(hFile);
+                                ok = !ioErr && totalDownloaded > 200 * 1024;
                             }
-                            CloseHandle(hFile);
-                            dlOk = !ioErr && totalDownloaded > 200 * 1024;
                         }
                     }
+                    WinHttpCloseHandle(hReq);
                 }
-                WinHttpCloseHandle(hReq);
+                WinHttpCloseHandle(hConn);
             }
-            WinHttpCloseHandle(hConn);
+            WinHttpCloseHandle(hSess);
+            return ok;
+        };
+
+        DWORD dlStatus = 0;
+        bool dlOk = tryDownloadUrl(downloadUrl, dlStatus);
+        if (!dlOk && YT_IS_PORTABLE && dlStatus == 404) {
+            std::string stubSuff = std::string("/") + YT_ASSET_NAME;
+            if (downloadUrl.size() > stubSuff.size() &&
+                downloadUrl.compare(downloadUrl.size() - stubSuff.size(), stubSuff.size(), stubSuff) == 0) {
+                std::string fbUrl = downloadUrl.substr(0, downloadUrl.size() - stubSuff.size()) + "/" + YT_FALLBACK_ASSET_NAME;
+                if (isAllowedDownloadUrl(fbUrl)) {
+                    dlOk = tryDownloadUrl(fbUrl, dlStatus);
+                }
+            }
         }
-        WinHttpCloseHandle(hSess);
 
         if (!dlOk) {
             DeleteFileW(tempExe.c_str());

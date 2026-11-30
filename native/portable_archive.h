@@ -436,23 +436,47 @@ inline bool writeChunkedArchive(
     }
 
     outRawBytes = rawStream.size();
-    const size_t CHUNK_SZ = 16 * 1024 * 1024;
+    const size_t CHUNK_SZ = 8 * 1024 * 1024;
     uint32_t chunkCount = rawStream.empty() ? 0 : static_cast<uint32_t>((rawStream.size() + CHUNK_SZ - 1) / CHUNK_SZ);
 
-    outArchiveBytes.insert(outArchiveBytes.end(), ARCHIVE_MAGIC, ARCHIVE_MAGIC + 8);
+    std::vector<uint32_t> chunkRawSizes(chunkCount, 0);
+    std::vector<std::vector<uint8_t>> compChunks(chunkCount);
+    std::atomic<uint32_t> nextChunk{0};
+    std::atomic<bool> compFailed{false};
+    unsigned nThreads = (std::max)(1u, (std::min)(8u, chunkCount));
+    std::vector<std::thread> workers;
+    workers.reserve(nThreads);
+    for (unsigned ti = 0; ti < nThreads; ++ti) {
+        workers.emplace_back([&]() {
+            while (!compFailed.load()) {
+                uint32_t ci = nextChunk.fetch_add(1);
+                if (ci >= chunkCount) break;
+                size_t start = static_cast<size_t>(ci) * CHUNK_SZ;
+                size_t len = (std::min)(CHUNK_SZ, rawStream.size() - start);
+                chunkRawSizes[ci] = static_cast<uint32_t>(len);
+                if (!compressFastBuffer(rawStream.data() + start, len, compChunks[ci])) {
+                    compFailed.store(true);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    if (compFailed.load()) return false;
+
+    size_t totalArchSz = 16;
+    for (uint32_t ci = 0; ci < chunkCount; ++ci) totalArchSz += 8 + compChunks[ci].size();
+    outArchiveBytes.reserve(totalArchSz);
+    outArchiveBytes.insert(outArchiveBytes.end(), ARCHIVE_MAGIC_FAST, ARCHIVE_MAGIC_FAST + 8);
     outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&outFileCount), reinterpret_cast<const uint8_t*>(&outFileCount) + 4);
     outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&chunkCount), reinterpret_cast<const uint8_t*>(&chunkCount) + 4);
 
     for (uint32_t ci = 0; ci < chunkCount; ++ci) {
-        size_t start = static_cast<size_t>(ci) * CHUNK_SZ;
-        size_t len = (std::min)(CHUNK_SZ, rawStream.size() - start);
-        std::vector<uint8_t> comp;
-        if (!compressLzmsBuffer(rawStream.data() + start, len, comp)) return false;
-        uint32_t r32 = static_cast<uint32_t>(len);
-        uint32_t c32 = static_cast<uint32_t>(comp.size());
+        uint32_t r32 = chunkRawSizes[ci];
+        uint32_t c32 = static_cast<uint32_t>(compChunks[ci].size());
         outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&r32), reinterpret_cast<const uint8_t*>(&r32) + 4);
         outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&c32), reinterpret_cast<const uint8_t*>(&c32) + 4);
-        outArchiveBytes.insert(outArchiveBytes.end(), comp.begin(), comp.end());
+        outArchiveBytes.insert(outArchiveBytes.end(), compChunks[ci].begin(), compChunks[ci].end());
     }
     outCrc = crc32Update(0, outArchiveBytes.data(), outArchiveBytes.size());
     return true;
@@ -484,7 +508,9 @@ inline bool extractChunkedArchiveFromHandle(
     if (expectedCrc != 0 && crc32Update(0, arch.data(), arch.size()) != expectedCrc) {
         return false;
     }
-    if (std::memcmp(arch.data(), ARCHIVE_MAGIC, 8) != 0) return false;
+    bool isFast = (std::memcmp(arch.data(), ARCHIVE_MAGIC_FAST, 8) == 0);
+    bool isLegacy = (std::memcmp(arch.data(), ARCHIVE_MAGIC, 8) == 0);
+    if (!isFast && !isLegacy) return false;
 
     uint32_t fileCount = 0, chunkCount = 0;
     std::memcpy(&fileCount, arch.data() + 8, 4);
@@ -518,7 +544,10 @@ inline bool extractChunkedArchiveFromHandle(
             while (!decFailed.load()) {
                 uint32_t ci = nextChunk.fetch_add(1);
                 if (ci >= chunkCount) break;
-                if (!decompressLzmsBuffer(arch.data() + chunks[ci].compOff, chunks[ci].compSz, chunks[ci].rawSz, decChunks[ci])) {
+                bool okDec = isFast
+                    ? decompressFastBuffer(arch.data() + chunks[ci].compOff, chunks[ci].compSz, chunks[ci].rawSz, decChunks[ci])
+                    : decompressLzmsBuffer(arch.data() + chunks[ci].compOff, chunks[ci].compSz, chunks[ci].rawSz, decChunks[ci]);
+                if (!okDec) {
                     decFailed.store(true);
                     break;
                 }
@@ -540,8 +569,11 @@ inline bool extractChunkedArchiveFromHandle(
     }
 
     ensureDirectoryTree(destDir);
+    struct ParsedFile { std::wstring outPath; size_t dataOff; uint64_t size; };
+    std::vector<ParsedFile> files;
+    files.reserve(fileCount);
+    std::vector<std::wstring> dirsToEnsure;
     size_t rp = 0;
-    uint32_t writtenFiles = 0;
     while (rp + 2 <= rawStream.size()) {
         uint16_t pLen = 0;
         std::memcpy(&pLen, rawStream.data() + rp, 2);
@@ -556,30 +588,56 @@ inline bool extractChunkedArchiveFromHandle(
 
         std::wstring outPath = destDir + L"\\" + utf8ToWide(relUtf8);
         size_t slash = outPath.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) ensureDirectoryTree(outPath.substr(0, slash));
-
-        HANDLE hf = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf == INVALID_HANDLE_VALUE) return false;
-        uint64_t fRem = fSize;
-        size_t fOff = rp;
-        while (fRem > 0) {
-            DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(fRem, 4 * 1024 * 1024));
-            DWORD wr = 0;
-            if (!WriteFile(hf, rawStream.data() + fOff, chunk, &wr, nullptr) || wr != chunk) {
-                CloseHandle(hf);
-                return false;
-            }
-            fOff += wr;
-            fRem -= wr;
-        }
-        CloseHandle(hf);
+        if (slash != std::wstring::npos) dirsToEnsure.push_back(outPath.substr(0, slash));
+        files.push_back({ std::move(outPath), rp, fSize });
         rp += static_cast<size_t>(fSize);
-        ++writtenFiles;
-        if (onProgress && fileCount > 0 && (writtenFiles % 12 == 0 || writtenFiles == fileCount)) {
-            onProgress(55 + static_cast<int>((writtenFiles * 45) / fileCount));
-        }
     }
-    return true;
+
+    std::sort(dirsToEnsure.begin(), dirsToEnsure.end());
+    dirsToEnsure.erase(std::unique(dirsToEnsure.begin(), dirsToEnsure.end()), dirsToEnsure.end());
+    for (const auto& d : dirsToEnsure) {
+        ensureDirectoryTree(d);
+    }
+
+    std::atomic<size_t> nextFile{0};
+    std::atomic<size_t> writtenFiles{0};
+    std::atomic<bool> writeFailed{false};
+    unsigned nWrite = (std::max)(1u, (std::min)(4u, static_cast<unsigned>(files.size())));
+    std::vector<std::thread> wThreads;
+    wThreads.reserve(nWrite);
+    for (unsigned wi = 0; wi < nWrite; ++wi) {
+        wThreads.emplace_back([&]() {
+            while (!writeFailed.load()) {
+                size_t idx = nextFile.fetch_add(1);
+                if (idx >= files.size()) break;
+                const auto& pf = files[idx];
+                HANDLE hf = CreateFileW(pf.outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hf == INVALID_HANDLE_VALUE) {
+                    writeFailed.store(true);
+                    break;
+                }
+                uint64_t fRem = pf.size;
+                size_t fOff = pf.dataOff;
+                while (fRem > 0) {
+                    DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(fRem, 4 * 1024 * 1024));
+                    DWORD wr = 0;
+                    if (!WriteFile(hf, rawStream.data() + fOff, chunk, &wr, nullptr) || wr != chunk) {
+                        writeFailed.store(true);
+                        break;
+                    }
+                    fOff += wr;
+                    fRem -= wr;
+                }
+                CloseHandle(hf);
+                size_t wf = writtenFiles.fetch_add(1) + 1;
+                if (onProgress && !files.empty() && (wf % 12 == 0 || wf == files.size())) {
+                    onProgress(55 + static_cast<int>((wf * 45) / files.size()));
+                }
+            }
+        });
+    }
+    for (auto& wt : wThreads) wt.join();
+    return !writeFailed.load();
 }
 
 } // namespace tc::prt
