@@ -21,19 +21,22 @@ namespace {
 
 struct SplashState {
     std::atomic<bool> running{false};
+    std::atomic<bool> redrawPending{false};
     std::atomic<int> percent{0};
     std::mutex mtx;
     std::wstring subtitle = L"Zero-Trace Standalone Edition";
     std::wstring status = L"\u041f\u043e\u0434\u0433\u043e\u0442\u043e\u0432\u043a\u0430 Portable \u0441\u0440\u0435\u0434\u044b...";
-    HWND hwnd = nullptr;
-    DWORD tid = 0;
+    std::atomic<HWND> hwnd{nullptr};
+    std::atomic<DWORD> tid{0};
+    HANDLE readyEvt = nullptr;
     std::thread th;
 };
 
 constexpr UINT WM_SPLASH_REDRAW = WM_APP + 55;
 
 void drawSplash(SplashState* st) {
-    HWND hwnd = st->hwnd;
+    st->redrawPending.store(false);
+    HWND hwnd = st->hwnd.load();
     if (!hwnd || !IsWindow(hwnd)) return;
 
     int pct = st->percent.load();
@@ -180,11 +183,24 @@ LRESULT CALLBACK splashProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         drawSplash(st);
         return 0;
     }
+    if (msg == WM_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 void startSplash(SplashState& st) {
+    if (st.th.joinable()) st.th.join();
     st.running.store(true);
+    st.redrawPending.store(false);
+    st.hwnd.store(nullptr);
+    st.tid.store(0);
+    st.readyEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     st.th = std::thread([&st]() {
         Gdiplus::GdiplusStartupInput gi;
         ULONG_PTR tok = 0;
@@ -195,20 +211,28 @@ void startSplash(SplashState& st) {
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = L"KimerraPortableSplash";
         RegisterClassExW(&wc);
-        st.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+        HWND hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
                                   wc.lpszClassName, L"Kimerra Portable", WS_POPUP,
                                   0, 0, 420, 156, nullptr, nullptr, wc.hInstance, &st);
-        st.tid = GetCurrentThreadId();
+        st.hwnd.store(hw);
+        st.tid.store(GetCurrentThreadId());
+        if (st.readyEvt) SetEvent(st.readyEvt);
         drawSplash(&st);
         MSG msg{};
         while (st.running.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == WM_SPLASH_REDRAW) drawSplash(&st);
             else { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
-        if (st.hwnd) { DestroyWindow(st.hwnd); st.hwnd = nullptr; }
+        HWND curHw = st.hwnd.exchange(nullptr);
+        if (curHw && IsWindow(curHw)) DestroyWindow(curHw);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
         if (tok) Gdiplus::GdiplusShutdown(tok);
     });
+    if (st.readyEvt) {
+        WaitForSingleObject(st.readyEvt, 1500);
+        CloseHandle(st.readyEvt);
+        st.readyEvt = nullptr;
+    }
 }
 
 void updateSplash(SplashState& st, int pct, const std::wstring& txt) {
@@ -217,13 +241,21 @@ void updateSplash(SplashState& st, int pct, const std::wstring& txt) {
         std::lock_guard<std::mutex> lk(st.mtx);
         st.status = txt;
     }
-    if (st.hwnd) PostMessageW(st.hwnd, WM_SPLASH_REDRAW, 0, 0);
+    HWND hw = st.hwnd.load();
+    if (hw && !st.redrawPending.exchange(true)) {
+        PostMessageW(hw, WM_SPLASH_REDRAW, 0, 0);
+    }
 }
 
 void stopSplash(SplashState& st) {
     st.running.store(false);
-    if (st.tid) PostThreadMessageW(st.tid, WM_QUIT, 0, 0);
+    HWND hw = st.hwnd.load();
+    if (hw && IsWindow(hw)) PostMessageW(hw, WM_CLOSE, 0, 0);
+    DWORD t = st.tid.load();
+    if (t) PostThreadMessageW(t, WM_QUIT, 0, 0);
     if (st.th.joinable()) st.th.join();
+    st.tid.store(0);
+    st.hwnd.store(nullptr);
 }
 
 struct JunctionMapping {
@@ -431,11 +463,42 @@ void seedPortableTelemostRegistry() {
             RegSetValueExW(hKey, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(val),
                            static_cast<DWORD>((wcslen(val) + 1) * sizeof(wchar_t)));
         };
+        auto setDword = [&](const wchar_t* name, DWORD val) {
+            RegSetValueExW(hKey, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        };
         setStr(L"AutoUpdate", L"false");
+        setDword(L"AutoUpdateEnabled", 0);
+        setDword(L"SettingsAppUpdateAutoDownload", 0);
         setStr(L"AutostartMode", L"Off");
         setStr(L"AutostartInitialized", L"true");
         setStr(L"CloseAction", L"Quit");
         RegCloseKey(hKey);
+    }
+}
+
+void blockTelemostSetupMsi(const std::wstring& localYtDir) {
+    if (localYtDir.empty()) return;
+    std::wstring msiPath = localYtDir + L"\\Setup.msi";
+    DWORD attr = GetFileAttributesW(msiPath.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        SetFileAttributesW(msiPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(msiPath.c_str());
+    }
+    CreateDirectoryW(msiPath.c_str(), nullptr);
+    SetFileAttributesW(msiPath.c_str(), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+}
+
+void removeTelemostSetupMsiBlocker(const std::wstring& localYtDir) {
+    if (localYtDir.empty()) return;
+    std::wstring msiPath = localYtDir + L"\\Setup.msi";
+    DWORD attr = GetFileAttributesW(msiPath.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        SetFileAttributesW(msiPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            prt::deleteDirRecursiveSafe(msiPath);
+        } else {
+            DeleteFileW(msiPath.c_str());
+        }
     }
 }
 
@@ -462,6 +525,7 @@ bool shouldIncludeProfileFile(const std::string& relLower) {
         containsSeg(".sentry-native") || containsSeg("crashpad")) {
         return false;
     }
+    if (relLower == "setup.msi" || relLower.find("\\setup.msi") != std::string::npos) return false;
     if (relLower.size() >= 4) {
         std::string ext = relLower.substr(relLower.size() - 4);
         if (ext == ".log" || ext == ".tmp" || ext == ".old" || ext == ".bak" ||
@@ -581,6 +645,7 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
         );
     }
     CloseHandle(hSelf);
+    blockTelemostSetupMsi(session.profileDir + L"\\local_yt");
 
     updateSplash(splash, 92, L"\u0418\u0437\u043e\u043b\u044f\u0446\u0438\u044f \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f (Zero-Trace)...");
 
@@ -860,8 +925,12 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
         DWORD mySessionId = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &mySessionId);
 
+        auto isRealRegularFile = [](const std::wstring& path) -> bool {
+            DWORD a = GetFileAttributesW(path.c_str());
+            return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+        };
         auto hasTelemostInstallEvidence = [&]() -> bool {
-            if (prt::pathExistsAny(setupMsiPath)) return true;
+            if (isRealRegularFile(setupMsiPath)) return true;
             for (const auto& hi : g_pi.hostInstalls) {
                 if (!hi.hadExeBefore && prt::pathExistsAny(hi.dir)) return true;
             }
@@ -899,9 +968,12 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
         };
 
         if (findRunningTelemostInstaller()) {
-            updatePortableClosingSplash(36, L"\u041e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...");
+            updatePortableClosingSplash(32, L"\u041e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u044f \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0430 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...");
             DWORD waitStart = GetTickCount();
-            while (GetTickCount() - waitStart < 120000 && findRunningTelemostInstaller()) {
+            while (GetTickCount() - waitStart < 25000 && findRunningTelemostInstaller()) {
+                DWORD elapsed = GetTickCount() - waitStart;
+                int wpct = 32 + static_cast<int>((elapsed * 6) / 25000);
+                updatePortableClosingSplash(wpct, L"\u041e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u044f \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0430 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...");
                 Sleep(350);
             }
         }
@@ -984,56 +1056,38 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
             }
         }
 
-        std::wstring msiExtractDir = session.sandboxDir + L"\\msi_extract";
-        if (updatedRuntimeDir.empty() && prt::pathExistsAny(setupMsiPath)) {
-            uint64_t msiSz = 0;
-            FILETIME msiFt{};
-            if (getFileSizeAndMtime(setupMsiPath, msiSz, msiFt) && msiSz > 10ULL * 1024 * 1024) {
-                updatePortableClosingSplash(46, L"\u0420\u0430\u0441\u043f\u0430\u043a\u043e\u0432\u043a\u0430 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 (Zero-Trace)...");
-                prt::ensureDirectoryTree(msiExtractDir);
-                std::wstring cmd = L"msiexec.exe /a \"" + setupMsiPath + L"\" /qn TARGETDIR=\"" + msiExtractDir + L"\"";
-                STARTUPINFOW msiSi{};
-                msiSi.cb = sizeof(msiSi);
-                msiSi.dwFlags = STARTF_USESHOWWINDOW;
-                msiSi.wShowWindow = SW_HIDE;
-                PROCESS_INFORMATION msiPi{};
-                if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &msiSi, &msiPi)) {
-                    WaitForSingleObject(msiPi.hProcess, 90000);
-                    CloseHandle(msiPi.hThread);
-                    CloseHandle(msiPi.hProcess);
-                }
-                std::wstring extractedApp = findTelemostDirRecursive(msiExtractDir, 3);
-                if (!extractedApp.empty()) {
-                    ensureRedistDlls(extractedApp);
-                    if (validateTelemostRuntimeDir(extractedApp)) {
-                        updatedRuntimeDir = extractedApp;
-                    }
-                }
-            }
-        }
-
         if (!updatedRuntimeDir.empty() && validateTelemostRuntimeDir(updatedRuntimeDir)) {
-            updatePortableClosingSplash(60, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
+            updatePortableClosingSplash(40, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
             std::vector<uint8_t> rtArch;
             uint32_t rtCrc = 0, rfc = 0;
             uint64_t rRaw = 0;
-            if (prt::writeChunkedArchive(updatedRuntimeDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc) && !rtArch.empty()) {
+            auto onRtPct = [&](int pct) {
+                int sp = 40 + (pct * 24) / 100;
+                updatePortableClosingSplash(sp, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
+            };
+            if (prt::writeChunkedArchive(updatedRuntimeDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc, onRtPct) && !rtArch.empty()) {
                 if (writeBinaryBlob(session.sandboxDir + L"\\new_runtime.bin", rtArch) && !userExplicitQuit) {
                     relaunchAfterFlush = true;
                 }
             }
         }
-        prt::deleteDirRecursiveSafe(msiExtractDir);
+        removeTelemostSetupMsiBlocker(localYtDir);
         removeInstallerFilesInDir(localYtDir);
 
         // 5. Pack portable profile for fast trailer flush by ytc_flush watchdog
-        updatePortableClosingSplash(76, L"\u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u043f\u0440\u043e\u0444\u0438\u043b\u044f \u0438 \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a...");
+        updatePortableClosingSplash(66, L"\u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u043f\u0440\u043e\u0444\u0438\u043b\u044f \u0438 \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a...");
         std::vector<uint8_t> profArch;
         uint32_t profCrc = 0, fc = 0;
         uint64_t raw = 0;
-        if (prt::writeChunkedArchive(session.profileDir, shouldIncludeProfileFile, profArch, profCrc, raw, fc) && !profArch.empty()) {
+        auto onProfPct = [&](int pct) {
+            int sp = 66 + (pct * 20) / 100;
+            updatePortableClosingSplash(sp, L"\u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u043f\u0440\u043e\u0444\u0438\u043b\u044f \u0438 \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a...");
+        };
+        if (prt::writeChunkedArchive(session.profileDir, shouldIncludeProfileFile, profArch, profCrc, raw, fc, onProfPct) && !profArch.empty()) {
             writeBinaryBlob(session.sandboxDir + L"\\new_profile.bin", profArch);
         }
+    } else {
+        removeTelemostSetupMsiBlocker(localYtDir);
     }
 
     // 6. VERY LAST: Complete Zero-Trace Host Cleanup (install dirs, shortcuts, junctions, Registry)

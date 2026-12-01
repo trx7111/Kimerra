@@ -193,7 +193,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.3",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.4",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -229,11 +229,25 @@
       }
       if (NS.VoiceFx && typeof NS.VoiceFx.setSignalSender === "function") {
         NS.VoiceFx.setSignalSender(rtcSender);
+        if (typeof NS.VoiceFx.setRelayStateCallback === "function") {
+          NS.VoiceFx.setRelayStateCallback((connected) => {
+            if (!this.activeRoomId) return;
+            const vCh = this.voiceChannelId || this.activeChannelId;
+            if (connected && this.isVoiceFxTransmitting()) {
+              this._lastLocalMuteAt = Date.now();
+              this._applyNativeMicMuted(true).catch(() => {});
+            } else if (!connected && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
+              this._lastLocalMuteAt = Date.now();
+              this._applyNativeMicMuted(false).catch(() => {});
+            }
+          });
+        }
         NS.VoiceFx.profile = this.audioPrefs.voiceProfile || "standard";
         NS.VoiceFx.vadThreshold = this.audioPrefs.vadThreshold ?? 22;
         NS.VoiceFx.inputDeviceId = this.audioPrefs.inputDeviceId || "";
         NS.VoiceFx.setMicVolume(this.audioPrefs.micVolume ?? 100);
       }
+      this.validateAndSyncAudioDevices().catch(() => {});
 
       if (NS.Api.store) {
         NS.Api.store.subscribe(() => this.scheduleRefresh());
@@ -2197,9 +2211,74 @@
 
     _shouldMuteNativeForVoiceFx(peerGuids) {
       if (!this.isVoiceFxTransmitting()) return false;
-      const fx = this.audioPrefs && this.audioPrefs.voiceEffect;
-      const hasExplicitFx = !!(fx && fx !== "none");
-      return hasExplicitFx || (Array.isArray(peerGuids) && peerGuids.length > 0);
+      return !!(NS.VoiceFx && typeof NS.VoiceFx.hasConnectedOutgoingPeer === "function" && NS.VoiceFx.hasConnectedOutgoingPeer());
+    }
+
+    async validateAndSyncAudioDevices() {
+      if (!NS.Api || typeof NS.Api.nativeAudioDevices !== "function") return null;
+      try {
+        const res = await NS.Api.nativeAudioDevices();
+        if (!res || !res.ok) return res;
+        const ins = Array.isArray(res.inputs) ? res.inputs : [];
+        const outs = Array.isArray(res.outputs) ? res.outputs : [];
+        let changed = false;
+
+        if (this.audioPrefs.inputDeviceId && !ins.some((d) => d.id === this.audioPrefs.inputDeviceId)) {
+          this.audioPrefs.inputDeviceId = "";
+          localStorage.removeItem("tc_mic_device_id");
+          changed = true;
+        }
+        if (this.audioPrefs.outputDeviceId && !outs.some((d) => d.id === this.audioPrefs.outputDeviceId)) {
+          this.audioPrefs.outputDeviceId = "";
+          changed = true;
+        }
+        if (changed) this._saveAudioPrefs();
+
+        if (this.audioPrefs.inputDeviceId) {
+          await NS.Api.nativeSetDefaultAudioDevice(this.audioPrefs.inputDeviceId).catch(() => {});
+          if (this.audioPrefs.micVolume !== undefined && this.audioPrefs.micVolume !== 100) {
+            await NS.Api.nativeSetMicVolume(this.audioPrefs.inputDeviceId, Math.min(100, this.audioPrefs.micVolume)).catch(() => {});
+          }
+        } else if (res.defaultInput) {
+          await NS.Api.nativeSetDefaultAudioDevice(res.defaultInput).catch(() => {});
+        }
+
+        if (this.audioPrefs.outputDeviceId) {
+          await NS.Api.nativeSetDefaultAudioDevice(this.audioPrefs.outputDeviceId).catch(() => {});
+        } else if (res.defaultOutput && res.defaultCommOutput && res.defaultOutput !== res.defaultCommOutput) {
+          await NS.Api.nativeSetDefaultAudioDevice(res.defaultOutput).catch(() => {});
+        }
+
+        if (NS.VoiceFx) {
+          NS.VoiceFx.inputDeviceId = this.audioPrefs.inputDeviceId || "";
+        }
+        return res;
+      } catch {
+        return null;
+      }
+    }
+
+    async _resolveChromiumMicConstraint(prof) {
+      const isStandardPure = prof === "standard";
+      const isStudio = prof === "studio";
+      const base = isStandardPure
+        ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        : { echoCancellation: !isStudio, noiseSuppression: prof === "voice_isolation", autoGainControl: !isStudio };
+      try {
+        if (this.audioPrefs.inputDeviceId && NS.Api.nativeAudioDevices && navigator.mediaDevices?.enumerateDevices) {
+          const nat = await NS.Api.nativeAudioDevices();
+          const sel = nat && Array.isArray(nat.inputs) ? nat.inputs.find((d) => d.id === this.audioPrefs.inputDeviceId) : null;
+          if (sel && sel.name) {
+            const cDevs = await navigator.mediaDevices.enumerateDevices();
+            const cIns = cDevs.filter((d) => d.kind === "audioinput" && d.deviceId && d.deviceId !== "default" && d.deviceId !== "communications");
+            const clean = (s) => String(s || "").replace(/^(?:По умолчанию|Default|Связь|Communications)\s*-\s*/i, "").trim().toLowerCase();
+            const targetName = clean(sel.name);
+            const match = cIns.find((d) => clean(d.label) === targetName || clean(d.label).includes(targetName) || targetName.includes(clean(d.label)));
+            if (match) base.deviceId = { ideal: match.deviceId };
+          }
+        }
+      } catch {}
+      return base;
     }
 
     async setVoiceProfile(profile) {
@@ -2333,14 +2412,15 @@
       try {
         const prof = this.audioPrefs.voiceProfile || "standard";
         const isStandardPure = prof === "standard";
-        const isStudio = prof === "studio";
-        // Standard mode leaves mic untouched (telemost handles AEC/NS/AGC natively; passive tap for ring only)
-        const constraints = {
-          audio: isStandardPure
-            ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-            : { echoCancellation: !isStudio, noiseSuppression: prof === "voice_isolation", autoGainControl: !isStudio }
-        };
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        const audioCfg = await this._resolveChromiumMicConstraint(prof);
+        const constraints = { audio: audioCfg };
+        let stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+        } catch {
+          delete audioCfg.deviceId;
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+        }
         if (!this.activeRoomId && !this._vadPreviewOnly) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -2471,12 +2551,13 @@
       }
       await new Promise((r) => setTimeout(r, 60));
 
+      await this.validateAndSyncAudioDevices().catch(() => {});
+
       const myGuid = NS.Api.getMyGuid();
       const occs = (view && view.presenceByRoom.get(roomId)) || [];
       const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
-      const useVfxOnJoin = this._shouldMuteNativeForVoiceFx(peerGuids);
       await NS.Api.joinTelemostRoom(room.url, {
-        mic: !this.selfMuted && !useVfxOnJoin,
+        mic: !this.selfMuted,
         camera: false
       });
       this.startMicVad(false);

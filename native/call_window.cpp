@@ -427,6 +427,7 @@ void CallWindowManager::refreshWindows() {
             restoreCallWindow();
         }
         measuredCropBottom_.store(0);
+        measuredMinCallW_.store(0);
         lastAutoMeasureTick_ = 0;
         callHwnd_.store(foundCall);
         if (foundCall) {
@@ -647,8 +648,15 @@ void CallWindowManager::syncDockGeometry() {
 
     int effectiveCrop = (std::max)(cfg.cropBottom, measuredCropBottom_.load());
     int targetH = cfg.h + (std::max)(0, effectiveCrop);
+    (void)cfg.dpr;
+    int minSafeW = measuredMinCallW_.load();
+    int desiredW = (std::max)(cfg.w, minSafeW);
+    int shiftX = (desiredW > cfg.w) ? (desiredW - cfg.w) / 2 : 0;
+    int desiredX = cfg.x - shiftX;
+    int desiredY = cfg.y;
+
     if (justDocked) {
-        SetWindowPos(ch, HWND_TOP, cfg.x, cfg.y, cfg.w, targetH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SetWindowPos(ch, HWND_TOP, desiredX, desiredY, desiredW, targetH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
     RECT actual{};
@@ -658,26 +666,37 @@ void CallWindowManager::syncDockGeometry() {
 
     int actualW = actual.right - actual.left;
     int actualH = actual.bottom - actual.top;
-    int shiftX = (actualW > cfg.w) ? (actualW - cfg.w) / 2 : 0;
-    int desiredX = cfg.x - shiftX;
-    int desiredY = cfg.y;
-    int targetW = (std::max)(cfg.w, actualW);
 
-    if (curClient.x != desiredX || curClient.y != desiredY || actualH != targetH || actualW < cfg.w) {
-        SetWindowPos(ch, nullptr, desiredX, desiredY, targetW, targetH, SWP_NOACTIVATE | SWP_NOZORDER);
+    if (curClient.x != desiredX || curClient.y != desiredY || actualW != desiredW || actualH != targetH) {
+        SetWindowPos(ch, nullptr, desiredX, desiredY, desiredW, targetH, SWP_NOACTIVATE | SWP_NOZORDER);
         GetWindowRect(ch, &actual);
         actualW = actual.right - actual.left;
         actualH = actual.bottom - actual.top;
-        shiftX = (actualW > cfg.w) ? (actualW - cfg.w) / 2 : 0;
+        if (!justDocked && actualW > desiredW + 4) {
+            int clampedMin = (std::min)(1400, actualW);
+            if (clampedMin > measuredMinCallW_.load()) {
+                measuredMinCallW_.store(clampedMin);
+            }
+        }
     }
 
+    // Recompute horizontal centering using realized window width (handles Qt WM_GETMINMAXINFO minimums cleanly)
+    shiftX = (actualW > cfg.w) ? (actualW - cfg.w) / 2 : 0;
+    int finalX = cfg.x - shiftX;
+    POINT realizedClient{actual.left, actual.top};
+    ScreenToClient(mh, &realizedClient);
+    if (realizedClient.x != finalX || realizedClient.y != desiredY) {
+        SetWindowPos(ch, nullptr, finalX, desiredY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+
+    int visibleW = (std::min)(cfg.w, actualW);
     int rgnH = (std::min)(cfg.h, (std::max)(80, actualH - effectiveCrop));
-    if (!rgnApplied_ || shiftX != lastRgnX_ || cfg.w != lastRgnW_ || rgnH != lastRgnH_) {
-        HRGN rgn = CreateRectRgn(shiftX, 0, shiftX + cfg.w, rgnH);
+    if (!rgnApplied_ || shiftX != lastRgnX_ || visibleW != lastRgnW_ || rgnH != lastRgnH_) {
+        HRGN rgn = CreateRectRgn(shiftX, 0, shiftX + visibleW, rgnH);
         if (rgn && SetWindowRgn(ch, rgn, TRUE) != 0) {
             rgnApplied_ = true;
             lastRgnX_ = shiftX;
-            lastRgnW_ = cfg.w;
+            lastRgnW_ = visibleW;
             lastRgnH_ = rgnH;
         } else if (rgn) {
             DeleteObject(rgn);
@@ -858,6 +877,7 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
     RECT winRc{};
     GetWindowRect(ch, &winRc);
     int minControlTop = 0x7fffffff;
+    bool hasHorizScroll = false;
 
     if (SUCCEEDED(uia->ElementFromHandle(ch, &root)) && root) {
         IUIAutomationCondition* trueCond = nullptr;
@@ -869,6 +889,17 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
             for (int i = 0; i < len; ++i) {
                 IUIAutomationElement* el = nullptr;
                 if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+
+                CONTROLTYPEID ctype = 0;
+                el->get_CurrentControlType(&ctype);
+                if (ctype == UIA_ScrollBarControlTypeId) {
+                    RECT sb{};
+                    if (SUCCEEDED(el->get_CurrentBoundingRectangle(&sb)) &&
+                        (sb.right - sb.left) >= 80 && (sb.bottom - sb.top) > 0 &&
+                        (sb.right - sb.left) > (sb.bottom - sb.top) * 2) {
+                        hasHorizScroll = true;
+                    }
+                }
 
                 BSTR bautoid = nullptr;
                 el->get_CurrentAutomationId(&bautoid);
@@ -970,6 +1001,12 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
         if (dist >= 60 && dist <= 260) {
             measuredCropBottom_.store(dist);
         }
+    }
+    if (hasHorizScroll) {
+        int curW = static_cast<int>(winRc.right - winRc.left);
+        int nextMin = (std::min)(1400, curW + 120);
+        int prevMin = measuredMinCallW_.load();
+        if (nextMin > prevMin) measuredMinCallW_.store(nextMin);
     }
     isScreenSharing_.store(sharing);
     micToggleOn_.store(micT);

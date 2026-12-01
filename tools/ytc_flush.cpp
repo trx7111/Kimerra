@@ -245,11 +245,11 @@ bool writeFullRuntimeAndProfile(
         return false;
     }
 
-    for (int retry = 0; retry < 30; ++retry) {
+    for (int retry = 0; retry < 60; ++retry) {
         if (MoveFileExW(tmpExe.c_str(), portableExe.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return true;
         }
-        Sleep(50);
+        Sleep(80);
     }
     DeleteFileW(tmpExe.c_str());
     return false;
@@ -268,10 +268,10 @@ bool writeTrailerProfile(
     uint32_t profCrc = tc::prt::crc32Update(0, profBytes.data(), profBytes.size());
 
     HANDLE hExe = INVALID_HANDLE_VALUE;
-    for (int retry = 0; retry < 30; ++retry) {
+    for (int retry = 0; retry < 60; ++retry) {
         hExe = CreateFileW(portableExe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hExe != INVALID_HANDLE_VALUE) break;
-        Sleep(40);
+        Sleep(80);
     }
     if (hExe == INVALID_HANDLE_VALUE) return false;
 

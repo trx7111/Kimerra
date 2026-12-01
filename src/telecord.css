@@ -899,7 +899,7 @@ body:not(.tc-active) #tc-sidebar-resizer {
 .tc-friend-acts { display: flex; align-items: center; gap: 6px; }
 
 /* Active Call Stage */
-.tc-call-stage { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: #0d0e11; position: relative; overflow: hidden; }
+.tc-call-stage { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: #0d0e11; position: relative; overflow: hidden; container-type: inline-size; }
 #tc-dock-viewport {
   flex: 1 1 auto;
   min-height: 0;
@@ -938,34 +938,40 @@ body:not(.tc-active) #tc-sidebar-resizer {
 /* Bottom Discord Call Control Bar */
 .tc-call-dockbar {
   height: 70px;
-  padding: 0 18px;
+  padding: 0 12px;
   background: linear-gradient(180deg, rgba(13, 14, 17, 0) 0%, #111214 30%);
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
   position: relative;
-  gap: 12px;
+  gap: 8px;
   flex-shrink: 0;
   z-index: 12;
+  min-width: 0;
+}
+.tc-dockbar-spacer {
+  flex: 1 1 0;
+  min-width: 0;
 }
 .tc-dockbar-center {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: clamp(4px, 1.8cqw, 12px);
+  flex: 0 0 auto;
 }
 .tc-dockbar-right {
-  position: absolute;
-  right: 16px;
-  top: 50%;
-  transform: translateY(-50%);
+  flex: 1 1 0;
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: clamp(4px, 1cqw, 6px);
 }
 .tc-mini-ctl-btn {
-  width: 34px;
-  height: 34px;
+  width: clamp(26px, 6.2cqw, 34px);
+  height: clamp(26px, 6.2cqw, 34px);
+  flex-shrink: 0;
   border-radius: 8px;
   border: 1px solid var(--tc-border);
   background: rgba(255, 255, 255, 0.06);
@@ -1037,8 +1043,9 @@ body.tc-active.tc-stage-fullscreen #tc-center-stage {
   max-width: 100vw !important;
 }
 .tc-ctl-btn {
-  width: 46px;
-  height: 46px;
+  width: clamp(32px, 8cqw, 46px);
+  height: clamp(32px, 8cqw, 46px);
+  flex-shrink: 0;
   border-radius: 50%;
   border: none;
   background: var(--tc-bg-sidebar);
@@ -1052,7 +1059,7 @@ body.tc-active.tc-stage-fullscreen #tc-center-stage {
 .tc-ctl-btn:hover { background: #3f4147; transform: translateY(-1px); }
 .tc-ctl-btn.muted { background: #ffffff; color: #111214; }
 .tc-ctl-btn.stream-active { background: var(--tc-red); color: #ffffff; }
-.tc-ctl-btn.hangup { background: var(--tc-red); color: #ffffff; width: 56px; border-radius: 23px; }
+.tc-ctl-btn.hangup { background: var(--tc-red); color: #ffffff; width: clamp(38px, 10cqw, 56px); border-radius: 23px; }
 .tc-ctl-btn.hangup:hover { background: var(--tc-red-hover); }
 
 /* ==========================================================================
@@ -2169,6 +2176,7 @@ body.tc-active.tc-channel-mode .yamb-chat-header .ui-icon-button:not([data-test-
   font-weight: 600;
 }
 body.tc-active.tc-has-upd-banner #tc-update-banner { display: flex; }
+#tc-update-banner:empty { display: none !important; pointer-events: none !important; }
 .tc-upd-banner-btn {
   height: 23px;
   padding: 0 12px;
@@ -2283,6 +2291,8 @@ body.tc-block-ym-notif [data-test-tag*="onboarding" i],
 body.tc-block-ym-notif [data-test-tag*="whats-new" i],
 body.tc-block-ym-notif [data-test-tag="panel_update_available"],
 body.tc-block-ym-notif [name="panel_update_available"],
+body.tc-block-ym-notif [data-test-tag="panel_notifications_disabled"],
+body.tc-block-ym-notif [name="panel_notifications_disabled"],
 body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   display: none !important;
   height: 0 !important;

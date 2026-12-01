@@ -134,8 +134,8 @@
       this._shieldInstalled = true;
 
       const selfUi = this;
-      const tcOverlaySel = "#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu";
-      const tcAnySel = "#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu";
+      const tcOverlaySel = "#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover";
+      const tcAnySel = "#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, " + tcOverlaySel;
       let lastYandexPointerAt = 0;
 
       const isTeleCordField = (el) => {
@@ -153,8 +153,6 @@
             const t = e.target;
             if (t && t.nodeType === 1 && !t.closest(tcAnySel)) {
               lastYandexPointerAt = Date.now();
-            } else if (t && t.closest && t.closest(tcOverlaySel)) {
-              e.stopPropagation();
             }
           },
           true
@@ -167,7 +165,7 @@
         HTMLElement.prototype.__tcOrigFocus = origFocus;
         HTMLElement.prototype.focus = function (opts) {
           if (this && this.nodeType === 1 && !this.closest(tcAnySel)) {
-            if (selfUi.modalOpen || selfUi.settingsOpen || selfUi.popoutOpen || selfUi.ctxOpen) {
+            if (selfUi.modalOpen || selfUi.settingsOpen || selfUi.popoutOpen || selfUi.ctxOpen || selfUi.audioPopoverOpen) {
               return;
             }
             if (isTeleCordField(document.activeElement) && Date.now() - lastYandexPointerAt > 350) {
@@ -179,24 +177,15 @@
         HTMLElement.prototype.__tcFocusPatched = true;
       }
 
-      // Stop Yandex Messenger's window/document focus & keyboard hijackers in capture phase
-      for (const evName of ["focus", "blur", "focusin", "focusout", "keydown", "keyup", "keypress"]) {
-        window.addEventListener(
-          evName,
-          (e) => {
-            if (isTeleCordField(e.target) || isTeleCordField(document.activeElement)) {
-              if (evName === "keydown" && e.key === "Escape") {
-                if (this.ctxOpen) this.closeContextMenu();
-                else if (this.popoutOpen) this.closePopout();
-                else if (this.modalOpen) this.closeModal();
-                else if (this.settingsOpen) this.closeSettings();
-              }
-              e.stopImmediatePropagation();
-            }
-          },
-          true
-        );
-      }
+      // Cancel active hotkey capture safely if window loses focus
+      window.addEventListener("blur", () => {
+        if (this._recordingHotkeyId) {
+          this._recordingHotkeyId = null;
+          window.__tcHotkeyCaptured = null;
+          NS.Sync.setHotkeysRecording(false);
+          if (this.settingsOpen) this.renderSettings();
+        }
+      });
 
       // Capture-phase mouse wheel router so scroll works reliably inside all Kimerra panels
       window.addEventListener(
@@ -304,7 +293,6 @@
       const audioPop = document.createElement("div");
       audioPop.id = "tc-audio-popover";
       audioPop.addEventListener("click", (e) => e.stopPropagation());
-      audioPop.addEventListener("mousedown", (e) => e.stopPropagation());
       document.body.appendChild(audioPop);
 
       const modalRoot = document.createElement("div");
@@ -314,6 +302,16 @@
       const settingsRoot = document.createElement("div");
       settingsRoot.id = "tc-settings-root";
       document.body.appendChild(settingsRoot);
+
+      // Isolate Kimerra overlays at the bubble boundary (after targets inside Settings/Modals run!)
+      for (const ovEl of [ctx, popout, audioPop, modalRoot, settingsRoot]) {
+        for (const evName of ["mousedown", "pointerdown", "keydown", "keyup", "keypress"]) {
+          ovEl.addEventListener(evName, (e) => {
+            if (e.key === "Escape") return;
+            e.stopPropagation();
+          }, false);
+        }
+      }
 
       const toasts = document.createElement("div");
       toasts.id = "tc-toast-stack";
@@ -345,6 +343,17 @@
       });
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
+          if (this._recordingHotkeyId) {
+            if (this._recTimeout) {
+              clearTimeout(this._recTimeout);
+              this._recTimeout = null;
+            }
+            this._recordingHotkeyId = null;
+            window.__tcHotkeyCaptured = null;
+            NS.Sync.setHotkeysRecording(false);
+            if (this.settingsOpen) this.renderSettings();
+            return;
+          }
           const hadOverlay = this.ctxOpen || this.popoutOpen || this.audioPopoverOpen || this.modalOpen || this.settingsOpen;
           this.closeContextMenu();
           this.closePopout();
@@ -1996,6 +2005,7 @@
                     : gridHtml)}
             </div>
             <div class="tc-call-dockbar">
+              <div class="tc-dockbar-spacer"></div>
               <div class="tc-dockbar-center">
                 <button class="tc-ctl-btn ${NS.Sync.selfMuted || NS.Sync.selfServerMuted ? "muted" : ""}" data-act="toggle-mute" title="Микрофон">
                   ${NS.Sync.selfMuted || NS.Sync.selfServerMuted ? ICONS.micOff(20) : ICONS.mic(20)}
@@ -2790,6 +2800,7 @@
       `;
       root.classList.add("open");
       this.modalOpen = true;
+      NS.Sync.setHotkeysPaused(true);
       this.scheduleDockSync();
 
       root.onclick = (e) => { if (e.target === root) this.closeModal(); };
@@ -2802,6 +2813,7 @@
       this.modalOpen = false;
       this.els.modalRoot.classList.remove("open");
       this.els.modalRoot.innerHTML = "";
+      NS.Sync.setHotkeysPaused(!!this.settingsOpen);
       this.scheduleDockSync();
     }
 
@@ -3914,7 +3926,11 @@
       if (!this.settingsOpen) return;
       this.stopMicVuTest();
       this.stopCamPreview();
-      NS.Sync.setHotkeysPaused(false);
+      if (this._recTimeout) {
+        clearTimeout(this._recTimeout);
+        this._recTimeout = null;
+      }
+      NS.Sync.setHotkeysPaused(!!this.modalOpen);
       NS.Sync.setHotkeysRecording(false);
       this._recordingHotkeyId = null;
       window.__tcHotkeyCaptured = null;
@@ -3966,10 +3982,15 @@
         { id: "about", label: "О Kimerra", icon: ICONS.shield(16) }
       ];
 
-      NS.Sync.setHotkeysPaused(this.settingsTab === "hotkeys");
+      NS.Sync.setHotkeysPaused(true);
       if (this.settingsTab !== "hotkeys") {
+        if (this._recTimeout) {
+          clearTimeout(this._recTimeout);
+          this._recTimeout = null;
+        }
         NS.Sync.setHotkeysRecording(false);
         this._recordingHotkeyId = null;
+        window.__tcHotkeyCaptured = null;
       }
       const ovlPre = NS.Sync.getOverlayConfig();
       if (this.settingsTab === "overlay" && !ovlPre.preview) {
@@ -4018,9 +4039,36 @@
           </div>
         `;
       } else if (this.settingsTab === "voice") {
-        const devices = await NS.Api.getMediaDevices();
-        const mics = devices.filter((d) => d.kind === "audioinput");
-        const spks = devices.filter((d) => d.kind === "audiooutput");
+        const [natAudio, devices] = await Promise.all([
+          NS.Api.nativeAudioDevices ? NS.Api.nativeAudioDevices().catch(() => null) : Promise.resolve(null),
+          NS.Api.getMediaDevices()
+        ]);
+        const dedupMedia = (kind, fallbackPrefix) => {
+          const seen = new Set();
+          const out = [];
+          for (const d of devices) {
+            if (d.kind !== kind || !d.deviceId || d.deviceId === "default" || d.deviceId === "communications") continue;
+            const rawLbl = String(d.label || "").replace(/^(?:По умолчанию|Default|Связь|Communications)\s*-\s*/i, "").trim();
+            const label = rawLbl || `${fallbackPrefix} ${out.length + 1}`;
+            const key = label.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({ id: d.deviceId, name: label, isDefault: false });
+          }
+          return out;
+        };
+        const micOpts = (natAudio && natAudio.ok && Array.isArray(natAudio.inputs) && natAudio.inputs.length)
+          ? natAudio.inputs
+          : dedupMedia("audioinput", "Микрофон");
+        const spkOpts = (natAudio && natAudio.ok && Array.isArray(natAudio.outputs) && natAudio.outputs.length)
+          ? natAudio.outputs
+          : dedupMedia("audiooutput", "Динамики");
+        const selectedMicId = (NS.Sync.audioPrefs.inputDeviceId && micOpts.some((d) => d.id === NS.Sync.audioPrefs.inputDeviceId))
+          ? NS.Sync.audioPrefs.inputDeviceId
+          : ((micOpts.find((d) => d.isDefault) || micOpts[0] || {}).id || "");
+        const selectedSpkId = (NS.Sync.audioPrefs.outputDeviceId && spkOpts.some((d) => d.id === NS.Sync.audioPrefs.outputDeviceId))
+          ? NS.Sync.audioPrefs.outputDeviceId
+          : ((spkOpts.find((d) => d.isDefault) || spkOpts[0] || {}).id || "");
         const cams = devices.filter((d) => d.kind === "videoinput");
         const joinMuted = localStorage.getItem("tc_join_muted") === "1";
 
@@ -4030,13 +4078,13 @@
             <div>
               <label class="tc-field-label">Устройство ввода (Микрофон)</label>
               <select id="tc-sel-mic" class="tc-input">
-                ${mics.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Микрофон ${i + 1}`)}</option>`).join("") || `<option>По умолчанию</option>`}
+                ${micOpts.map((d) => `<option value="${esc(d.id)}" ${d.id === selectedMicId ? "selected" : ""}>${esc(d.name)}</option>`).join("") || `<option value="">По умолчанию</option>`}
               </select>
             </div>
             <div>
               <label class="tc-field-label">Устройство вывода (Динамики / Наушники)</label>
               <select id="tc-sel-spk" class="tc-input">
-                ${spks.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Динамики ${i + 1}`)}</option>`).join("") || `<option>По умолчанию</option>`}
+                ${spkOpts.map((d) => `<option value="${esc(d.id)}" ${d.id === selectedSpkId ? "selected" : ""}>${esc(d.name)}</option>`).join("") || `<option value="">По умолчанию</option>`}
               </select>
             </div>
             <div>
@@ -4559,7 +4607,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.3")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.4")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -4640,7 +4688,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.3")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.4")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -4708,11 +4756,16 @@
 
       const selMic = root.querySelector("#tc-sel-mic");
       if (selMic) {
-        const savedMic = localStorage.getItem("tc_mic_device_id");
-        if (savedMic) selMic.value = savedMic;
-        selMic.onchange = () => {
-          localStorage.setItem("tc_mic_device_id", selMic.value || "");
-          if (NS.Sync.activeRoomId) NS.Sync.startMicVad();
+        selMic.onchange = async () => {
+          await NS.Sync.setInputDevice(selMic.value || "");
+          this.toast("Микрофон переключён", "success");
+        };
+      }
+      const selSpk = root.querySelector("#tc-sel-spk");
+      if (selSpk) {
+        selSpk.onchange = async () => {
+          await NS.Sync.setOutputDevice(selSpk.value || "");
+          this.toast("Устройство вывода переключено", "success");
         };
       }
 
@@ -4760,8 +4813,14 @@
             return;
           }
           try {
-            const devId = root.querySelector("#tc-sel-mic")?.value;
-            this._vuStream = await navigator.mediaDevices.getUserMedia({ audio: devId ? { deviceId: devId } : true });
+            const devId = root.querySelector("#tc-sel-mic")?.value || "";
+            if (devId && devId !== NS.Sync.audioPrefs.inputDeviceId) {
+              await NS.Sync.setInputDevice(devId);
+            }
+            const audioConstraint = NS.Sync._resolveChromiumMicConstraint
+              ? await NS.Sync._resolveChromiumMicConstraint("standard")
+              : true;
+            this._vuStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
             const ac = new (window.AudioContext || window.webkitAudioContext)();
             const src = ac.createMediaStreamSource(this._vuStream);
             const an = ac.createAnalyser();
@@ -4844,6 +4903,10 @@
       root.querySelectorAll("[data-hk-rec]").forEach((btn) => {
         btn.onclick = async () => {
           const hkId = btn.dataset.hkRec;
+          if (this._recTimeout) {
+            clearTimeout(this._recTimeout);
+            this._recTimeout = null;
+          }
           if (this._recordingHotkeyId === hkId) {
             this._recordingHotkeyId = null;
             window.__tcHotkeyCaptured = null;
@@ -4853,6 +4916,10 @@
           }
           this._recordingHotkeyId = hkId;
           window.__tcHotkeyCaptured = async (cap) => {
+            if (this._recTimeout) {
+              clearTimeout(this._recTimeout);
+              this._recTimeout = null;
+            }
             window.__tcHotkeyCaptured = null;
             this._recordingHotkeyId = null;
             if (cap && cap.vk) {
@@ -4865,6 +4932,15 @@
             }
             this.renderSettings();
           };
+          this._recTimeout = setTimeout(async () => {
+            this._recTimeout = null;
+            if (this._recordingHotkeyId === hkId) {
+              this._recordingHotkeyId = null;
+              window.__tcHotkeyCaptured = null;
+              await NS.Sync.setHotkeysRecording(false).catch(() => {});
+              if (this.settingsOpen) this.renderSettings();
+            }
+          }, 15000);
           await NS.Sync.setHotkeysRecording(true);
           this.renderSettings();
         };

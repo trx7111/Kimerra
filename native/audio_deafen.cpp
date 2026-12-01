@@ -302,28 +302,37 @@ std::string AudioDeafener::listAudioDevicesJson() {
     HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool shouldUninit = SUCCEEDED(hrInit);
 
-    std::string defIn, defOut;
+    std::string defIn, defCommIn, defOut, defCommOut;
     std::string inputsJson = "[]", outputsJson = "[]";
 
     IMMDeviceEnumerator* en = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
         IMMDevice* dIn = nullptr;
-        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dIn)) && dIn) {
-            defIn = getDeviceIdUtf8(dIn);
-            dIn->Release();
-        } else if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &dIn)) && dIn) {
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &dIn)) && dIn) {
             defIn = getDeviceIdUtf8(dIn);
             dIn->Release();
         }
+        IMMDevice* dCommIn = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dCommIn)) && dCommIn) {
+            defCommIn = getDeviceIdUtf8(dCommIn);
+            dCommIn->Release();
+        }
+        if (defIn.empty()) defIn = defCommIn;
+        if (defCommIn.empty()) defCommIn = defIn;
+
         IMMDevice* dOut = nullptr;
-        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eCommunications, &dOut)) && dOut) {
-            defOut = getDeviceIdUtf8(dOut);
-            dOut->Release();
-        } else if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dOut)) && dOut) {
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dOut)) && dOut) {
             defOut = getDeviceIdUtf8(dOut);
             dOut->Release();
         }
+        IMMDevice* dCommOut = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eCommunications, &dCommOut)) && dCommOut) {
+            defCommOut = getDeviceIdUtf8(dCommOut);
+            dCommOut->Release();
+        }
+        if (defOut.empty()) defOut = defCommOut;
+        if (defCommOut.empty()) defCommOut = defOut;
 
         inputsJson = enumerateFlowJson(en, eCapture, defIn);
         outputsJson = enumerateFlowJson(en, eRender, defOut);
@@ -333,7 +342,9 @@ std::string AudioDeafener::listAudioDevicesJson() {
     if (shouldUninit) CoUninitialize();
     return std::string("{\"ok\":true,\"appVolume\":") + std::to_string(appVolume_.load()) +
            ",\"defaultInput\":" + jsonEscape(defIn) +
+           ",\"defaultCommInput\":" + jsonEscape(defCommIn) +
            ",\"defaultOutput\":" + jsonEscape(defOut) +
+           ",\"defaultCommOutput\":" + jsonEscape(defCommOut) +
            ",\"inputs\":" + inputsJson +
            ",\"outputs\":" + outputsJson + "}";
 }
@@ -361,6 +372,7 @@ bool AudioDeafener::setMicVolume(const std::string& deviceId, int percent) {
             IAudioEndpointVolume* epv = nullptr;
             if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
                                         reinterpret_cast<void**>(&epv))) && epv) {
+                if (clamped > 0) epv->SetMute(FALSE, nullptr);
                 ok = SUCCEEDED(epv->SetMasterVolumeLevelScalar(scalar, nullptr));
                 epv->Release();
             }
@@ -397,6 +409,37 @@ bool AudioDeafener::setDefaultAudioDevice(const std::string& deviceId) {
             HRESULT hr2 = pcv->SetDefaultEndpoint(wId.c_str(), eCommunications);
             ok = SUCCEEDED(hr1) || SUCCEEDED(hr2);
             pcv->Release();
+        }
+    }
+
+    // Guarantee selected capture endpoint is not muted at OS level
+    if (ok) {
+        IMMDeviceEnumerator* en = nullptr;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                       __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
+            IMMDevice* dev = nullptr;
+            if (SUCCEEDED(en->GetDevice(wId.c_str(), &dev)) && dev) {
+                IMMEndpoint* ep = nullptr;
+                EDataFlow flow = eRender;
+                if (SUCCEEDED(dev->QueryInterface(__uuidof(IMMEndpoint), reinterpret_cast<void**>(&ep))) && ep) {
+                    ep->GetDataFlow(&flow);
+                    ep->Release();
+                }
+                if (flow == eCapture) {
+                    IAudioEndpointVolume* epv = nullptr;
+                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                                reinterpret_cast<void**>(&epv))) && epv) {
+                        epv->SetMute(FALSE, nullptr);
+                        float curVol = 1.0f;
+                        if (SUCCEEDED(epv->GetMasterVolumeLevelScalar(&curVol)) && curVol < 0.02f) {
+                            epv->SetMasterVolumeLevelScalar(0.85f, nullptr);
+                        }
+                        epv->Release();
+                    }
+                }
+                dev->Release();
+            }
+            en->Release();
         }
     }
 

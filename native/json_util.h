@@ -181,4 +181,13 @@ inline int extractJsonInt(const std::string& json, const std::string& key, int d
     return static_cast<int>(v);
 }
 
+inline double extractJsonDouble(const std::string& json, const std::string& key, double defVal = 0.0) {
+    size_t p = 0;
+    if (!findJsonKeyPos(json, key, p)) return defVal;
+    char* end = nullptr;
+    double v = std::strtod(json.c_str() + p, &end);
+    if (end == json.c_str() + p) return defVal;
+    return v;
+}
+
 } // namespace tc

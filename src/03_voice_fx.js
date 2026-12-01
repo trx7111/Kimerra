@@ -59,37 +59,43 @@
   function createReverbImpulse(ctx, durSec = 1.8, decay = 2.4, lpHz = 3200) {
     const sr = ctx.sampleRate || 48000;
     const len = Math.max(2048, Math.floor(sr * durSec));
-    const buf = ctx.createBuffer(2, len, sr);
+    // Single-channel impulse guarantees identical L/R energy across ConvolverNode output
+    const buf = ctx.createBuffer(1, len, sr);
     const lpfAlpha = Math.min(0.95, Math.max(0.05, (2 * Math.PI * lpHz) / (sr + 2 * Math.PI * lpHz)));
-    for (let ch = 0; ch < 2; ch++) {
-      const data = buf.getChannelData(ch);
-      let prev = 0;
-      for (let i = 0; i < len; i++) {
-        const env = Math.pow(1 - i / len, decay);
-        const white = Math.random() * 2 - 1;
-        prev = prev + lpfAlpha * (white - prev);
-        data[i] = prev * env;
-      }
+    const data = buf.getChannelData(0);
+    let prev = 0;
+    for (let i = 0; i < len; i++) {
+      const env = Math.pow(1 - i / len, decay);
+      const white = Math.random() * 2 - 1;
+      prev = prev + lpfAlpha * (white - prev);
+      data[i] = prev * env;
     }
     return buf;
   }
 
   function createBitcrusher(ctx, bits = 7, crushHold = 4) {
-    const node = ctx.createScriptProcessor(1024, 1, 1);
+    const node = ctx.createScriptProcessor(1024, 2, 2);
     const step = Math.pow(0.5, Math.max(3, Math.min(12, bits)));
     let hold = 0;
     let held = 0;
     node.onaudioprocess = (ev) => {
-      const inp = ev.inputBuffer.getChannelData(0);
-      const out = ev.outputBuffer.getChannelData(0);
-      for (let i = 0; i < inp.length; i++) {
+      const inChs = ev.inputBuffer.numberOfChannels;
+      const outChs = ev.outputBuffer.numberOfChannels;
+      const in0 = ev.inputBuffer.getChannelData(0);
+      const in1 = inChs > 1 ? ev.inputBuffer.getChannelData(1) : null;
+      const out0 = ev.outputBuffer.getChannelData(0);
+      const out1 = outChs > 1 ? ev.outputBuffer.getChannelData(1) : null;
+      for (let i = 0; i < in0.length; i++) {
+        const s = in1 ? (in0[i] + in1[i]) * 0.5 : in0[i];
         if (hold <= 0) {
-          held = Math.round(inp[i] / step) * step;
+          held = Math.round(s / step) * step;
           hold = crushHold;
         }
         hold--;
-        out[i] = held;
+        out0[i] = held;
+        if (out1) out1[i] = held;
       }
+      for (let c = 2; c < outChs; c++) ev.outputBuffer.getChannelData(c).set(out0);
     };
     return node;
   }
@@ -114,7 +120,7 @@
     return (((a * t) - bNeg) * t + c) * t + x0;
   }
 
-  // Dual-head Hann-windowed granular pitch shifter with Hermite interpolation
+  // Dual-head Hann-windowed granular pitch shifter with Hermite interpolation (duplicates mono output to all channels)
   function createPitchShifter(ctx, pitchSemitones) {
     const bufSize = 16384;
     const ring = new Float32Array(bufSize);
@@ -122,14 +128,18 @@
     let phase = 0;
     const grainLen = pitchSemitones < 0 ? 3072 : 1600;
     const ratio = Math.pow(2, pitchSemitones / 12);
-    const node = ctx.createScriptProcessor(1024, 1, 1);
+    const node = ctx.createScriptProcessor(1024, 2, 2);
 
     node.onaudioprocess = (ev) => {
-      const inp = ev.inputBuffer.getChannelData(0);
-      const out = ev.outputBuffer.getChannelData(0);
+      const inChs = ev.inputBuffer.numberOfChannels;
+      const outChs = ev.outputBuffer.numberOfChannels;
+      const in0 = ev.inputBuffer.getChannelData(0);
+      const in1 = inChs > 1 ? ev.inputBuffer.getChannelData(1) : null;
+      const out0 = ev.outputBuffer.getChannelData(0);
+      const out1 = outChs > 1 ? ev.outputBuffer.getChannelData(1) : null;
       const speed = 1 - ratio;
-      for (let i = 0; i < inp.length; i++) {
-        ring[writeIdx] = inp[i];
+      for (let i = 0; i < in0.length; i++) {
+        ring[writeIdx] = in1 ? (in0[i] + in1[i]) * 0.5 : in0[i];
         phase += speed / grainLen;
         if (phase >= 1) phase -= 1;
         if (phase < 0) phase += 1;
@@ -142,10 +152,13 @@
         const sB = readHermite(ring, bufSize, writeIdx - dB);
         const wA = 0.5 * (1 - Math.cos(2 * Math.PI * pA));
         const wB = 0.5 * (1 - Math.cos(2 * Math.PI * pB));
-        out[i] = sA * wA + sB * wB;
+        const val = sA * wA + sB * wB;
+        out0[i] = val;
+        if (out1) out1[i] = val;
 
         writeIdx = (writeIdx + 1) % bufSize;
       }
+      for (let c = 2; c < outChs; c++) ev.outputBuffer.getChannelData(c).set(out0);
     };
     return node;
   }
@@ -170,15 +183,18 @@ class KimerraPitchProcessor extends AudioWorkletProcessor {
     return (((a * t) - (w + a)) * t + c) * t + x0;
   }
   process(inputs, outputs, params) {
-    const inp = inputs[0] && inputs[0][0];
-    const out = outputs[0] && outputs[0][0];
-    if (!inp || !out) return true;
+    const inList = inputs[0];
+    const outList = outputs[0];
+    if (!inList || !inList.length || !outList || !outList.length) return true;
+    const in0 = inList[0];
+    const in1 = inList.length > 1 ? inList[1] : null;
+    if (!in0) return true;
     const st = params.pitch[0] || 0;
     const ratio = Math.pow(2, st / 12);
     const grain = st < 0 ? 3072 : 1600;
     const speed = 1 - ratio;
-    for (let i = 0; i < inp.length; i++) {
-      this.ring[this.w] = inp[i];
+    for (let i = 0; i < in0.length; i++) {
+      this.ring[this.w] = in1 ? (in0[i] + in1[i]) * 0.5 : in0[i];
       this.ph += speed / grain;
       if (this.ph >= 1) this.ph -= 1;
       if (this.ph < 0) this.ph += 1;
@@ -187,7 +203,10 @@ class KimerraPitchProcessor extends AudioWorkletProcessor {
       const sB = this.readH(this.w - pB * grain);
       const wA = 0.5 * (1 - Math.cos(6.28318530718 * pA));
       const wB = 0.5 * (1 - Math.cos(6.28318530718 * pB));
-      out[i] = sA * wA + sB * wB;
+      const val = sA * wA + sB * wB;
+      for (let c = 0; c < outList.length; c++) {
+        outList[c][i] = val;
+      }
       this.w = (this.w + 1) % this.bufSize;
     }
     return true;
@@ -206,7 +225,14 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
           URL.revokeObjectURL(url);
           ctx.__kimerraWorkletReady = true;
         }
-        const aw = new AudioWorkletNode(ctx, "kimerra-pitch", { parameterData: { pitch: pitchSemitones } });
+        const aw = new AudioWorkletNode(ctx, "kimerra-pitch", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+          channelCount: 1,
+          channelCountMode: "explicit",
+          parameterData: { pitch: pitchSemitones }
+        });
         return aw;
       } catch {}
     }
@@ -511,6 +537,9 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       const dryG = ctx.createGain();
       dryG.gain.value = Math.max(0.35, 1 - (eff.reverbWet || 0.4) * 0.5);
       const conv = ctx.createConvolver();
+      conv.channelCount = 1;
+      conv.channelCountMode = "explicit";
+      conv.channelInterpretation = "speakers";
       conv.buffer = createReverbImpulse(ctx, eff.reverbSec, eff.reverbDecay || 2.3, eff.lp || 3600);
       const wetG = ctx.createGain();
       wetG.gain.value = eff.reverbWet || 0.5;
@@ -561,6 +590,8 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       this.vfxId = null;
 
       this._signalSender = null;
+      this._relayStateCallback = null;
+      this._lastRelayConnected = false;
       this._chatId = null;
       this._roomId = null;
       this._outPeers = new Map();
@@ -587,6 +618,31 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
 
     setSignalSender(fn) {
       this._signalSender = fn;
+    }
+
+    setRelayStateCallback(fn) {
+      this._relayStateCallback = typeof fn === "function" ? fn : null;
+    }
+
+    hasConnectedOutgoingPeer() {
+      for (const entry of this._outPeers.values()) {
+        const pc = entry && entry.pc;
+        if (!pc) continue;
+        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed" || pc.connectionState === "connected") {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    _notifyRelayState() {
+      const conn = this.hasConnectedOutgoingPeer();
+      if (conn !== this._lastRelayConnected) {
+        this._lastRelayConnected = conn;
+        if (this._relayStateCallback) {
+          try { this._relayStateCallback(conn); } catch {}
+        }
+      }
     }
 
     getIceConfig() {
@@ -664,10 +720,19 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       if (this.inputDeviceId && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
         try {
           const devs = await navigator.mediaDevices.enumerateDevices();
-          const audioIns = devs.filter((d) => d.kind === "audioinput" && d.deviceId);
+          const audioIns = devs.filter((d) => d.kind === "audioinput" && d.deviceId && d.deviceId !== "default" && d.deviceId !== "communications");
           const exact = audioIns.find((d) => d.deviceId === this.inputDeviceId);
           if (exact) {
-            baseAudio.deviceId = { exact: exact.deviceId };
+            baseAudio.deviceId = { ideal: exact.deviceId };
+          } else if (NS.Api && typeof NS.Api.nativeAudioDevices === "function") {
+            const nat = await NS.Api.nativeAudioDevices();
+            const sel = nat && Array.isArray(nat.inputs) ? nat.inputs.find((d) => d.id === this.inputDeviceId) : null;
+            if (sel && sel.name) {
+              const clean = (s) => String(s || "").replace(/^(?:По умолчанию|Default|Связь|Communications)\s*-\s*/i, "").trim().toLowerCase();
+              const targetName = clean(sel.name);
+              const matched = audioIns.find((d) => clean(d.label) === targetName || clean(d.label).includes(targetName) || targetName.includes(clean(d.label)));
+              if (matched) baseAudio.deviceId = { ideal: matched.deviceId };
+            }
           }
         } catch {}
       }
@@ -702,6 +767,9 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
 
       const src = ctx.createMediaStreamSource(stream);
       const inGain = ctx.createGain();
+      inGain.channelCount = 1;
+      inGain.channelCountMode = "explicit";
+      inGain.channelInterpretation = "speakers";
       inGain.gain.value = this._micGainValue;
       src.connect(inGain);
 
@@ -786,6 +854,7 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       }
       this._outPeers.clear();
       this._sentOffersTo.clear();
+      this._notifyRelayState();
     }
 
     _closeIncomingPeer(guid) {
@@ -862,6 +931,8 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
     async _createOfferForPeer(chatId, targetGuid) {
       const pc = new RTCPeerConnection(this.getIceConfig());
       this._outPeers.set(targetGuid, { pc });
+      pc.oniceconnectionstatechange = () => this._notifyRelayState();
+      pc.onconnectionstatechange = () => this._notifyRelayState();
       const track = this.outStream && this.outStream.getAudioTracks()[0];
       if (track) pc.addTrack(track, this.outStream);
 
@@ -976,29 +1047,61 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       }
     }
 
-    // Offline DSP self-test (verifies every preset & voice profile renders distinct 48kHz audio cleanly)
-    async testEffectDsp(effectId, profileId = "standard") {
+    // Offline 2-channel stereo DSP self-test (verifies every preset & voice profile outputs balanced audio on both channels)
+    async testEffectDsp(effectId, profileId = "standard", monoOnlyXlr = false) {
       const eff = this.getEffectMeta(effectId);
       const prof = PROFILES.includes(profileId) ? profileId : "standard";
       const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
       if (!OC) return { ok: false, error: "OfflineAudioContext missing" };
       const sr = 48000;
       const len = sr / 2;
-      const oac = new OC(1, len, sr);
+      const oac = new OC(2, len, sr);
       const osc = oac.createOscillator();
       osc.type = "sawtooth";
       osc.frequency.value = 180;
+
       const fxNodes = [osc];
-      let tail = await applyProfileChain(oac, osc, prof, 22, fxNodes, null);
+      const inGain = oac.createGain();
+      inGain.channelCount = 1;
+      inGain.channelCountMode = "explicit";
+      inGain.channelInterpretation = "speakers";
+      if (monoOnlyXlr) {
+        // Feed signal strictly into Left channel (R = silence), simulating single-channel XLR mic
+        const merger = oac.createChannelMerger(2);
+        osc.connect(merger, 0, 0);
+        merger.connect(inGain);
+        fxNodes.push(merger, inGain);
+      } else {
+        osc.connect(inGain);
+        fxNodes.push(inGain);
+      }
+
+      let tail = await applyProfileChain(oac, inGain, prof, 22, fxNodes, null);
       tail = await applyEffectChain(oac, tail, eff, fxNodes, (c, st) => Promise.resolve(createPitchShifter(c, st)));
       tail.connect(oac.destination);
       osc.start();
       const rendered = await oac.startRendering();
-      const data = rendered.getChannelData(0);
-      let sq = 0;
-      for (let i = 0; i < data.length; i++) sq += data[i] * data[i];
-      const rms = Math.sqrt(sq / data.length);
-      return { ok: rms > 0.01, id: eff.id, name: eff.name, profile: prof, rms: Number(rms.toFixed(4)) };
+      const dL = rendered.getChannelData(0);
+      const dR = rendered.getChannelData(1);
+      let sqL = 0, sqR = 0;
+      for (let i = 0; i < len; i++) {
+        sqL += dL[i] * dL[i];
+        sqR += dR[i] * dR[i];
+      }
+      const rmsL = Math.sqrt(sqL / len);
+      const rmsR = Math.sqrt(sqR / len);
+      const maxRms = Math.max(rmsL, rmsR, 1e-6);
+      const balanced = Math.abs(rmsL - rmsR) / maxRms < 0.2;
+      return {
+        ok: rmsL > 0.01 && rmsR > 0.01 && balanced,
+        id: eff.id,
+        name: eff.name,
+        profile: prof,
+        rms: Number(rmsL.toFixed(4)),
+        rmsL: Number(rmsL.toFixed(4)),
+        rmsR: Number(rmsR.toFixed(4)),
+        balanced
+      };
     }
   }
 

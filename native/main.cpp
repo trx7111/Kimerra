@@ -491,7 +491,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 "window.__tcHotkeyCaptured && window.__tcHotkeyCaptured({vk:" + std::to_string(vk) +
                 ",modifiers:" + std::to_string(mods) + ",label:" + tc::jsonEscape(label) + "})"
             );
-        }
+        },
+        pi.dwProcessId
     );
 
     cdp.start(cdpPort, bootstrapScript, [&](const std::string& path, const std::string& body) -> std::string {
@@ -528,6 +529,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             cfg.w = tc::extractJsonInt(body, "w", 0);
             cfg.h = tc::extractJsonInt(body, "h", 0);
             cfg.cropBottom = tc::extractJsonInt(body, "cropBottom", 0);
+            cfg.dpr = tc::extractJsonDouble(body, "dpr", 1.0);
+            if (cfg.dpr < 0.75 || cfg.dpr > 4.0) cfg.dpr = 1.0;
             callMgr.setDockConfig(cfg);
             return R"({"ok":true})";
         }
@@ -693,7 +696,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 HWND mh = callMgr.getMainHwnd();
                 if (mh && IsWindow(mh)) PostMessageW(mh, WM_CLOSE, 0, 0);
             }
-            if (WaitForSingleObject(pi.hProcess, 3500) == WAIT_TIMEOUT) {
+            bool exitedCleanly = false;
+            for (int w = 0; w < 12; ++w) {
+#ifdef YT_PORTABLE
+                tc::updatePortableClosingSplash(14 + w, L"\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u0435 Yandex Telemost...");
+#endif
+                if (WaitForSingleObject(pi.hProcess, 250) == WAIT_OBJECT_0) {
+                    exitedCleanly = true;
+                    break;
+                }
+            }
+            if (!exitedCleanly) {
                 terminateProcessTree(pi.dwProcessId);
                 WaitForSingleObject(pi.hProcess, 1000);
             }
@@ -704,7 +717,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // Clean teardown: restore audio & window styles, stop background threads
 #ifdef YT_PORTABLE
     tc::showPortableClosingSplash();
+    tc::updatePortableClosingSplash(28, L"\u041e\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0430 \u0441\u043b\u0443\u0436\u0431 Kimerra...");
 #endif
+    if (hJob) {
+        CloseHandle(hJob);
+        hJob = nullptr;
+    }
     if (timerActive) {
         timeEndPeriod(1);
         timerActive = false;

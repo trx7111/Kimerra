@@ -27,7 +27,7 @@ public:
     HotkeyManager() = default;
     ~HotkeyManager();
 
-    void start(HotkeyCallback cb, CaptureCallback capCb = nullptr);
+    void start(HotkeyCallback cb, CaptureCallback capCb = nullptr, DWORD targetPid = 0);
     void stop();
     bool setHotkeysFromJson(const std::string& json);
     void setPaused(bool paused);
@@ -39,10 +39,11 @@ private:
     static LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam);
     static UINT currentModifiers();
     static std::string vkToLabel(UINT vk, UINT mods);
-    void handleInputEvent(UINT vk, bool isDown, bool isSynthetic);
+    bool handleInputEvent(UINT vk, bool isDown, bool isSynthetic);
 
     static HotkeyManager* sInstance_;
 
+    DWORD targetPid_ = 0;
     HotkeyCallback cb_;
     CaptureCallback capCb_;
     std::atomic<bool> running_{false};

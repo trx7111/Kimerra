@@ -13,10 +13,11 @@ HotkeyManager::~HotkeyManager() {
     stop();
 }
 
-void HotkeyManager::start(HotkeyCallback cb, CaptureCallback capCb) {
+void HotkeyManager::start(HotkeyCallback cb, CaptureCallback capCb, DWORD targetPid) {
     if (running_.load()) return;
     cb_ = std::move(cb);
     capCb_ = std::move(capCb);
+    targetPid_ = targetPid;
     running_.store(true);
     worker_ = std::thread(&HotkeyManager::threadLoop, this);
 }
@@ -159,28 +160,37 @@ std::string HotkeyManager::vkToLabel(UINT vk, UINT mods) {
     return out + key;
 }
 
-void HotkeyManager::handleInputEvent(UINT vk, bool isDown, bool isSynthetic) {
-    if (vk == 0 || isModifierVk(vk)) return;
+bool HotkeyManager::handleInputEvent(UINT vk, bool isDown, bool isSynthetic) {
+    if (vk == 0 || isModifierVk(vk)) return false;
 
     if (recording_.load()) {
-        if (!isDown) return;
+        if (!isDown) return false;
+        // Only swallow/capture when foreground window belongs to Kimerra/Telemost
+        if (targetPid_ != 0) {
+            HWND fg = GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (fg) GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid != targetPid_ && fgPid != GetCurrentProcessId()) {
+                return false;
+            }
+        }
         DWORD tid = threadId_.load();
         if (vk == VK_ESCAPE) {
             recording_.store(false);
             if (tid != 0) PostThreadMessageW(tid, WM_TC_HOTKEY_CAPTURED, 0, 0);
-            return;
+            return true;
         }
         recording_.store(false);
         UINT mods = currentModifiers();
         if (tid != 0) PostThreadMessageW(tid, WM_TC_HOTKEY_CAPTURED, static_cast<WPARAM>(vk), static_cast<LPARAM>(mods));
-        return;
+        return true;
     }
 
-    if (paused_.load() || isSynthetic) return;
+    if (paused_.load() || isSynthetic) return false;
 
     UINT mods = currentModifiers();
     DWORD tid = threadId_.load();
-    if (tid == 0) return;
+    if (tid == 0) return false;
 
     std::lock_guard<std::mutex> lk(mtx_);
     for (size_t i = 0; i < bindings_.size(); ++i) {
@@ -198,6 +208,7 @@ void HotkeyManager::handleInputEvent(UINT vk, bool isDown, bool isSynthetic) {
             }
         }
     }
+    return false;
 }
 
 LRESULT CALLBACK HotkeyManager::lowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -207,7 +218,9 @@ LRESULT CALLBACK HotkeyManager::lowLevelKeyboardProc(int nCode, WPARAM wParam, L
         bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
         if (kb && (isDown || isUp)) {
             bool isSyn = (kb->flags & LLKHF_INJECTED) != 0;
-            sInstance_->handleInputEvent(kb->vkCode, isDown, isSyn);
+            if (sInstance_->handleInputEvent(kb->vkCode, isDown, isSyn)) {
+                return 1;
+            }
         }
     }
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -233,7 +246,9 @@ LRESULT CALLBACK HotkeyManager::lowLevelMouseProc(int nCode, WPARAM wParam, LPAR
             }
             if (valid) {
                 bool isSyn = (ms->flags & LLMHF_INJECTED) != 0;
-                sInstance_->handleInputEvent(vk, isDown, isSyn);
+                if (sInstance_->handleInputEvent(vk, isDown, isSyn)) {
+                    return 1;
+                }
             }
         }
     }

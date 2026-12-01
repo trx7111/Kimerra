@@ -110,7 +110,7 @@
 
       const isInsideTc = (el) => !el || (el.id && el.id.startsWith("tc-")) || !!el.closest("#tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover");
 
-      document.querySelectorAll("[data-test-tag='panel_update_available'], [name='panel_update_available']").forEach((el) => {
+      document.querySelectorAll("[data-test-tag='panel_update_available'], [name='panel_update_available'], [data-test-tag='panel_notifications_disabled'], [name='panel_notifications_disabled']").forEach((el) => {
         if (!isInsideTc(el)) el.setAttribute("data-tc-hidden-upd", "1");
       });
 
@@ -118,15 +118,21 @@
       for (const b of btns) {
         if (isInsideTc(b)) continue;
         const bt = (b.textContent || "").trim();
-        if (!/^(Обновить|Перезапустить)$/i.test(bt)) continue;
+        const isUpdBtn = /^(Обновить|Перезапустить)$/i.test(bt);
+        const isNotifBtn = /^Включить в настройках$/i.test(bt);
+        if (!isUpdBtn && !isNotifBtn) continue;
         let cur = b.parentElement;
-        for (let hop = 0; hop < 4 && cur && cur !== document.body && cur !== document.documentElement; hop++) {
+        for (let hop = 0; hop < 8 && cur && cur !== document.body && cur !== document.documentElement; hop++) {
           if (isInsideTc(cur)) break;
-          if (cur.classList && cur.classList.contains("yamb-root")) break;
+          if (cur.classList && (cur.classList.contains("yamb-root") || cur.classList.contains("yamb-root__layout"))) break;
+          if (cur.querySelector && cur.querySelector(".yamb-root__layout")) break;
           const txt = (cur.textContent || "").trim();
-          if (txt.length < 180 && /Доступна новая версия/i.test(txt)) {
+          const matchesBanner = isUpdBtn
+            ? /Доступна новая версия/i.test(txt)
+            : /Уведомления выключены|в системных настройках/i.test(txt);
+          if (txt.length < 240 && matchesBanner) {
             const p = cur.parentElement;
-            if (!p || p === document.body || (p.textContent || "").trim().length > 220) {
+            if (!p || p === document.body || (p.textContent || "").trim().length > 240) {
               cur.setAttribute("data-tc-hidden-upd", "1");
               break;
             }
@@ -135,6 +141,14 @@
           cur = cur.parentElement;
         }
       }
+
+      document.querySelectorAll(".yamb-root > *").forEach((child) => {
+        if (isInsideTc(child) || (child.classList && child.classList.contains("yamb-root__layout"))) return;
+        const txt = (child.textContent || "").trim();
+        if (txt.length > 0 && txt.length < 240 && /Уведомления выключены|в системных настройках|Доступна новая версия/i.test(txt)) {
+          child.setAttribute("data-tc-hidden-upd", "1");
+        }
+      });
     }
 
     installNotificationBlocker() {
@@ -144,6 +158,8 @@
         st.textContent =
           "body.tc-block-ym-notif [data-test-tag=\"panel_update_available\"]," +
           "body.tc-block-ym-notif [name=\"panel_update_available\"]," +
+          "body.tc-block-ym-notif [data-test-tag=\"panel_notifications_disabled\"]," +
+          "body.tc-block-ym-notif [name=\"panel_notifications_disabled\"]," +
           "body.tc-block-ym-notif [data-tc-hidden-upd=\"1\"]{display:none!important;height:0!important;min-height:0!important;overflow:hidden!important;}";
         (document.head || document.documentElement).appendChild(st);
       }
@@ -195,10 +211,20 @@
         }
         return new OrigNotif(title, options);
       }
-      WrappedNotification.permission = OrigNotif.permission;
-      WrappedNotification.requestPermission = OrigNotif.requestPermission
-        ? (...args) => OrigNotif.requestPermission.apply(OrigNotif, args)
-        : () => Promise.resolve("denied");
+      try {
+        Object.defineProperty(WrappedNotification, "permission", {
+          get() { return self.blockYandexNotifications ? "granted" : OrigNotif.permission; },
+          configurable: true
+        });
+      } catch {
+        WrappedNotification.permission = OrigNotif.permission;
+      }
+      WrappedNotification.requestPermission = (...args) => {
+        if (self.blockYandexNotifications) return Promise.resolve("granted");
+        return OrigNotif.requestPermission
+          ? OrigNotif.requestPermission.apply(OrigNotif, args)
+          : Promise.resolve("denied");
+      };
       try {
         WrappedNotification.prototype = OrigNotif.prototype;
         window.Notification = WrappedNotification;
@@ -1116,7 +1142,10 @@
         window.bridge.sendMessage = function (msg) {
           try {
             const meth = msg && msg.data && msg.data.method ? String(msg.data.method) : "";
-            if (self.blockYandexNotifications && meth && /(notif|toast|alert|balloon|flash)/i.test(meth) && !/(joinMeeting|focusMeeting)/i.test(meth)) {
+            if (self.blockYandexNotifications && meth &&
+                (/^(show|display|send|create|flash|open)?.*(toast|balloon|popup)/i.test(meth) ||
+                 /^(show|display|send|create|open)(notification|systemnotification|desktopnotification|alert)$/i.test(meth)) &&
+                !/(joinMeeting|focusMeeting|handleNotificationBannerAction|dismiss|hide|close|permission|settings)/i.test(meth)) {
               return;
             }
           } catch {}
@@ -1127,8 +1156,18 @@
         window.bridge.onMessageIncoming.connect((raw) => {
           try {
             const msg = typeof raw === "string" ? JSON.parse(raw) : raw;
-            if (!msg || msg.type !== "request" || !msg.data) return;
+            if (!msg || !msg.data) return;
             const { method, payload } = msg.data;
+            if (method === "setNotificationBanner" && self.blockYandexNotifications && payload &&
+                (payload.preset === "notifications_disabled" || payload.preset === "update_available")) {
+              setTimeout(() => {
+                self.sendQtBridge("handleNotificationBannerAction", {
+                  preset: String(payload.preset),
+                  action: "dismiss"
+                }).catch(() => {});
+              }, 50);
+            }
+            if (msg.type !== "request") return;
             if (method === "handleMeetingConnect") {
               this.callState.inCall = true;
               this.callState.meetingUrl = (payload && payload.meetingId) || this.callState.meetingUrl;
@@ -1150,6 +1189,15 @@
       } catch (e) {
         console.warn("[TeleCord] Qt bridge hook warning:", e);
       }
+      setTimeout(() => {
+        if (!self.blockYandexNotifications || typeof document === "undefined") return;
+        const bodyTxt = document.body ? (document.body.innerText || "") : "";
+        if (document.querySelector("[data-tc-hidden-upd='1']") ||
+            /Уведомления выключены|в системных настройках|Доступна новая версия/i.test(bodyTxt)) {
+          self.sendQtBridge("handleNotificationBannerAction", { preset: "notifications_disabled", action: "dismiss" }).catch(() => {});
+          self.sendQtBridge("handleNotificationBannerAction", { preset: "update_available", action: "dismiss" }).catch(() => {});
+        }
+      }, 350);
     }
 
     onBridgeEvent(fn) {
