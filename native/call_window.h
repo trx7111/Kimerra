@@ -97,6 +97,7 @@ private:
     std::atomic<int> measuredCropBottom_{0};
     DWORD lastAutoMeasureTick_ = 0;
     bool mainResized_ = false;
+    bool loginResized_ = false;
     LONG_PTR savedCallStyle_ = 0;
     LONG_PTR savedCallExStyle_ = 0;
     HWND savedCallOwner_ = nullptr;

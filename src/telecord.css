@@ -2280,6 +2280,12 @@ body.tc-block-ym-notif [class*="whats-new" i]:not([class*="tc-"]),
 body.tc-block-ym-notif [class*="WhatsNew"]:not([class*="tc-"]),
 body.tc-block-ym-notif [class*="promo-popup" i]:not([class*="tc-"]),
 body.tc-block-ym-notif [data-test-tag*="onboarding" i],
-body.tc-block-ym-notif [data-test-tag*="whats-new" i] {
+body.tc-block-ym-notif [data-test-tag*="whats-new" i],
+body.tc-block-ym-notif [data-test-tag="panel_update_available"],
+body.tc-block-ym-notif [name="panel_update_available"],
+body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   display: none !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
 }

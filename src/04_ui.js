@@ -591,9 +591,12 @@
         el.removeAttribute("data-tc-promo-hidden");
         el.removeAttribute("data-tc-hidden");
       });
+      if (NS.Api && typeof NS.Api.syncYandexUpdateBannerVisibility === "function") {
+        NS.Api.syncYandexUpdateBannerVisibility();
+      }
       if (!NS.Api.blockYandexNotifications) return;
       document.querySelectorAll(".ui-popup, [role='dialog'], [class*='onboarding' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='promo' i]").forEach((el) => {
-        if (!el || (el.id && el.id.startsWith("tc-")) || el.closest("#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) return;
+        if (!el || (el.id && el.id.startsWith("tc-")) || el.closest("#tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) return;
         const txt = el.textContent || "";
         const cls = String(el.className || "");
         if (/Ширину колонок можно менять|Потяните границу списка чатов|А что ещё\?/i.test(txt) ||
@@ -3990,6 +3993,7 @@
       }
       navHtml += `</div></div>`;
 
+      try {
       let paneHtml = `<div class="tc-settings-content tc-scroll"><div class="tc-settings-pane">`;
 
       if (this.settingsTab === "account") {
@@ -4508,7 +4512,7 @@
           </div>
         `;
       } else if (this.settingsTab === "system") {
-        const sys = await NS.Api.nativeGetSystemPrefs().catch(() => ({ ok: true, gpuAccel: true, autoStart: false }));
+        const sys = (await NS.Api.nativeGetSystemPrefs().catch(() => null)) || { ok: true, gpuAccel: true, autoStart: false };
         paneHtml += `
           <h2>Система и производительность</h2>
           <div class="tc-settings-card">
@@ -4555,7 +4559,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.0")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.3")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -4612,7 +4616,7 @@
               <div class="tc-info-banner">
                 ${ICONS.shield(18)}
                 <div>
-                  <div><b>Портативный режим (Единый файл KimerraPortable.exe):</b> при обновлении Kimerra с GitHub загружается только компактная часть самой оболочки (~1.4 МБ через HTTP Range), а ваш аккаунт и встроенный Телемост переносятся внутри одного `.exe` без лишних файлов на ПК.</div>
+                  <div><b>Портативный режим (Единый файл KimerraPortable.exe):</b> при обновлении Kimerra с GitHub загружается только компактная часть самой оболочки (~1.4 МБ через HTTP Range), а ваш аккаунт и встроенный Телемост переносятся внутри одного .exe без лишних файлов на ПК.</div>
                   <div style="color:var(--tc-text-muted);font-size:12px;margin-top:2px">Если сам Яндекс Телемост обновится внутри сессии, Kimerra автоматически встроит обновлённый Телемост обратно в единый KimerraPortable.exe и удалит все временные/системные следы.</div>
                 </div>
               </div>
@@ -4636,7 +4640,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.0")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.3")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -5091,6 +5095,33 @@
 
       const qBtn = root.querySelector("#tc-set-quit");
       if (qBtn) qBtn.onclick = () => NS.Api.nativeQuit();
+      } catch (err) {
+        console.error("[Kimerra] renderSettings error:", err);
+        root.innerHTML = `
+          ${navHtml}
+          <div class="tc-settings-content tc-scroll"><div class="tc-settings-pane">
+            <h2>Ошибка отображения вкладки</h2>
+            <div class="tc-info-banner" style="border-color:rgba(218,55,60,0.45)">
+              ${ICONS.info(18)}
+              <div>${esc((err && err.message) || String(err))}</div>
+            </div>
+          </div></div>
+          <button class="tc-esc-close" data-s-close title="Закрыть настройки (Esc)">
+            <span class="tc-esc-circle">${ICONS.close(16)}</span>
+            <span style="font-size:11px;font-weight:700">ESC</span>
+          </button>
+        `;
+        root.querySelectorAll("[data-stab]").forEach((b) => {
+          b.onclick = () => {
+            this.stopMicVuTest();
+            this.stopCamPreview();
+            this.settingsTab = b.dataset.stab;
+            this.renderSettings();
+          };
+        });
+        const escClose = root.querySelector("[data-s-close]");
+        if (escClose) escClose.onclick = () => this.closeSettings();
+      }
     }
   }
 

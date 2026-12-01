@@ -280,6 +280,7 @@ void CallWindowManager::refreshWindows() {
             // Unauthenticated login window may close and reopen as main Telemost window
             mainSeen_ = false;
             mainResized_ = false;
+            loginResized_ = false;
             mainMissingSince_ = 0;
         } else {
             DWORD now = GetTickCount();
@@ -340,7 +341,43 @@ void CallWindowManager::refreshWindows() {
                         }
                     }
                 }
+            } else if (!loginResized_) {
+                loginResized_ = true;
+                if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
+                if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+                SetWindowTextW(mh, L"Kimerra \u2014 \u0412\u0445\u043e\u0434 \u0432 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+                RECT cur{};
+                GetWindowRect(mh, &cur);
+                int curW = cur.right - cur.left;
+                int curH = cur.bottom - cur.top;
+                if ((curW < 920 || curH < 720) && !IsZoomed(mh)) {
+                    RECT wa{};
+                    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+                    int targetW = (std::max)(curW, (std::min)(980, static_cast<int>(wa.right - wa.left - 32)));
+                    int targetH = (std::max)(curH, (std::min)(780, static_cast<int>(wa.bottom - wa.top - 32)));
+                    int x = wa.left + ((wa.right - wa.left) - targetW) / 2;
+                    int y = wa.top + ((wa.bottom - wa.top) - targetH) / 2;
+                    SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
             }
+        }
+    } else if (!authReady_.load() && !loginResized_ && mh && IsWindow(mh)) {
+        loginResized_ = true;
+        if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
+        if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+        SetWindowTextW(mh, L"Kimerra \u2014 \u0412\u0445\u043e\u0434 \u0432 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        RECT cur{};
+        GetWindowRect(mh, &cur);
+        int curW = cur.right - cur.left;
+        int curH = cur.bottom - cur.top;
+        if ((curW < 920 || curH < 720) && !IsZoomed(mh)) {
+            RECT wa{};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+            int targetW = (std::max)(curW, (std::min)(980, static_cast<int>(wa.right - wa.left - 32)));
+            int targetH = (std::max)(curH, (std::min)(780, static_cast<int>(wa.bottom - wa.top - 32)));
+            int x = wa.left + ((wa.right - wa.left) - targetW) / 2;
+            int y = wa.top + ((wa.bottom - wa.top) - targetH) / 2;
+            SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     } else if (authReady_.load() && !mainResized_) {
         if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));

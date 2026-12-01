@@ -721,7 +721,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     CloseHandle(pi.hProcess);
     if (hJob) CloseHandle(hJob);
 #ifdef YT_PORTABLE
-    tc::finalizePortableRuntime(portableSession, restartRequested.load());
+    tc::finalizePortableRuntime(portableSession, restartRequested.load(), quitRequested.load());
 #endif
     WSACleanup();
     if (hMutex) CloseHandle(hMutex);

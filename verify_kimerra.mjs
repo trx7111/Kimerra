@@ -171,15 +171,33 @@ async function runPatchTest() {
     }
     assert(nsReady, "window.Kimerra namespace was not injected");
 
-    // 1. Login Screen Guard when unauthenticated
+    // 1. Login Screen Guard + Pre-login Yandex Update Banner Hiding when unauthenticated
     await sleep(900);
-    const guardRes = await cdp.eval(`(() => ({
-      active: document.body.classList.contains("tc-active"),
-      hasRail: !!document.getElementById("tc-guild-rail"),
-      authId: window.Kimerra.Api.getState()?.authId || null
-    }))()`);
-    assert(!guardRes.active && !guardRes.hasRail, "Kimerra hijacked UI while unauthenticated! " + JSON.stringify(guardRes));
-    console.log("  [OK] Login guard held before authentication:", JSON.stringify(guardRes));
+    const guardRes = await cdp.eval(`(async () => {
+      const updTag = document.createElement("div");
+      updTag.setAttribute("data-test-tag", "panel_update_available");
+      updTag.innerHTML = "<span>Доступна новая версия</span><button>Обновить</button>";
+      document.body.prepend(updTag);
+      const updGeneric = document.createElement("div");
+      updGeneric.className = "yamb-top-upd-sim";
+      updGeneric.innerHTML = "<span>Доступна новая версия</span><button>Обновить</button>";
+      document.body.prepend(updGeneric);
+      window.Kimerra.Api.syncYandexUpdateBannerVisibility();
+      await new Promise(r => setTimeout(r, 80));
+      const tagHiddenPre = getComputedStyle(updTag).display === "none";
+      const genHiddenPre = getComputedStyle(updGeneric).display === "none";
+      updTag.remove();
+      updGeneric.remove();
+      return {
+        active: document.body.classList.contains("tc-active"),
+        hasRail: !!document.getElementById("tc-guild-rail"),
+        authId: window.Kimerra.Api.getState()?.authId || null,
+        tagHiddenPre,
+        genHiddenPre
+      };
+    })()`);
+    assert(!guardRes.active && !guardRes.hasRail && guardRes.tagHiddenPre && guardRes.genHiddenPre, "Login guard or pre-login update bar hiding failed! " + JSON.stringify(guardRes));
+    console.log("  [OK] Login guard + pre-login update banner hiding held:", JSON.stringify(guardRes));
 
     // Simulate Telemost login state in-page when host has no active cookies
     const simLogin = await cdp.eval(`(() => {
@@ -237,11 +255,11 @@ async function runPatchTest() {
         trayMode: st && st.trayMode
       };
     })()`);
-    assert(brand.native.appName === "Kimerra" && brand.native.version === "1.0.2", "Version mismatch: " + JSON.stringify(brand.native));
+    assert(brand.native.appName === "Kimerra" && brand.native.version === "1.0.3", "Version mismatch: " + JSON.stringify(brand.native));
     assert(brand.hasHomeLogo && brand.hasFavicon, "Logo/favicon missing");
     assert(brand.blockYmNotif === true && brand.hasBlockClass, "Yandex notification blocker should default ON");
     assert(brand.sys && brand.sys.ok && brand.sys.gpuAccel === true && brand.sys.autoStart === false, "System prefs default mismatch: " + JSON.stringify(brand.sys));
-    console.log("  [OK] v1.0.2 Branding, Notif Blocker & System Prefs:", JSON.stringify({ version: brand.native.version, sys: brand.sys }));
+    console.log("  [OK] v1.0.3 Branding, Notif Blocker & System Prefs:", JSON.stringify({ version: brand.native.version, sys: brand.sys }));
 
     // 3. System Prefs (/api/system/prefs): autoStart registry round-trip + gpuAccel round-trip
     await cdp.eval(`window.Kimerra.Api.nativeSetSystemPrefs({ autoStart: true, gpuAccel: false })`);
@@ -485,11 +503,26 @@ async function runPatchTest() {
       const pinHidden = pinBox.getAttribute("data-tc-hidden") === "1" || getComputedStyle(pinBox).display === "none";
       pinBox.remove();
 
-      // Onboarding popup hiding test ("Ширину колонок можно менять" / "А что ещё?") + positive checkbox state
+      // Onboarding popup hiding test ("Ширину колонок можно менять" / "А что ещё?") + green Yandex update bar + All 10 Settings tabs (incl. Portable Updates tab!)
       NS.UI.settingsTab = "sounds";
       await NS.UI.renderSettings();
       const ymNotifChkDefault = document.getElementById("tc-block-ym-notif")?.checked;
       NS.UI.closeSettings();
+
+      const ymUpdBar = document.createElement("div");
+      ymUpdBar.setAttribute("name", "panel_update_available");
+      ymUpdBar.innerHTML = "<span>Доступна новая версия</span><button>Обновить</button>";
+      document.body.prepend(ymUpdBar);
+      await new Promise(r => setTimeout(r, 80));
+      const ymUpdHiddenOn = getComputedStyle(ymUpdBar).display === "none";
+      NS.Api.setBlockYandexNotifications(false);
+      NS.UI.hideYandexOnboardingPopups();
+      const ymUpdVisibleOff = getComputedStyle(ymUpdBar).display !== "none";
+      NS.Api.setBlockYandexNotifications(true);
+      NS.UI.hideYandexOnboardingPopups();
+      const ymUpdHiddenReOn = getComputedStyle(ymUpdBar).display === "none";
+      ymUpdBar.remove();
+
       const promo = document.createElement("div");
       promo.className = "ui-popup yamb-onboarding-card";
       promo.innerHTML = "<div>Ширину колонок можно менять</div><button>А что ещё?</button>";
@@ -497,6 +530,30 @@ async function runPatchTest() {
       await new Promise(r => setTimeout(r, 80));
       const promoHidden = promo.getAttribute("data-tc-hidden") === "1" || getComputedStyle(promo).display === "none";
       promo.remove();
+
+      // Click EVERY settings tab including Updates with simulated Portable=true
+      NS.UI.openSettings("account");
+      await new Promise(r => setTimeout(r, 120));
+      const tabIds = ["account", "voice", "hdstream", "hotkeys", "overlay", "appearance", "sounds", "system", "updates", "about"];
+      const tabResults = {};
+      const origPort = NS.Sync.updaterState.isPortable;
+      NS.Sync.updaterState.isPortable = true;
+      for (const tid of tabIds) {
+        const btnTab = document.querySelector("#tc-settings-root [data-stab='" + tid + "']");
+        if (!btnTab) { tabResults[tid] = "NO_BTN"; continue; }
+        btnTab.click();
+        await new Promise(r => setTimeout(r, 90));
+        const paneTxt = document.querySelector("#tc-settings-root .tc-settings-pane")?.textContent || "";
+        tabResults[tid] = {
+          active: NS.UI.settingsTab === tid,
+          hasH2: !!document.querySelector("#tc-settings-root .tc-settings-pane h2"),
+          hasCheckBtn: tid === "updates" ? !!document.getElementById("tc-upd-check") : true,
+          hasPortBanner: tid === "updates" ? paneTxt.includes("Портативный режим (Единый файл KimerraPortable.exe)") && paneTxt.includes("v1.0.3") : true,
+          noErr: !paneTxt.includes("Ошибка отображения вкладки")
+        };
+      }
+      NS.Sync.updaterState.isPortable = origPort;
+      NS.UI.closeSettings();
 
       // Sidebar width resizer drag + dblclick reset
       const sbResizer = document.getElementById("tc-sidebar-resizer");
@@ -547,13 +604,16 @@ async function runPatchTest() {
       NS.UI.chatWidth = beforeW;
       NS.UI.applyThemePrefs();
 
-      return { stdDisabled, stdLabel, isoEnabled, bannerShown, bannerHidden, scrolledTop, scDiag, pinHidden, ymNotifChkDefault, promoHidden, beforeSbW, afterSbW, cssVarSbW, resetSbW, beforeOrd, afterOrd, savedOrd, beforeW, afterW, cssVarW };
+      return { stdDisabled, stdLabel, isoEnabled, bannerShown, bannerHidden, scrolledTop, scDiag, pinHidden, ymNotifChkDefault, ymUpdHiddenOn, ymUpdVisibleOff, ymUpdHiddenReOn, tabResults, promoHidden, beforeSbW, afterSbW, cssVarSbW, resetSbW, beforeOrd, afterOrd, savedOrd, beforeW, afterW, cssVarW };
     })()`);
     assert(uiWidgetsRes.stdDisabled && uiWidgetsRes.stdLabel.includes("Стандарт") && uiWidgetsRes.isoEnabled, "Standard VAD toggle failed: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.bannerShown && uiWidgetsRes.bannerHidden, "Update banner show/hide failed: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.scrolledTop > 0, "Wheel scroll did not scroll container: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.pinHidden, "TreeWalker failed to hide pinned ⟪TC:STATE⟫ element");
-    assert(uiWidgetsRes.ymNotifChkDefault === false && uiWidgetsRes.promoHidden, "Notification default OFF or Yandex onboarding hider failed: " + JSON.stringify(uiWidgetsRes));
+    assert(uiWidgetsRes.ymNotifChkDefault === false && uiWidgetsRes.promoHidden && uiWidgetsRes.ymUpdHiddenOn && uiWidgetsRes.ymUpdVisibleOff && uiWidgetsRes.ymUpdHiddenReOn, "Notification default OFF, onboarding hider or Yandex update bar toggle failed: " + JSON.stringify(uiWidgetsRes));
+    for (const [k, v] of Object.entries(uiWidgetsRes.tabResults || {})) {
+      assert(v && v.active && v.hasH2 && v.hasCheckBtn && v.hasPortBanner && v.noErr, `Settings tab '${k}' failed: ${JSON.stringify(v)}`);
+    }
     assert(uiWidgetsRes.afterSbW > uiWidgetsRes.beforeSbW && uiWidgetsRes.cssVarSbW === `${uiWidgetsRes.afterSbW}px` && uiWidgetsRes.resetSbW === 244, "Sidebar resizer drag/reset failed: " + JSON.stringify(uiWidgetsRes));
     assert(JSON.stringify(uiWidgetsRes.beforeOrd) !== JSON.stringify(uiWidgetsRes.afterOrd) && uiWidgetsRes.afterOrd.indexOf("chdnd2") < uiWidgetsRes.afterOrd.indexOf("chdnd1") && uiWidgetsRes.savedOrd && uiWidgetsRes.savedOrd.includes("chdnd2"), "Channel drag reorder failed: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.afterW > uiWidgetsRes.beforeW && uiWidgetsRes.cssVarW === `${uiWidgetsRes.afterW}px`, "Chat resizer drag failed: " + JSON.stringify(uiWidgetsRes));
@@ -675,25 +735,53 @@ async function runPortableTest() {
       throw new Error(`[${label}] Portable left AppData\\Local\\Yandex behind on clean host!`);
     }
     const regAfter = ps(`if (Test-Path 'HKCU:\\Software\\Yandex\\Telemost') { (Get-ItemProperty 'HKCU:\\Software\\Yandex\\Telemost').MessengerDeviceId } else { 'NONE' }`);
+    const yandexRootLeft = ps(`if (-not (Test-Path 'HKCU:\\Software\\Yandex')) { 'NONE' } else { 'EXISTS' }`);
     const runAfter = ps(`try { (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction Stop).'Yandex.Telemost' } catch { 'ABSENT' }`);
     assert(regAfter === regBefore, `[${label}] Registry mismatch! Before=${regBefore} After=${regAfter}`);
+    if (regBefore === "NONE") {
+      assert(yandexRootLeft === "NONE", `[${label}] HKCU:\\Software\\Yandex leftover key still exists!`);
+    }
     assert(runAfter === runBefore, `[${label}] Run key mismatch! Before=${runBefore} After=${runAfter}`);
     const isoContents = fs.readdirSync(isoDir);
     assert(isoContents.length === 1 && isoContents[0] === "KimerraPortable.exe", `[${label}] Portable left sidecar files: ` + JSON.stringify(isoContents));
     const postFooter = readPortableFooter(isoExe);
-    assert(postFooter.magic === "YTCPRT01" && postFooter.profileSize > 0n, `[${label}] Portable profile was NOT saved back into EXE trailer!`);
+    assert(postFooter.magic === "YTCPRT01" && postFooter.profileSize > 0n && postFooter.profileSize < 64n * 1024n * 1024n, `[${label}] Unexpected Portable profile trailer size: ${postFooter.profileSize}`);
     console.log(`  [OK] [${label}] Zero-Trace close in ${closeMs} ms! 0 temp/sidecars/registry residue, profile=${postFooter.profileSize} bytes`);
   };
 
-  // Run 1: Verify login guard, change user preferences in localStorage, close cleanly
+  // Run 1: Verify login guard, resized login window, pre-login update banner hiding, dummy Setup.msi skip & settings change
   const r1 = await launchAndAttach("Run1");
+  await sleep(600);
+  const winRect = ps(`
+    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class WinR { public struct R { public int L,T,R1,B; } [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r); }'
+    $p = Get-Process YandexTelemost -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if ($p) { $rc = New-Object WinR+R; [WinR]::GetWindowRect($p.MainWindowHandle, [ref]$rc) | Out-Null; "$($rc.R1 - $rc.L)x$($rc.B - $rc.T)" } else { "NOHWND" }
+  `);
+  const [wStr, hStr] = winRect.split("x");
+  assert(parseInt(wStr, 10) >= 850 && parseInt(hStr, 10) >= 650, "Unauthenticated login window was NOT resized large enough! Got: " + winRect);
+  console.log("  [OK] [Run1] Resized login window:", winRect);
+
+  // Drop dummy Setup.msi inside active junctioned local_yt to ensure it is cleaned and NOT packed into profile
+  const localYtSetup = path.join(localYandex, "Yandex.Telemost", "Setup.msi");
+  fs.mkdirSync(path.dirname(localYtSetup), { recursive: true });
+  fs.writeFileSync(localYtSetup, Buffer.alloc(65536, 0x41));
+
   const guard1 = await r1.cdp.eval(`(() => {
     const NS = window.Kimerra;
+    const updEl = document.createElement("div");
+    updEl.setAttribute("data-test-tag", "panel_update_available");
+    updEl.innerHTML = "<span>Доступна новая версия</span><button>Обновить</button>";
+    document.body.prepend(updEl);
+    NS.Api.syncYandexUpdateBannerVisibility();
+    const updHiddenPreLogin = getComputedStyle(updEl).display === "none";
+    updEl.remove();
+
     const out = {
       hasKimerra: !!NS,
       active: document.body.classList.contains("tc-active"),
       hasRail: !!document.getElementById("tc-guild-rail"),
-      ver: window.__TC_NATIVE__?.version
+      ver: window.__TC_NATIVE__?.version,
+      updHiddenPreLogin
     };
     localStorage.setItem("tc_block_ym_notif", "0");
     localStorage.setItem("tc_sidebar_width", "312");
@@ -701,7 +789,7 @@ async function runPortableTest() {
     NS.Api.setBlockYandexNotifications(false);
     return out;
   })()`);
-  assert(guard1.hasKimerra && !guard1.active && !guard1.hasRail && guard1.ver === "1.0.2", "Run1 login guard/version failed: " + JSON.stringify(guard1));
+  assert(guard1.hasKimerra && !guard1.active && !guard1.hasRail && guard1.ver === "1.0.3" && guard1.updHiddenPreLogin, "Run1 login guard/version/prelogin-upd failed: " + JSON.stringify(guard1));
   await sleep(350);
   await quitAndVerifyZeroTrace(r1.cdp, "Run1");
 
@@ -716,7 +804,7 @@ async function runPortableTest() {
     ver: window.__TC_NATIVE__?.version
   }))()`);
   assert(
-    persisted.ver === "1.0.2" &&
+    persisted.ver === "1.0.3" &&
     persisted.lsNotif === "0" &&
     persisted.lsSidebarW === "312" &&
     persisted.lsChanOrder === '["ch_b","ch_a"]' &&

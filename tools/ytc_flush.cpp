@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 #include <cstring>
 #include <string>
@@ -71,6 +72,48 @@ void restoreRunKey(const std::string& runVal) {
                        static_cast<DWORD>((wv.size() + 1) * sizeof(wchar_t)));
     }
     RegCloseKey(hRun);
+}
+
+void deleteKeyIfEmpty(HKEY root, const std::wstring& subKey) {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(root, subKey.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) return;
+    DWORD subKeys = 0, vals = 0;
+    bool empty = (RegQueryInfoKeyW(hk, nullptr, nullptr, nullptr, &subKeys, nullptr, nullptr, &vals, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS &&
+                  subKeys == 0 && vals == 0);
+    RegCloseKey(hk);
+    if (empty) RegDeleteKeyW(root, subKey.c_str());
+}
+
+void cleanHostTelemostLeftovers() {
+    auto cleanDir = [](const std::wstring& dir) {
+        if (dir.empty()) return;
+        for (const wchar_t* pat : {L"\\*\u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442*.lnk", L"\\*Telemost*.lnk"}) {
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((dir + pat).c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                        DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+                    }
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+    };
+    wchar_t p[MAX_PATH]{};
+    for (int csidl : {CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY}) {
+        if (SHGetFolderPathW(nullptr, csidl, nullptr, SHGFP_TYPE_CURRENT, p) == S_OK) cleanDir(p);
+    }
+    for (int csidl : {CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS}) {
+        if (SHGetFolderPathW(nullptr, csidl, nullptr, SHGFP_TYPE_CURRENT, p) == S_OK) {
+            cleanDir(p);
+            cleanDir(std::wstring(p) + L"\\Yandex\\Telemost");
+            cleanDir(std::wstring(p) + L"\\Yandex");
+            RemoveDirectoryW((std::wstring(p) + L"\\Yandex\\Telemost").c_str());
+            RemoveDirectoryW((std::wstring(p) + L"\\Yandex").c_str());
+        }
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Yandex.Telemost");
 }
 
 bool readFileAll(const std::wstring& path, std::vector<uint8_t>& out, uint64_t maxBytes) {
@@ -220,7 +263,7 @@ bool writeTrailerProfile(
     const std::wstring& profileBinPath
 ) {
     std::vector<uint8_t> profBytes;
-    if (!readFileAll(profileBinPath, profBytes, 128ULL * 1024 * 1024)) return false;
+    if (!readFileAll(profileBinPath, profBytes, 256ULL * 1024 * 1024)) return false;
 
     uint32_t profCrc = tc::prt::crc32Update(0, profBytes.data(), profBytes.size());
 
@@ -291,6 +334,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring sandboxDir = tc::utf8ToWide(tc::extractJsonString(cfg, "sandboxDir"));
     std::wstring regBackup = tc::utf8ToWide(tc::extractJsonString(cfg, "regBackup"));
     std::string runVal = tc::extractJsonString(cfg, "runVal");
+    int hadHostTelemost = tc::extractJsonInt(cfg, "hadHostTelemost", 0);
     uint64_t runtimeOffset = _strtoui64(tc::extractJsonString(cfg, "runtimeOffset").c_str(), nullptr, 10);
     uint64_t runtimeSize = _strtoui64(tc::extractJsonString(cfg, "runtimeSize").c_str(), nullptr, 10);
     uint32_t runtimeCrc = static_cast<uint32_t>(_strtoui64(tc::extractJsonString(cfg, "runtimeCrc").c_str(), nullptr, 10));
@@ -354,6 +398,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             if (!tc::prt::pathExistsAny(sandboxDir)) break;
             Sleep(45);
         }
+    }
+
+    // Defensive final host Zero-Trace check (catches any late writes from MSI/updater processes)
+    if (!regBackup.empty()) {
+        tc::prt::restoreRegistryTreeFromFile(HKEY_CURRENT_USER, L"Software\\Yandex\\Telemost", regBackup);
+    } else if (!hadHostTelemost) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Yandex\\Telemost");
+    }
+    deleteKeyIfEmpty(HKEY_CURRENT_USER, L"Software\\Yandex");
+    restoreRunKey(runVal);
+    if (!hadHostTelemost) {
+        cleanHostTelemostLeftovers();
     }
 
     if (shouldRelaunch && !portableExe.empty()) {

@@ -98,14 +98,86 @@
       if (document.body) {
         document.body.classList.toggle("tc-block-ym-notif", this.blockYandexNotifications);
       }
+      this.syncYandexUpdateBannerVisibility();
+    }
+
+    syncYandexUpdateBannerVisibility() {
+      if (typeof document === "undefined") return;
+      document.querySelectorAll("[data-tc-hidden-upd='1']").forEach((el) => {
+        if (!this.blockYandexNotifications) el.removeAttribute("data-tc-hidden-upd");
+      });
+      if (!this.blockYandexNotifications) return;
+
+      const isInsideTc = (el) => !el || (el.id && el.id.startsWith("tc-")) || !!el.closest("#tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover");
+
+      document.querySelectorAll("[data-test-tag='panel_update_available'], [name='panel_update_available']").forEach((el) => {
+        if (!isInsideTc(el)) el.setAttribute("data-tc-hidden-upd", "1");
+      });
+
+      const btns = document.querySelectorAll("button, a, [role='button']");
+      for (const b of btns) {
+        if (isInsideTc(b)) continue;
+        const bt = (b.textContent || "").trim();
+        if (!/^(Обновить|Перезапустить)$/i.test(bt)) continue;
+        let cur = b.parentElement;
+        for (let hop = 0; hop < 4 && cur && cur !== document.body && cur !== document.documentElement; hop++) {
+          if (isInsideTc(cur)) break;
+          if (cur.classList && cur.classList.contains("yamb-root")) break;
+          const txt = (cur.textContent || "").trim();
+          if (txt.length < 180 && /Доступна новая версия/i.test(txt)) {
+            const p = cur.parentElement;
+            if (!p || p === document.body || (p.textContent || "").trim().length > 220) {
+              cur.setAttribute("data-tc-hidden-upd", "1");
+              break;
+            }
+            cur.setAttribute("data-tc-hidden-upd", "1");
+          }
+          cur = cur.parentElement;
+        }
+      }
     }
 
     installNotificationBlocker() {
+      if (typeof document !== "undefined" && !document.getElementById("tc-early-hide-update")) {
+        const st = document.createElement("style");
+        st.id = "tc-early-hide-update";
+        st.textContent =
+          "body.tc-block-ym-notif [data-test-tag=\"panel_update_available\"]," +
+          "body.tc-block-ym-notif [name=\"panel_update_available\"]," +
+          "body.tc-block-ym-notif [data-tc-hidden-upd=\"1\"]{display:none!important;height:0!important;min-height:0!important;overflow:hidden!important;}";
+        (document.head || document.documentElement).appendChild(st);
+      }
+
       const applyCls = () => {
         if (document.body) document.body.classList.toggle("tc-block-ym-notif", !!this.blockYandexNotifications);
+        this.syncYandexUpdateBannerVisibility();
       };
       if (document.body) applyCls();
       else document.addEventListener("DOMContentLoaded", applyCls, { once: true });
+
+      if (!this._updObserver && typeof MutationObserver !== "undefined") {
+        let timer = null;
+        const rootTarget = document.body || document.documentElement;
+        if (rootTarget) {
+          this._updObserver = new MutationObserver(() => {
+            if (!this.blockYandexNotifications || timer) return;
+            timer = setTimeout(() => {
+              timer = null;
+              if (document.body) document.body.classList.toggle("tc-block-ym-notif", !!this.blockYandexNotifications);
+              this.syncYandexUpdateBannerVisibility();
+            }, 60);
+          });
+          this._updObserver.observe(rootTarget, { childList: true, subtree: true });
+        }
+        setInterval(() => {
+          if (this.blockYandexNotifications) {
+            if (document.body && !document.body.classList.contains("tc-block-ym-notif")) {
+              document.body.classList.add("tc-block-ym-notif");
+            }
+            this.syncYandexUpdateBannerVisibility();
+          }
+        }, 1500);
+      }
 
       if (this._notifInstalled || typeof window.Notification !== "function") return;
       this._notifInstalled = true;
