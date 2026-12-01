@@ -516,6 +516,17 @@ body:not(.tc-active) #tc-sidebar-resizer {
 .tc-voice-user-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tc-voice-flags { display: flex; align-items: center; gap: 4px; flex-shrink: 0; color: var(--tc-text-muted); }
 .tc-flag-muted { color: var(--tc-red); }
+.tc-flag-server-muted {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: rgba(255, 71, 87, 0.22);
+  border: 1px solid rgba(255, 71, 87, 0.65);
+  color: #ff5c6c;
+}
+.tc-telemost-switch-btn:hover { background: rgba(45, 199, 112, 0.18) !important; border-color: rgba(45, 199, 112, 0.45) !important; }
 .tc-live-pill {
   display: inline-flex;
   align-items: center;
@@ -899,7 +910,7 @@ body:not(.tc-active) #tc-sidebar-resizer {
 .tc-friend-acts { display: flex; align-items: center; gap: 6px; }
 
 /* Active Call Stage */
-.tc-call-stage { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: #0d0e11; position: relative; overflow: hidden; container-type: inline-size; }
+.tc-call-stage { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: #16171a; position: relative; overflow: hidden; container-type: inline-size; }
 #tc-dock-viewport {
   flex: 1 1 auto;
   min-height: 0;
@@ -907,10 +918,9 @@ body:not(.tc-active) #tc-sidebar-resizer {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding: 0;
   position: relative;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
 }
 .tc-stage-grid { width: 100%; max-width: 980px; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .tc-stage-tile {
@@ -1068,9 +1078,11 @@ body.tc-active.tc-stage-fullscreen #tc-center-stage {
 
 #tc-chat-resizer {
   order: 5;
-  flex: 0 0 5px;
-  width: 5px;
+  flex: 0 0 6px;
+  width: 6px;
   height: 100%;
+  margin-left: -3px;
+  margin-right: -3px;
   cursor: col-resize;
   background: transparent;
   z-index: 25;

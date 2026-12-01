@@ -5,17 +5,18 @@
 
   const STATE_PREFIX = "⟪TC:STATE⟫";
   const PRES_PREFIX = "⟪TC:PRES⟫";
+  const CMD_PREFIX = "⟪TC:CMD⟫";
   const AVATAR_PREFIX = "⟪TC:AVATAR⟫";
   const MOD_PREFIX = "⟪TC:MOD⟫";
   const TIP_PREFIX = "⟪TC:TIP⟫";
   const RTC_PREFIX = "⟪TC:RTC⟫";
   const MAX_ROOMS = 5;
-  const PRESENCE_TTL_MS = 135000;
-  const HEARTBEAT_MS = 45000;
+  const PRESENCE_TTL_MS = 180000;
+  const HEARTBEAT_MS = 30000;
   const LIVE_POLL_MS = 1800;
   const SPEAKING_REMOTE_TTL_MS = 5500;
 
-  NS.PROTOCOL = { STATE_PREFIX, PRES_PREFIX, AVATAR_PREFIX, MOD_PREFIX, TIP_PREFIX, RTC_PREFIX, MAX_ROOMS };
+  NS.PROTOCOL = { STATE_PREFIX, PRES_PREFIX, CMD_PREFIX, AVATAR_PREFIX, MOD_PREFIX, TIP_PREFIX, RTC_PREFIX, MAX_ROOMS };
 
   function safeJsonParse(str) {
     try { return JSON.parse(str); } catch { return null; }
@@ -187,13 +188,15 @@
       this._fastRtcUntil = 0;
       this._lastTipSentAt = new Map();
       this._banNotifiedChats = new Set();
+      this._dismissedHdIds = new Set();
+      this._rtcChunks = new Map();
       this._joinLeaveBusy = false;
       this.updaterState = {
         checking: false,
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.4",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.5",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -209,6 +212,21 @@
         showBanner: localStorage.getItem("tc_kimerra_upd_notif") !== "0",
         bannerDismissed: false
       };
+      this.tmUpdaterState = {
+        checking: false,
+        installing: false,
+        checked: false,
+        ok: false,
+        isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
+        currentVersion: "",
+        latestVersion: "",
+        hasUpdate: false,
+        downloadUrl: "",
+        sha256: "",
+        size: 0,
+        error: "",
+        progress: { state: "idle", detail: "", percent: 0, downloadedBytes: 0, totalBytes: 0, error: "" }
+      };
       this.uniqueUsersState = {
         loading: false,
         ok: false,
@@ -222,7 +240,19 @@
       this._bootServerMs = NS.Api.getServerNowMs();
       this.fetchUniqueUsersCount(false).catch(() => {});
       const rtcSender = async (chatId, data) => {
-        await NS.Api.sendSilentMessage(chatId, RTC_PREFIX + JSON.stringify(data));
+        this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 20000);
+        const raw = JSON.stringify(data);
+        if ((RTC_PREFIX + raw).length <= 3200) {
+          await NS.Api.sendSilentMessage(chatId, RTC_PREFIX + raw);
+          return;
+        }
+        const chunkLen = 2800;
+        const total = Math.ceil(raw.length / chunkLen);
+        const cid = "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        for (let i = 0; i < total; i++) {
+          const pkt = { _c: 1, cid, p: i, n: total, to: data.to || "", d: raw.slice(i * chunkLen, (i + 1) * chunkLen) };
+          await NS.Api.sendSilentMessage(chatId, RTC_PREFIX + JSON.stringify(pkt));
+        }
       };
       if (NS.HdRtc && typeof NS.HdRtc.setSignalSender === "function") {
         NS.HdRtc.setSignalSender(rtcSender);
@@ -233,13 +263,18 @@
           NS.VoiceFx.setRelayStateCallback((connected) => {
             if (!this.activeRoomId) return;
             const vCh = this.voiceChannelId || this.activeChannelId;
-            if (connected && this.isVoiceFxTransmitting()) {
+            if (connected && this._shouldMuteNativeForVoiceFx()) {
               this._lastLocalMuteAt = Date.now();
               this._applyNativeMicMuted(true).catch(() => {});
-            } else if (!connected && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
+            } else if (!this._shouldMuteNativeForVoiceFx() && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
               this._lastLocalMuteAt = Date.now();
               this._applyNativeMicMuted(false).catch(() => {});
             }
+          });
+        }
+        if (typeof NS.VoiceFx.setIncomingRelayCallback === "function") {
+          NS.VoiceFx.setIncomingRelayCallback(() => {
+            this._recomputeTelemostSessionVolume();
           });
         }
         NS.VoiceFx.profile = this.audioPrefs.voiceProfile || "standard";
@@ -303,6 +338,16 @@
         if (method === "handleMute" && payload) {
           if (payload.type === "audio") {
             const next = !!payload.value;
+            const vCh = this.voiceChannelId || this.activeChannelId;
+            if (!next && this.isSelfServerMuted(vCh)) {
+              this.selfMuted = true;
+              this.selfSpeaking = false;
+              this._lastLocalMuteAt = Date.now();
+              this._applyNativeMicMuted(true).catch(() => {});
+              NS.UI && NS.UI.toast && NS.UI.toast("Ваш микрофон заглушён администратором канала", "warn");
+              this.emit();
+              return;
+            }
             if (next !== this.selfMuted) {
               this.selfMuted = next;
               if (this.activeChannelId && this.activeRoomId) {
@@ -421,6 +466,7 @@
         if (st.micToggleOn === 0 || st.micToggleOn === 1) {
           const nativeMuted = st.micToggleOn === 1;
           if (this.isSelfServerMuted(vCh)) {
+            if (NS.VoiceFx) NS.VoiceFx._closeOutgoingPeers();
             if (!nativeMuted) {
               this.selfMuted = true;
               this.selfSpeaking = false;
@@ -428,7 +474,7 @@
               presDirty = true;
               changed = true;
             }
-          } else if (this.isVoiceFxTransmitting()) {
+          } else if (this._shouldMuteNativeForVoiceFx()) {
             if (!nativeMuted) {
               await this._applyNativeMicMuted(true);
             }
@@ -700,9 +746,25 @@
 
     async syncChannelNow(chatId, includeMembers = false) {
       if (!chatId) return null;
-      const hist = await NS.Api.fetchChatHistory(chatId, 60);
+      const hist = await NS.Api.fetchChatHistory(chatId, 80);
       if (hist && Array.isArray(hist.messages)) {
         this._upsertFetchedMessages(chatId, hist.messages);
+      }
+      // Always refresh pinned ⟪TC:STATE⟫ messages directly so edits never fall behind high-traffic RTC/chat messages
+      const st = NS.Api.getState();
+      const chat = (st && st.chats && st.chats[chatId]) || NS.Api.extraChats.get(chatId);
+      const cachedView = this.channelCache.get(chatId);
+      const pinTs = new Set();
+      if (chat && Array.isArray(chat.pinned_messages)) {
+        for (const t of chat.pinned_messages) if (t) pinTs.add(t);
+      }
+      if (chat && chat.pinned_message_timestamp) pinTs.add(chat.pinned_message_timestamp);
+      if (cachedView && cachedView.stateMsg && cachedView.stateMsg.timestamp) {
+        pinTs.add(cachedView.stateMsg.timestamp);
+      }
+      for (const ts of pinTs) {
+        const pm = await NS.Api.fetchMessage(chatId, ts).catch(() => null);
+        if (pm) this._upsertFetchedMessages(chatId, [pm]);
       }
       if (includeMembers) {
         const users = await NS.Api.fetchChatMembers(chatId);
@@ -854,11 +916,69 @@
       }, 280);
     }
 
+    async checkTelemostUpdate(silent = false) {
+      if (this.tmUpdaterState.checking) return this.tmUpdaterState;
+      this.tmUpdaterState.checking = true;
+      this.tmUpdaterState.error = "";
+      if (!silent) this.emit();
+      try {
+        const res = await NS.Api.nativeTelemostUpdateCheck();
+        this.tmUpdaterState.checking = false;
+        this.tmUpdaterState.checked = true;
+        if (res && res.ok) {
+          this.tmUpdaterState.ok = true;
+          this.tmUpdaterState.currentVersion = res.currentVersion || "";
+          this.tmUpdaterState.latestVersion = res.latestVersion || "";
+          this.tmUpdaterState.hasUpdate = !!res.hasUpdate;
+          this.tmUpdaterState.downloadUrl = res.downloadUrl || "";
+          this.tmUpdaterState.sha256 = res.sha256 || "";
+          this.tmUpdaterState.size = res.size || 0;
+        } else {
+          this.tmUpdaterState.ok = false;
+          this.tmUpdaterState.error = (res && res.error) || "Не удалось проверить версию Яндекс Телемоста";
+        }
+      } catch (err) {
+        this.tmUpdaterState.checking = false;
+        this.tmUpdaterState.error = (err && err.message) || "Ошибка проверки Телемоста";
+      }
+      this.emit();
+      return this.tmUpdaterState;
+    }
+
+    async installTelemostUpdate() {
+      if (this.tmUpdaterState.installing || !this.tmUpdaterState.downloadUrl) return;
+      this.tmUpdaterState.installing = true;
+      this.tmUpdaterState.error = "";
+      this.tmUpdaterState.progress = { state: "downloading", detail: "Запуск обновления...", percent: 0, downloadedBytes: 0, totalBytes: 0, error: "" };
+      this.emit();
+      const res = await NS.Api.nativeTelemostUpdateInstall(this.tmUpdaterState.downloadUrl, this.tmUpdaterState.sha256);
+      if (!res || !res.ok) {
+        this.tmUpdaterState.installing = false;
+        this.tmUpdaterState.error = (res && res.error) || "Не удалось запустить обновление Телемоста";
+        this.emit();
+        return;
+      }
+      const poll = setInterval(async () => {
+        const p = await NS.Api.nativeTelemostUpdateProgress();
+        if (p && p.ok) {
+          this.tmUpdaterState.progress = p;
+          if (p.state === "error") {
+            this.tmUpdaterState.installing = false;
+            this.tmUpdaterState.error = p.error || "Ошибка обновления Телемоста";
+            clearInterval(poll);
+          } else if (p.state === "applying") {
+            clearInterval(poll);
+          }
+          this.emit();
+        }
+      }, 320);
+    }
+
     _computeViewDigest(view) {
       if (!view) return "";
       const occs = [];
       for (const [rid, list] of view.presenceByRoom.entries()) {
-        occs.push([rid, list.map((o) => `${o.guid}:${o.muted?1:0}${o.deafened?1:0}${o.cam?1:0}${o.stream?1:0}${o.speaking?1:0}${o.serverMuted?1:0}:${o.hdStream ? o.hdStream.id : ""}`)]);
+        occs.push([rid, list.map((o) => `${o.guid}:${o.muted?1:0}${o.deafened?1:0}${o.cam?1:0}${o.stream?1:0}${o.speaking?1:0}${o.serverMuted?1:0}:${o.voiceFx || "none"}:${o.voiceProfile || "standard"}:${o.hdStream ? o.hdStream.id : ""}`)]);
       }
       const statuses = {};
       for (const g of view.members) {
@@ -1144,6 +1264,7 @@
 
       const stateMsgs = [];
       const presByGuid = new Map();
+      const cmdMsgs = [];
       const avatarEntries = new Map();
       const modMsgs = [];
       const tipMsgs = [];
@@ -1166,9 +1287,16 @@
           if (parsed && typeof parsed === "object" && fromGuid) {
             if (fromGuid === myGuid) myOwnPresMsgs.push(m);
             const prev = presByGuid.get(fromGuid);
-            if (!prev || isNewerMsg(m, prev.msg)) {
+            const curStamp = Math.max(parsed.sts || 0, parsed.ts || 0, getMsgServerMs(m));
+            const prevStamp = prev ? Math.max(prev.data.sts || 0, prev.data.ts || 0, getMsgServerMs(prev.msg)) : -1;
+            if (!prev || curStamp > prevStamp || (curStamp === prevStamp && isNewerMsg(m, prev.msg))) {
               presByGuid.set(fromGuid, { msg: m, data: parsed });
             }
+          }
+        } else if (txt.startsWith(CMD_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(CMD_PREFIX.length));
+          if (parsed && typeof parsed === "object" && fromGuid && parsed.seq) {
+            cmdMsgs.push({ msg: m, fromGuid, data: parsed });
           }
         } else if (txt.startsWith(AVATAR_PREFIX)) {
           const parsed = safeJsonParse(txt.slice(AVATAR_PREFIX.length));
@@ -1190,7 +1318,7 @@
           }
         } else if (txt.startsWith(RTC_PREFIX)) {
           const parsed = safeJsonParse(txt.slice(RTC_PREFIX.length));
-          if (parsed && typeof parsed === "object" && fromGuid && parsed.t) {
+          if (parsed && typeof parsed === "object" && fromGuid && (parsed.t || parsed._c === 1)) {
             rtcMsgs.push({ msg: m, fromGuid, data: parsed });
           }
         }
@@ -1278,10 +1406,10 @@
           else delete nicks[tgt];
         } else if (mm.data.action === "mute") {
           serverMuted[tgt] = true;
-          if (tgt === myGuid) freshModMuteCmds.push({ cmd: { seq: mm.data.seq, target: tgt, type: "mute", ts: mm.data.ts }, ms: getMsgServerMs(mm.msg) });
+          if (tgt === myGuid) freshModMuteCmds.push({ cmd: { seq: mm.data.seq, target: tgt, type: "mute", ts: mm.data.ts, sts: mm.data.sts }, ms: mm.data.sts || getMsgServerMs(mm.msg) });
         } else if (mm.data.action === "unmute") {
           delete serverMuted[tgt];
-          if (tgt === myGuid) freshModMuteCmds.push({ cmd: { seq: mm.data.seq, target: tgt, type: "unmute", ts: mm.data.ts }, ms: getMsgServerMs(mm.msg) });
+          if (tgt === myGuid) freshModMuteCmds.push({ cmd: { seq: mm.data.seq, target: tgt, type: "unmute", ts: mm.data.ts, sts: mm.data.sts }, ms: mm.data.sts || getMsgServerMs(mm.msg) });
         }
       }
       this._serverMutedByChat.set(chatId, serverMuted);
@@ -1293,7 +1421,8 @@
       for (const [guid, entry] of presByGuid.entries()) {
         const p = entry.data;
         const msgServerMs = getMsgServerMs(entry.msg);
-        const ageMs = msgServerMs > 0 ? (serverNow - msgServerMs) : (Date.now() - (p.ts || 0));
+        const presFreshMs = (typeof p.sts === "number" && p.sts > 1e11) ? p.sts : Math.max(msgServerMs, p.ts || 0);
+        const ageMs = presFreshMs > 0 ? Math.max(0, serverNow - presFreshMs) : Math.max(0, Date.now() - (p.ts || 0));
 
         const presRec = {
           guid,
@@ -1305,16 +1434,17 @@
           deafened: !!p.deafened,
           cam: !!p.cam,
           voiceFx: p.voiceFx || "none",
+          voiceProfile: p.voiceProfile || "standard",
           stream: !!p.stream || !!(p.hdStream && p.hdStream.id),
           hdStream: (p.hdStream && p.hdStream.id) ? p.hdStream : null,
           speaking: !!p.speaking && !p.muted && !p.deafened && !serverMuted[guid] && (guid === myGuid ? this.selfSpeaking : ageMs <= SPEAKING_REMOTE_TTL_MS),
-          msgServerMs,
+          msgServerMs: presFreshMs,
           ts: p.ts || 0
         };
 
         telecordPresence.set(guid, presRec);
         const prevGlobal = this._latestPresenceByGuid.get(guid);
-        if (!prevGlobal || msgServerMs >= (prevGlobal.msgServerMs || 0)) {
+        if (!prevGlobal || presFreshMs >= (prevGlobal.msgServerMs || 0)) {
           this._latestPresenceByGuid.set(guid, presRec);
         }
 
@@ -1339,6 +1469,7 @@
           deafened: this.selfDeafened,
           cam: this.selfCamera,
           voiceFx: (this.audioPrefs && this.audioPrefs.voiceEffect) || "none",
+          voiceProfile: (this.audioPrefs && this.audioPrefs.voiceProfile) || "standard",
           stream: this.selfStreaming || !!this.selfHdStream,
           hdStream: (this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
           speaking: this.selfSpeaking && !this.selfMuted && !this.selfDeafened && !serverMuted[myGuid],
@@ -1415,22 +1546,31 @@
         const kRec = view.kicked[myGuid];
         const joinedAt = parseInt(localStorage.getItem("tc_joined_at_" + chatId) || "0", 10) || 0;
         if (kRec && kRec.seq && !this.executedSeqs.has(kRec.seq) && (!joinedAt || !kRec.at || kRec.at > joinedAt - 2000)) {
-          const ms = chosenState ? getMsgServerMs(chosenState.msg) : 0;
-          this._handleAdminCommand(chatId, { seq: kRec.seq, target: myGuid, type: "kick", ts: kRec.at || Date.now() }, ms);
+          const ms = kRec.sts || kRec.at || (chosenState ? getMsgServerMs(chosenState.msg) : 0);
+          this._handleAdminCommand(chatId, { seq: kRec.seq, target: myGuid, type: "kick", ts: kRec.at || Date.now(), sts: kRec.sts }, ms);
           return view;
         }
       }
 
       if (this.voiceChannelId === chatId && this.activeRoomId) {
-        this._syncVoiceFxRoomPeers(chatId, presenceByRoom);
+        this._syncVoiceFxRoomPeers(chatId, presenceByRoom, view);
       }
 
-      if (this.voiceChannelId === chatId && this.watchingHdStream) {
-        const occList = this.activeRoomId ? (presenceByRoom.get(this.activeRoomId) || []) : [];
-        const sOcc = occList.find((o) => o.guid === this.watchingHdStream.streamerGuid);
-        if (!this.activeRoomId || !sOcc || !sOcc.hdStream || sOcc.hdStream.id !== this.watchingHdStream.id) {
-          this.stopWatchingHdStream();
+      if (this.voiceChannelId === chatId && this.activeRoomId) {
+        const occList = presenceByRoom.get(this.activeRoomId) || [];
+        if (this.watchingHdStream) {
+          const sOcc = occList.find((o) => o.guid === this.watchingHdStream.streamerGuid);
+          if (!sOcc || !sOcc.hdStream || sOcc.hdStream.id !== this.watchingHdStream.id) {
+            this.stopWatchingHdStream(false);
+          }
+        } else if (this.selfStreamMode !== "hd") {
+          const peerHd = occList.find((o) => o.guid !== myGuid && o.hdStream && o.hdStream.id);
+          if (peerHd && !this._dismissedHdIds.has(peerHd.hdStream.id)) {
+            this.watchHdStream(peerHd.guid, peerHd.hdStream).catch(() => {});
+          }
         }
+      } else if (this.watchingHdStream) {
+        this.stopWatchingHdStream(false);
       }
 
       if (this.voiceChannelId === chatId) {
@@ -1440,7 +1580,20 @@
       if (chosenState && chosenState.fromGuid === view.adminGuid && cmdList.length > 0) {
         const stateMsgServerMs = getMsgServerMs(chosenState.msg);
         for (const c of cmdList) {
-          this._handleAdminCommand(chatId, c, stateMsgServerMs);
+          if (!c) continue;
+          const cmdMs = (typeof c.sts === "number" && c.sts > 1e11) ? c.sts : stateMsgServerMs;
+          this._handleAdminCommand(chatId, c, cmdMs);
+        }
+      }
+
+      if (cmdMsgs.length > 0) {
+        cmdMsgs.sort((a, b) => (getMsgServerMs(a.msg) || a.data.sts || 0) - (getMsgServerMs(b.msg) || b.data.sts || 0));
+        for (const cm of cmdMsgs) {
+          const isAdm = cm.fromGuid === view.adminGuid;
+          const isModMute = isModUser(cm.fromGuid) && (cm.data.type === "mute" || cm.data.type === "unmute") && cm.data.target !== view.adminGuid;
+          if (!isAdm && !isModMute) continue;
+          const cmdMs = getMsgServerMs(cm.msg) || cm.data.sts || 0;
+          this._handleAdminCommand(chatId, cm.data, cmdMs);
         }
       }
 
@@ -1466,22 +1619,48 @@
         }
       }
 
-      // Handle WebRTC HD stream & Voice FX signaling
+      // Handle WebRTC HD stream & Voice FX signaling (with chunked SDP reassembly)
       if (rtcMsgs.length > 0) {
+        for (const [cid, rec] of this._rtcChunks.entries()) {
+          if (Date.now() - rec.firstAt > 30000) this._rtcChunks.delete(cid);
+        }
+        const dispatchRtc = (fromGuid, d) => {
+          if (!d || (d.to && d.to !== myGuid)) return;
+          if (fromGuid !== myGuid) this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 18000);
+          if (d.kind === "vfx" && NS.VoiceFx) {
+            NS.VoiceFx.handleSignal(chatId, fromGuid, d).catch(() => {});
+          } else if (NS.HdRtc) {
+            NS.HdRtc.handleSignal(chatId, fromGuid, d).catch((err) => {
+              console.warn("[Kimerra] RTC signal handle warning:", err);
+            });
+          }
+        };
         for (const rm of rtcMsgs) {
-          const d = rm.data;
-          if (!d || (d.to && d.to !== myGuid)) continue;
-          const sigKey = "rtc:" + (rm.msg.messageId || rm.msg.timestamp) + ":" + d.t + ":" + (d.id || "");
+          let d = rm.data;
+          if (!d) continue;
+          if (d.to && d.to !== myGuid) continue;
+          const sigKey = "rtc:" + (rm.msg.messageId || rm.msg.timestamp) + ":" + (d._c ? `${d.cid}:${d.p}` : `${d.t}:${d.id || ""}`);
           if (this.executedSeqs.has(sigKey)) continue;
           const msgMs = getMsgServerMs(rm.msg);
           if (msgMs > 0 && (serverNow - msgMs > 25000 || (this._bootServerMs && msgMs < this._bootServerMs - 8000))) continue;
           this.executedSeqs.add(sigKey);
-          if (d.kind === "vfx" && NS.VoiceFx) {
-            NS.VoiceFx.handleSignal(chatId, rm.fromGuid, d).catch(() => {});
-          } else if (NS.HdRtc) {
-            NS.HdRtc.handleSignal(chatId, rm.fromGuid, d).catch((err) => {
-              console.warn("[Kimerra] RTC signal handle warning:", err);
-            });
+
+          if (d._c === 1 && d.cid && typeof d.p === "number" && typeof d.n === "number" && typeof d.d === "string") {
+            let rec = this._rtcChunks.get(d.cid);
+            if (!rec) {
+              rec = { parts: new Map(), total: d.n, fromGuid: rm.fromGuid, firstAt: Date.now() };
+              this._rtcChunks.set(d.cid, rec);
+            }
+            rec.parts.set(d.p, d.d);
+            if (rec.parts.size >= rec.total) {
+              this._rtcChunks.delete(d.cid);
+              let joined = "";
+              for (let i = 0; i < rec.total; i++) joined += rec.parts.get(i) || "";
+              const full = safeJsonParse(joined);
+              if (full && typeof full === "object") dispatchRtc(rec.fromGuid, full);
+            }
+          } else {
+            dispatchRtc(rm.fromGuid, d);
           }
         }
       }
@@ -1595,8 +1774,10 @@
 
     async _sendModAction(chatId, targetGuid, action, value = null) {
       const seq = Date.now() + Math.floor(Math.random() * 100);
+      const sts = Math.round(NS.Api.getServerNowMs());
       const myGuid = NS.Api.getMyGuid();
-      const text = MOD_PREFIX + JSON.stringify({ v: 1, seq, ts: Date.now(), target: targetGuid, action, value });
+      const text = MOD_PREFIX + JSON.stringify({ v: 1, seq, ts: Date.now(), sts, target: targetGuid, action, value });
+      this._fastRtcUntil = Date.now() + 8000;
       const res = await NS.Api.sendSilentMessage(chatId, text);
       if (res && res.timestamp) {
         this._upsertFetchedMessages(chatId, [{
@@ -1854,7 +2035,8 @@
         return;
       }
       const seq = Date.now() + Math.floor(Math.random() * 100);
-      const cmdObj = { seq, target: targetGuid, type, ts: Date.now(), ...extra };
+      const sts = Math.round(NS.Api.getServerNowMs());
+      const cmdObj = { seq, target: targetGuid, type, ts: Date.now(), sts, ...extra };
       await this._commitState(chatId, (s) => {
         s.cmd = cmdObj;
         s.cmds = [...(Array.isArray(s.cmds) ? s.cmds : []), cmdObj].slice(-8);
@@ -1865,10 +2047,12 @@
         } else if (type === "unmute") {
           delete s.serverMuted[targetGuid];
         } else if (type === "kick") {
-          delete s.serverMuted[targetGuid];
-          s.kicked[targetGuid] = { seq, at: Date.now() };
+          // Preserve serverMuted[targetGuid] on channel so rejoining cannot bypass a server mute!
+          s.kicked[targetGuid] = { seq, at: Date.now(), sts };
         }
       });
+      this._fastRtcUntil = Date.now() + 8000;
+      await NS.Api.sendSilentMessage(chatId, CMD_PREFIX + JSON.stringify(cmdObj)).catch(() => {});
       // Kick uses client-side voluntary exit so the user can rejoin later without hitting Yandex 403 blacklist
       if (type === "ban") {
         try {
@@ -1964,14 +2148,16 @@
       const prev = this.selfServerMuted;
       this.selfServerMuted = lockedMuted;
       if (lockedMuted && this.voiceChannelId === chatId && this.activeRoomId) {
-        if (!this.selfMuted) {
+        if (NS.VoiceFx) NS.VoiceFx._closeOutgoingPeers();
+        const changedMute = !this.selfMuted;
+        if (changedMute) {
           this.selfMuted = true;
           this.selfSpeaking = false;
           this._lastLocalMuteAt = Date.now();
-          await this._applyNativeMicMuted(true);
           this.publishPresence(chatId, false, false);
           this.emit();
         }
+        await this._applyNativeMicMuted(true);
       } else if (prev && !lockedMuted && this.voiceChannelId === chatId) {
         this.emit();
       }
@@ -2040,12 +2226,18 @@
           NS.UI && NS.UI.toast(`Администратор перенёс вас в «${room.name}»`, "warn");
           await this.joinRoom(chatId, room.id);
         }
+      } else if (cmd.type === "room_kick") {
+        if (this.voiceChannelId === chatId && this.activeRoomId) {
+          NS.Sounds.leave();
+          NS.UI && NS.UI.toast("Администратор выгнал вас из комнаты", "warn");
+          await this.leaveRoom();
+        }
       } else if (cmd.type === "kick" || cmd.type === "ban") {
         const isBan = cmd.type === "ban";
         NS.Sounds.leave();
         NS.UI && NS.UI.toast(isBan ? "Вы заблокированы на канале" : "Администратор исключил вас из канала", "error");
         if (isBan) this._banNotifiedChats.add(chatId);
-        if (this.voiceChannelId === chatId && this.activeRoomId) {
+        if (this.voiceChannelId === chatId || this.activeRoomId) {
           await this.leaveRoom();
         }
         await this.publishPresence(chatId, true, true);
@@ -2062,6 +2254,7 @@
       const isInRoom = !leaving && !goingOffline && this.voiceChannelId === chatId && !!this.activeRoomId;
       const serverMuted = this.isSelfServerMuted(chatId);
       const effMuted = this.selfMuted || serverMuted;
+      const serverNowMs = Math.round(NS.Api.getServerNowMs());
       const payload = {
         v: 2,
         online: !goingOffline,
@@ -2071,16 +2264,34 @@
         deafened: this.selfDeafened,
         cam: isInRoom ? this.selfCamera : false,
         voiceFx: isInRoom ? ((this.audioPrefs && this.audioPrefs.voiceEffect) || "none") : "none",
+        voiceProfile: isInRoom ? ((this.audioPrefs && this.audioPrefs.voiceProfile) || "standard") : "standard",
         stream: isInRoom ? (this.selfStreaming || !!this.selfHdStream) : false,
         hdStream: (isInRoom && this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
         speaking: isInRoom && !effMuted && !this.selfDeafened && !!this.selfSpeaking,
+        sts: serverNowMs,
         ts: Date.now()
       };
       const text = PRES_PREFIX + JSON.stringify(payload);
       const myGuid = NS.Api.getMyGuid();
+
+      // Only edit existing presence message if it's still near the tail (within 25 newest msgs and < 10 min old)
+      let canEdit = false;
+      if (view.myPresMsg && view.myPresMsg.timestamp) {
+        const createdMs = view.myPresMsg.timestamp > 1e14 ? Math.floor(view.myPresMsg.timestamp / 1000) : view.myPresMsg.timestamp;
+        if (serverNowMs - createdMs < 600000) {
+          const map = this.fetchedMessagesByChat.get(chatId);
+          if (!map || map.size < 25) {
+            canEdit = true;
+          } else {
+            const recentTs = Array.from(map.keys()).sort((a, b) => b - a).slice(0, 25);
+            canEdit = recentTs.includes(view.myPresMsg.timestamp);
+          }
+        }
+      }
+
       try {
         let res = null;
-        if (view.myPresMsg && view.myPresMsg.timestamp) {
+        if (canEdit) {
           res = await NS.Api.editSilentMessage(chatId, view.myPresMsg, text);
         } else {
           res = await NS.Api.sendSilentMessage(chatId, text);
@@ -2174,8 +2385,40 @@
       if (NS.VoiceFx) {
         NS.VoiceFx.applyUserVolume(guid, cleanVol, cleanMuted, this.selfDeafened);
       }
+      if (this.voiceChannelId && this.activeRoomId) {
+        const view = this.channelCache.get(this.voiceChannelId);
+        if (view) this._syncPeerVolumeBoost(this.voiceChannelId, view.presenceByRoom.get(this.activeRoomId) || []);
+      }
       this._recomputeTelemostSessionVolume();
       this.emit();
+    }
+
+    _needPeerVolumeBoost(remotes) {
+      if (!remotes || remotes.length === 0) return false;
+      if (remotes.length === 1) {
+        const uv = this.getUserVolume(remotes[0].guid);
+        return uv.vol > 100 && !uv.muted;
+      }
+      return remotes.some((r) => {
+        const uv = this.getUserVolume(r.guid);
+        const locMuted = uv.muted || uv.vol === 0;
+        return uv.vol > 100 || (locMuted && !remotes.every((x) => this.isUserLocallyMuted(x.guid)));
+      });
+    }
+
+    _syncPeerVolumeBoost(chatId, occs) {
+      if (!NS.VoiceFx || typeof NS.VoiceFx.requestPeerBoost !== "function") return;
+      if (!chatId || !this.activeRoomId || this.voiceChannelId !== chatId) return;
+      const myGuid = NS.Api.getMyGuid();
+      const remotes = (occs || []).filter((o) => o && o.guid && o.guid !== myGuid);
+      const wantAny = this._needPeerVolumeBoost(remotes);
+      for (const r of remotes) {
+        const hasVfx = (r.voiceFx && r.voiceFx !== "none") || (r.voiceProfile && r.voiceProfile !== "standard");
+        const uv = this.getUserVolume(r.guid);
+        const needFromPeer = wantAny && !uv.muted && uv.vol > 0 && !hasVfx;
+        if (needFromPeer) this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 15000);
+        NS.VoiceFx.requestPeerBoost(chatId, r.guid, needFromPeer);
+      }
     }
 
     _recomputeTelemostSessionVolume() {
@@ -2189,6 +2432,14 @@
       const occs = view ? (view.presenceByRoom.get(this.activeRoomId) || []) : [];
       const myGuid = NS.Api.getMyGuid();
       const remotes = occs.filter((o) => o.guid !== myGuid);
+      const needBoost = this._needPeerVolumeBoost(remotes);
+      const allPeersViaWebRtc = needBoost && remotes.length > 0 && NS.VoiceFx &&
+        typeof NS.VoiceFx.hasConnectedIncomingPeer === "function" &&
+        remotes.every((r) => this.isUserLocallyMuted(r.guid) || NS.VoiceFx.hasConnectedIncomingPeer(r.guid));
+      if (allPeersViaWebRtc) {
+        NS.Api.nativeSetAppVolume(0);
+        return;
+      }
       if (remotes.length === 1) {
         const uv = this.getUserVolume(remotes[0].guid);
         const eff = uv.muted ? 0 : Math.min(100, Math.round((base * uv.vol) / 100));
@@ -2209,9 +2460,18 @@
       localStorage.setItem("tc_audio_prefs_v7", JSON.stringify(this.audioPrefs));
     }
 
-    _shouldMuteNativeForVoiceFx(peerGuids) {
+    _shouldMuteNativeForVoiceFx(peerGuids = null) {
       if (!this.isVoiceFxTransmitting()) return false;
-      return !!(NS.VoiceFx && typeof NS.VoiceFx.hasConnectedOutgoingPeer === "function" && NS.VoiceFx.hasConnectedOutgoingPeer());
+      let peers = peerGuids;
+      if (!Array.isArray(peers)) {
+        const vCh = this.voiceChannelId;
+        const view = vCh ? this.channelCache.get(vCh) : null;
+        const occs = (view && this.activeRoomId && view.presenceByRoom.get(this.activeRoomId)) || [];
+        const myGuid = NS.Api.getMyGuid();
+        peers = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
+      }
+      if (!peers.length) return false;
+      return !!(NS.VoiceFx && typeof NS.VoiceFx.areAllPeersConnected === "function" && NS.VoiceFx.areAllPeersConnected(peers));
     }
 
     async validateAndSyncAudioDevices() {
@@ -2348,12 +2608,23 @@
       this.emit();
     }
 
-    _syncVoiceFxRoomPeers(chatId, presenceByRoom) {
+    _syncVoiceFxRoomPeers(chatId, presenceByRoom, view = null) {
       if (!NS.VoiceFx || !this.activeRoomId || this.voiceChannelId !== chatId) return;
       const myGuid = NS.Api.getMyGuid();
       const occs = presenceByRoom.get(this.activeRoomId) || [];
       const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
       const canTx = this.isVoiceFxTransmitting();
+      if (view && view.serverMuted) {
+        for (const g of peerGuids) {
+          if (view.serverMuted[g]) {
+            NS.VoiceFx.applyUserVolume(g, 0, true, this.selfDeafened);
+          } else {
+            const uv = this.getUserVolume(g);
+            NS.VoiceFx.applyUserVolume(g, uv.vol, uv.muted, this.selfDeafened);
+          }
+        }
+      }
+      this._syncPeerVolumeBoost(chatId, occs);
       if (this._shouldMuteNativeForVoiceFx(peerGuids)) {
         this._applyNativeMicMuted(true).catch(() => {});
       }
@@ -2516,9 +2787,13 @@
       }
 
       const prevVoiceCh = this.voiceChannelId;
-      if (NS.Api.callState.inCall) {
+      if (NS.Api.callState.inCall || this.liveCallOpen || this.activeRoomId) {
         await NS.Api.nativeCallAction("leave");
-        await new Promise((r) => setTimeout(r, 420));
+        for (let i = 0; i < 10; i++) {
+          await new Promise((r) => setTimeout(r, 150));
+          const nSt = await NS.Api.nativeStatus().catch(() => null);
+          if (nSt && nSt.ok && !nSt.callWindowOpen) break;
+        }
       }
       if (prevVoiceCh && prevVoiceCh !== chatId) {
         await this.publishPresence(prevVoiceCh, true, false).catch(() => {});
@@ -2537,6 +2812,7 @@
       this.selfStreamMode = null;
       this.selfHdStream = null;
       this.watchingHdStream = null;
+      this._dismissedHdIds.clear();
       this.selfSpeaking = false;
       this.liveCallOpen = false;
       this._wasCallWindowOpen = false;
@@ -2585,6 +2861,7 @@
       this.selfStreamMode = null;
       this.selfHdStream = null;
       this.watchingHdStream = null;
+      this._dismissedHdIds.clear();
       this.selfSpeaking = false;
       this.liveCallOpen = false;
       this._wasCallWindowOpen = false;
@@ -2651,7 +2928,7 @@
         await NS.Api.nativeSetDeafen(false);
         if (!this._mutedBeforeDeafen && this.selfMuted && !this.isSelfServerMuted(vCh)) {
           this.selfMuted = false;
-          if (!vfxActive) await this._applyNativeMicMuted(false);
+          if (!this._shouldMuteNativeForVoiceFx()) await this._applyNativeMicMuted(false);
         }
       }
       if (vCh && this.activeRoomId) {
@@ -2719,8 +2996,9 @@
       if (this.selfStreamMode === "hd") {
         throw new Error("Сначала остановите свой HD-стрим");
       }
+      this._dismissedHdIds.delete(hdInfo.id);
       this._hdLaunchedAt = Date.now();
-      this._fastRtcUntil = Date.now() + 15000;
+      this._fastRtcUntil = Date.now() + 18000;
       this.watchingHdStream = { streamerGuid, ...hdInfo };
       const uv = this.getUserVolume(streamerGuid);
       await NS.HdRtc.joinRemoteStream(vCh, NS.Api.getMyGuid(), streamerGuid, hdInfo, uv.vol / 100, uv.muted);
@@ -2728,7 +3006,10 @@
       NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
     }
 
-    async stopWatchingHdStream() {
+    async stopWatchingHdStream(manual = false) {
+      if (manual && this.watchingHdStream && this.watchingHdStream.id) {
+        this._dismissedHdIds.add(this.watchingHdStream.id);
+      }
       this.watchingHdStream = null;
       await NS.HdRtc.stopViewing();
       if (NS.UI && NS.UI.stageMode === "fullscreen") {

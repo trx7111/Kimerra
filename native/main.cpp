@@ -646,6 +646,32 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 #endif
             );
         }
+        if (path == "/api/telemost/update-check") {
+#ifdef YT_PORTABLE
+            return tc::checkTelemostPortableUpdate(portableSession);
+#else
+            return R"({"ok":true,"isPortable":false,"hasUpdate":false})";
+#endif
+        }
+        if (path == "/api/telemost/update-progress") {
+#ifdef YT_PORTABLE
+            return tc::getTelemostPortableUpdateProgress();
+#else
+            return R"({"ok":true,"state":"idle","percent":0})";
+#endif
+        }
+        if (path == "/api/telemost/update-install") {
+#ifdef YT_PORTABLE
+            std::string dlUrl = tc::extractJsonString(body, "downloadUrl");
+            std::string sha = tc::extractJsonString(body, "sha256");
+            return tc::startTelemostPortableUpdate(portableSession, dlUrl, sha, [&]() {
+                restartRequested.store(true);
+                quitRequested.store(true);
+            });
+#else
+            return R"({"ok":false,"error":"not_portable"})";
+#endif
+        }
         if (path == "/api/system/prefs") {
             size_t tmpPos = 0;
             if (tc::findJsonKeyPos(body, "gpuAccel", tmpPos)) {

@@ -65,7 +65,7 @@ bool httpGetHttps(const std::wstring& url, std::string& outBody, int& outStatus)
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -115,7 +115,7 @@ bool httpGetWebRedirectLocation(const std::wstring& url, std::string& outLocatio
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 5000, 5000, 6000, 8000);
     DWORD noRedir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -508,7 +508,7 @@ std::string UpdaterManager::startDownloadAndApply(
             uc.lpszUrlPath = path;
             uc.dwUrlPathLength = 2047;
             if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) return false;
-            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
             if (!hSess) return false;
             WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 30000);
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -565,7 +565,7 @@ std::string UpdaterManager::startDownloadAndApply(
             if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
                 return false;
             }
-            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
             if (!hSess) return false;
             WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -705,20 +705,23 @@ std::string UpdaterManager::startDownloadAndApply(
                 "@echo off\r\n"
                 "chcp 65001 >nul\r\n"
                 "setlocal\r\n"
-                "for /L %%i in (1,1,40) do (\r\n"
+                "for /L %%i in (1,1,90) do (\r\n"
                 "  tasklist /FI \"PID eq " + std::to_string(pid) + "\" 2>nul | find \"" + std::to_string(pid) + "\" >nul\r\n"
                 "  if errorlevel 1 goto :doreplace\r\n"
-                "  ping -n 1 127.0.0.1 >nul\r\n"
+                "  ping -n 2 127.0.0.1 >nul\r\n"
                 ")\r\n"
                 ":doreplace\r\n"
-                "for /L %%i in (1,1,15) do (\r\n"
+                "for /L %%i in (1,1,40) do (\r\n"
                 "  copy /Y \"" + sTemp + "\" \"" + sSelf + "\" >nul 2>&1\r\n"
                 "  if not errorlevel 1 goto :launched\r\n"
+                "  move /Y \"" + sTemp + "\" \"" + sSelf + "\" >nul 2>&1\r\n"
+                "  if not errorlevel 1 goto :launched_moved\r\n"
                 "  ping -n 2 127.0.0.1 >nul\r\n"
                 ")\r\n"
                 "goto :cleanup\r\n"
                 ":launched\r\n"
                 "del /f /q \"" + sTemp + "\" >nul 2>&1\r\n"
+                ":launched_moved\r\n"
                 "start \"\" \"" + sSelf + "\"\r\n"
                 ":cleanup\r\n"
                 "del /f /q \"%~f0\" >nul 2>&1\r\n";

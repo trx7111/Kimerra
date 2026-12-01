@@ -8,12 +8,20 @@
 #include <gdiplus.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#pragma comment(lib, "version.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 namespace tc {
 
@@ -1056,7 +1064,8 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
             }
         }
 
-        if (!updatedRuntimeDir.empty() && validateTelemostRuntimeDir(updatedRuntimeDir)) {
+        if (!updatedRuntimeDir.empty() && validateTelemostRuntimeDir(updatedRuntimeDir) &&
+            !prt::pathExistsAny(session.sandboxDir + L"\\new_runtime.bin")) {
             updatePortableClosingSplash(40, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
             std::vector<uint8_t> rtArch;
             uint32_t rtCrc = 0, rfc = 0;
@@ -1144,6 +1153,397 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
     if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
     hidePortableClosingSplash();
     session.active = false;
+}
+
+namespace {
+
+struct TmUpdProgress {
+    std::atomic<bool> busy{false};
+    std::mutex mtx;
+    std::string state = "idle";
+    std::string detail;
+    std::string error;
+    int percent = 0;
+    uint64_t downloaded = 0;
+    uint64_t total = 0;
+    std::thread worker;
+};
+
+TmUpdProgress g_tmUpd;
+
+void parseVer4(const std::string& v, int out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    int idx = 0;
+    size_t i = 0;
+    while (i < v.size() && idx < 4) {
+        if (v[i] >= '0' && v[i] <= '9') {
+            int val = 0;
+            while (i < v.size() && v[i] >= '0' && v[i] <= '9') {
+                val = val * 10 + (v[i] - '0');
+                ++i;
+            }
+            out[idx++] = val;
+        } else {
+            ++i;
+        }
+    }
+}
+
+int compareVer4(const std::string& a, const std::string& b) {
+    int pa[4]{}, pb[4]{};
+    parseVer4(a, pa);
+    parseVer4(b, pb);
+    for (int i = 0; i < 4; ++i) {
+        if (pa[i] != pb[i]) return (pa[i] > pb[i]) ? 1 : -1;
+    }
+    return 0;
+}
+
+bool isAllowedTelemostMsiUrl(const std::string& url) {
+    return url.rfind("https://disk.cdn.yandex.net/", 0) == 0 ||
+           url.rfind("https://downloader.disk.yandex.", 0) == 0 ||
+           url.rfind("https://cloud-api.yandex.net/", 0) == 0;
+}
+
+std::string computeSha256HexFile(const std::wstring& path) {
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return {};
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    std::string hex;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        DWORD objLen = 0, dl = 0;
+        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &dl, 0) == 0 && objLen > 0) {
+            std::vector<UCHAR> obj(objLen);
+            if (BCryptCreateHash(hAlg, &hHash, obj.data(), objLen, nullptr, 0, 0) == 0) {
+                std::vector<UCHAR> buf(256 * 1024);
+                DWORD rd = 0;
+                bool ioOk = true;
+                while (ReadFile(hf, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr)) {
+                    if (rd == 0) break;
+                    if (BCryptHashData(hHash, buf.data(), rd, 0) != 0) { ioOk = false; break; }
+                }
+                UCHAR digest[32]{};
+                if (ioOk && BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+                    static const char* kHex = "0123456789abcdef";
+                    for (int i = 0; i < 32; ++i) {
+                        hex.push_back(kHex[(digest[i] >> 4) & 0xF]);
+                        hex.push_back(kHex[digest[i] & 0xF]);
+                    }
+                }
+                BCryptDestroyHash(hHash);
+            }
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    CloseHandle(hf);
+    return hex;
+}
+
+std::wstring findExtractedTelemostDir(const std::wstring& rootDir) {
+    std::error_code ec;
+    namespace fs = std::filesystem;
+    if (fs::exists(fs::path(rootDir) / L"YandexTelemost.exe", ec)) return rootDir;
+    for (auto const& entry : fs::recursive_directory_iterator(fs::path(rootDir), ec)) {
+        if (entry.is_regular_file(ec) && entry.path().filename() == L"YandexTelemost.exe") {
+            return entry.path().parent_path().wstring();
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::string getPortableTelemostVersion(const PortableSession& session) {
+    if (session.telemostExePath.empty()) return "";
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(session.telemostExePath.c_str(), &dummy);
+    if (sz == 0) return "";
+    std::vector<uint8_t> data(sz);
+    if (!GetFileVersionInfoW(session.telemostExePath.c_str(), 0, sz, data.data())) return "";
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT ffiLen = 0;
+    if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&ffi), &ffiLen) || !ffi) return "";
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                  HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
+                  HIWORD(ffi->dwFileVersionLS), LOWORD(ffi->dwFileVersionLS));
+    return buf;
+}
+
+std::string checkTelemostPortableUpdate(const PortableSession& session) {
+    std::string curVer = getPortableTelemostVersion(session);
+    HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.6.4.10616", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (!hSess) {
+        return std::string("{\"ok\":false,\"isPortable\":true,\"currentVersion\":") + jsonEscape(curVer) + ",\"error\":\"winhttp_init_failed\"}";
+    }
+    WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    std::string body;
+    int httpSt = 0;
+    HINTERNET hConn = WinHttpConnect(hSess, L"cloud-api.yandex.net", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (hConn) {
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", L"/v1/telemost/clients/v3-win64/installer?channel=stable",
+                                            nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE);
+        if (hReq) {
+            if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(hReq, nullptr)) {
+                DWORD st = 0, stSz = sizeof(st);
+                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &st, &stSz, nullptr);
+                httpSt = static_cast<int>(st);
+                DWORD avail = 0;
+                while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && body.size() < 256 * 1024) {
+                    std::vector<char> buf(avail);
+                    DWORD rd = 0;
+                    if (WinHttpReadData(hReq, buf.data(), avail, &rd) && rd > 0) body.append(buf.data(), rd);
+                    else break;
+                }
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSess);
+
+    if (httpSt != 200 || body.empty()) {
+        return std::string("{\"ok\":false,\"isPortable\":true,\"currentVersion\":") + jsonEscape(curVer) +
+               ",\"error\":\"yandex_api_http_" + std::to_string(httpSt) + "\"}";
+    }
+    std::string dlUrl = extractJsonString(body, "file");
+    std::string latestVer = extractJsonString(body, "version");
+    std::string sha256 = extractJsonString(body, "sha256");
+    uint64_t sizeBytes = 0;
+    size_t szPos = 0;
+    if (findJsonKeyPos(body, "size", szPos)) {
+        sizeBytes = std::strtoull(body.c_str() + szPos, nullptr, 10);
+    }
+    bool hasUpd = !latestVer.empty() && !dlUrl.empty() && isAllowedTelemostMsiUrl(dlUrl) &&
+                  (curVer.empty() || compareVer4(latestVer, curVer) > 0);
+    return std::string("{\"ok\":true,\"isPortable\":true,\"currentVersion\":") + jsonEscape(curVer) +
+           ",\"latestVersion\":" + jsonEscape(latestVer) +
+           ",\"hasUpdate\":" + (hasUpd ? "true" : "false") +
+           ",\"downloadUrl\":" + jsonEscape(dlUrl) +
+           ",\"sha256\":" + jsonEscape(sha256) +
+           ",\"size\":" + std::to_string(sizeBytes) + "}";
+}
+
+std::string getTelemostPortableUpdateProgress() {
+    std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+    return std::string("{\"ok\":true,\"state\":") + jsonEscape(g_tmUpd.state) +
+           ",\"detail\":" + jsonEscape(g_tmUpd.detail) +
+           ",\"percent\":" + std::to_string(g_tmUpd.percent) +
+           ",\"downloadedBytes\":" + std::to_string(g_tmUpd.downloaded) +
+           ",\"totalBytes\":" + std::to_string(g_tmUpd.total) +
+           ",\"error\":" + jsonEscape(g_tmUpd.error) + "}";
+}
+
+std::string startTelemostPortableUpdate(
+    PortableSession& session,
+    const std::string& downloadUrl,
+    const std::string& expectedSha256,
+    std::function<void()> requestRestart
+) {
+    if (!session.active || session.sandboxDir.empty()) {
+        return R"({"ok":false,"error":"Portable session inactive"})";
+    }
+    if (!isAllowedTelemostMsiUrl(downloadUrl)) {
+        return R"({"ok":false,"error":"Untrusted Yandex installer URL"})";
+    }
+    if (g_tmUpd.busy.exchange(true)) {
+        return R"({"ok":false,"error":"Telemost update already in progress"})";
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+        g_tmUpd.state = "downloading";
+        g_tmUpd.detail = "Скачивание обновления Яндекс Телемост...";
+        g_tmUpd.error.clear();
+        g_tmUpd.percent = 0;
+        g_tmUpd.downloaded = 0;
+        g_tmUpd.total = 0;
+    }
+    if (g_tmUpd.worker.joinable()) g_tmUpd.worker.join();
+
+    std::wstring sandbox = session.sandboxDir;
+    std::wstring appDir = session.appDir;
+    g_tmUpd.worker = std::thread([sandbox, appDir, downloadUrl, expectedSha256, requestRestart]() {
+        std::wstring updDir = sandbox + L"\\tm_upd";
+        auto fail = [&](const std::string& msg) {
+            prt::deleteDirRecursiveSafe(updDir);
+            std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+            g_tmUpd.state = "error";
+            g_tmUpd.error = msg;
+            g_tmUpd.busy.store(false);
+        };
+
+        prt::deleteDirRecursiveSafe(updDir);
+        prt::ensureDirectoryTree(updDir);
+        std::wstring msiPath = updDir + L"\\YTelemostSetup.msi";
+        std::wstring extDir = updDir + L"\\ext";
+        prt::ensureDirectoryTree(extDir);
+
+        // 1. Download MSI into sandbox only (0..58%)
+        std::wstring wurl = utf8ToWide(downloadUrl);
+        URL_COMPONENTSW uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t host[256]{}, urlPath[2048]{};
+        uc.lpszHostName = host; uc.dwHostNameLength = 255;
+        uc.lpszUrlPath = urlPath; uc.dwUrlPathLength = 2047;
+        if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+            return fail("Некорректный URL установщика");
+        }
+        HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.6.4.10616", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        if (!hSess) return fail("Ошибка WinHTTP");
+        WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+        bool dlOk = false;
+        HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+        if (hConn) {
+            DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", urlPath, nullptr, nullptr, nullptr, flags);
+            if (hReq) {
+                if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(hReq, nullptr)) {
+                    DWORD st = 0, stSz = sizeof(st);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &st, &stSz, nullptr);
+                    uint64_t contentLen = 0;
+                    wchar_t clBuf[64]{};
+                    DWORD clSz = sizeof(clBuf);
+                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, clBuf, &clSz, nullptr)) {
+                        contentLen = _wcstoui64(clBuf, nullptr, 10);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+                        g_tmUpd.total = contentLen;
+                    }
+                    if (st >= 200 && st < 300) {
+                        HANDLE hMsi = CreateFileW(msiPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (hMsi != INVALID_HANDLE_VALUE) {
+                            std::vector<char> buf(256 * 1024);
+                            uint64_t got = 0;
+                            bool ioErr = false;
+                            while (true) {
+                                DWORD avail = 0;
+                                if (!WinHttpQueryDataAvailable(hReq, &avail)) { ioErr = true; break; }
+                                if (avail == 0) break;
+                                if (avail > buf.size()) avail = static_cast<DWORD>(buf.size());
+                                DWORD rd = 0;
+                                if (!WinHttpReadData(hReq, buf.data(), avail, &rd)) { ioErr = true; break; }
+                                if (rd == 0) break;
+                                DWORD wr = 0;
+                                if (!WriteFile(hMsi, buf.data(), rd, &wr, nullptr) || wr != rd) { ioErr = true; break; }
+                                got += wr;
+                                std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+                                g_tmUpd.downloaded = got;
+                                if (contentLen > 0) g_tmUpd.percent = static_cast<int>((std::min<uint64_t>)(58, (got * 58) / contentLen));
+                            }
+                            CloseHandle(hMsi);
+                            dlOk = !ioErr && got > 20 * 1024 * 1024 && (contentLen == 0 || got == contentLen);
+                        }
+                    }
+                }
+                WinHttpCloseHandle(hReq);
+            }
+            WinHttpCloseHandle(hConn);
+        }
+        WinHttpCloseHandle(hSess);
+        if (!dlOk) return fail("Не удалось скачать пакет Телемоста");
+
+        // 2. Verify SHA-256 (58..64%)
+        if (!expectedSha256.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+                g_tmUpd.state = "verifying";
+                g_tmUpd.detail = "Проверка целостности SHA-256...";
+                g_tmUpd.percent = 60;
+            }
+            std::string actualSha = computeSha256HexFile(msiPath);
+            std::string expLower = expectedSha256;
+            for (char& c : expLower) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
+            if (actualSha.empty() || actualSha != expLower) {
+                return fail("Ошибка проверки SHA-256 скачанного пакета");
+            }
+        }
+
+        // 3. Extract MSI inside sandbox only via administrative extract (/a) — zero system install! (64..76%)
+        {
+            std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+            g_tmUpd.state = "extracting";
+            g_tmUpd.detail = "Распаковка обновления в изолированную песочницу...";
+            g_tmUpd.percent = 66;
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"msiexec.exe /a \"" + msiPath + L"\" /qn TARGETDIR=\"" + extDir + L"\"";
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, updDir.c_str(), &si, &pi)) {
+            return fail("Не удалось запустить распаковку MSI");
+        }
+        DWORD exitCode = 1;
+        DWORD waitRes = WaitForSingleObject(pi.hProcess, 180000);
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        DeleteFileW(msiPath.c_str());
+        if (waitRes != WAIT_OBJECT_0 || (exitCode != 0 && exitCode != 3010)) {
+            return fail("Ошибка распаковки MSI (код " + std::to_string(exitCode) + ")");
+        }
+
+        std::wstring foundDir = findExtractedTelemostDir(extDir);
+        if (foundDir.empty()) return fail("В пакете не найден YandexTelemost.exe");
+
+        for (const wchar_t* dll : {
+                L"vcruntime140.dll", L"vcruntime140_1.dll", L"vcruntime140_threads.dll",
+                L"msvcp140.dll", L"msvcp140_1.dll", L"msvcp140_2.dll",
+                L"msvcp140_atomic_wait.dll", L"msvcp140_codecvt_ids.dll",
+                L"concrt140.dll", L"ucrtbase.dll", L"d3dcompiler_47.dll"
+            }) {
+            std::wstring dstDll = foundDir + L"\\" + dll;
+            std::wstring srcDll = appDir + L"\\" + dll;
+            if (!prt::pathExistsAny(dstDll) && prt::pathExistsAny(srcDll)) {
+                CopyFileW(srcDll.c_str(), dstDll.c_str(), TRUE);
+            }
+        }
+        if (!validateTelemostRuntimeDir(foundDir)) {
+            return fail("Распакованный runtime Телемоста неполный");
+        }
+
+        // 4. Re-pack into new_runtime.bin (76..98%)
+        {
+            std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+            g_tmUpd.state = "packing";
+            g_tmUpd.detail = "Вшивание обновлённого Телемоста в единый .exe...";
+            g_tmUpd.percent = 76;
+        }
+        std::vector<uint8_t> rtArch;
+        uint32_t rtCrc = 0, rfc = 0;
+        uint64_t rRaw = 0;
+        auto onPack = [&](int pct) {
+            std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+            g_tmUpd.percent = 76 + (pct * 22) / 100;
+        };
+        if (!prt::writeChunkedArchive(foundDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc, onPack) || rtArch.empty()) {
+            return fail("Ошибка упаковки обновлённого runtime");
+        }
+        if (!writeBinaryBlob(sandbox + L"\\new_runtime.bin", rtArch)) {
+            return fail("Ошибка записи буфера обновления");
+        }
+        prt::deleteDirRecursiveSafe(updDir);
+
+        {
+            std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+            g_tmUpd.state = "applying";
+            g_tmUpd.detail = "Перезапуск KimerraPortable...";
+            g_tmUpd.percent = 100;
+        }
+        g_tmUpd.busy.store(false);
+        if (requestRestart) requestRestart();
+    });
+
+    return R"({"ok":true})";
 }
 
 } // namespace tc

@@ -103,7 +103,7 @@
   }
 
   function compactSdp(sdp, audioKbps = 256, videoKbps = 14000) {
-    // Keep BWE-critical extmaps (transport-wide-cc, abs-send-time, toffset, playout-delay, color-space) and inject video bitrate limits
+    // Preserve standard extmaps & msid-semantic so Chromium ontrack/RTP extensions work reliably across peers
     const lines = String(sdp || "").split(/\r?\n/).filter(Boolean);
     const out = [];
     let inVideo = false;
@@ -116,12 +116,6 @@
         inVideo = line.startsWith("m=video ");
         videoBwInjected = false;
       }
-      if (line.startsWith("a=extmap:")) {
-        if (!/transport-wide-cc|abs-send-time|toffset|playout-delay|color-space/i.test(line)) {
-          continue;
-        }
-      }
-      if (line.startsWith("a=msid-semantic:")) continue;
       if (inVideo && (line.startsWith("b=AS:") || line.startsWith("b=TIAS:"))) continue;
       if (!inVideo && line.startsWith("a=fmtp:111 ")) {
         if (!line.includes("stereo=")) line += ";stereo=1;sprop-stereo=1";
@@ -196,6 +190,9 @@
       this._viewerRetryCount = 0;
       this._viewerDisconnectTimer = null;
       this._viewerRetryTimer = null;
+      this._viewerJoinRetryTimer = null;
+      this._viewerPendingIce = [];
+      this._peerIceQueues = new Map();
 
       // Live stats HUD
       this.stats = { width: 0, height: 0, fps: 0, mbps: 0, rttMs: 0, codec: "", mode: "" };
@@ -255,9 +252,11 @@
 
     _getIceConfig() {
       const iceServers = [
+        { urls: "stun:stun.sipnet.ru:3478" },
         { urls: "stun:stun.l.google.com:19302" },
         { urls: "stun:stun1.l.google.com:19302" },
-        { urls: "stun:stun.cloudflare.com:3478" }
+        { urls: "stun:stun.cloudflare.com:3478" },
+        { urls: "stun:global.stun.twilio.com:3478" }
       ];
       if (this.prefs.customTurnUrl && String(this.prefs.customTurnUrl).trim()) {
         const entry = { urls: String(this.prefs.customTurnUrl).trim() };
@@ -480,7 +479,7 @@
       this.viewing = true;
       this.viewingInfo = { streamerGuid, ...(hdInfo || {}) };
       this.viewerMasterVol = Math.max(0, Math.min(2.0, Number(this.prefs.streamVolume ?? 100) / 100));
-      this.viewerUserVol = Math.max(0, Math.min(2, Number(userVol) ?? 1));
+      this.viewerUserVol = Math.max(0, Math.min(2.0, Number(userVol) ?? 1));
       this.viewerMuted = !!userMuted;
       this._viewerRetryCount = 0;
 
@@ -490,6 +489,17 @@
         id: hdInfo.id,
         t: "join"
       });
+      let joinRetries = 0;
+      this._viewerJoinRetryTimer = setInterval(() => {
+        if (!this.viewing || !this.viewingInfo || this.viewingInfo.id !== hdInfo.id ||
+            (this.viewingPeer && this.viewingPeer.remoteDescription) || joinRetries >= 5) {
+          clearInterval(this._viewerJoinRetryTimer);
+          this._viewerJoinRetryTimer = null;
+          return;
+        }
+        joinRetries++;
+        this._sendSignal(chatId, myGuid, streamerGuid, { id: hdInfo.id, t: "join" }).catch(() => {});
+      }, 2500);
       this.emit();
     }
 
@@ -498,9 +508,25 @@
         try { this.viewingPeer.close(); } catch {}
         this.viewingPeer = null;
       }
+      this._viewerPendingIce = [];
       const pc = new RTCPeerConnection(this._getIceConfig());
       this.viewingPeer = pc;
       this.remoteStream = new MediaStream();
+
+      let iceBuf = [];
+      let iceFlushTm = null;
+      pc.onicecandidate = (e) => {
+        if (!e.candidate) return;
+        iceBuf.push(e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+        if (!iceFlushTm) {
+          iceFlushTm = setTimeout(() => {
+            iceFlushTm = null;
+            if (!iceBuf.length || !this.viewing || pc !== this.viewingPeer) { iceBuf = []; return; }
+            const batch = iceBuf.splice(0, iceBuf.length);
+            this._sendSignal(chatId, myGuid, streamerGuid, { id: hdInfo.id, t: "ice-v", cs: batch }).catch(() => {});
+          }, 150);
+        }
+      };
 
       pc.ontrack = (ev) => {
         if (this.remoteStream) {
@@ -558,6 +584,8 @@
       this.viewing = false;
       this.viewingInfo = null;
       this._viewerRetryCount = 0;
+      this._viewerPendingIce = [];
+      if (this._viewerJoinRetryTimer) { clearInterval(this._viewerJoinRetryTimer); this._viewerJoinRetryTimer = null; }
       if (this._viewerDisconnectTimer) { clearTimeout(this._viewerDisconnectTimer); this._viewerDisconnectTimer = null; }
       if (this._viewerRetryTimer) { clearTimeout(this._viewerRetryTimer); this._viewerRetryTimer = null; }
       if (this.viewingPeer) {
@@ -590,6 +618,7 @@
         try { pc.close(); } catch {}
       }
       this.viewerPeers.clear();
+      this._peerIceQueues.clear();
 
       try { if (this.videoDecoder && this.videoDecoder.state !== "closed") this.videoDecoder.close(); } catch {}
       this.videoDecoder = null;
@@ -624,35 +653,76 @@
         const pc = this.viewerPeers.get(fromGuid);
         if (pc && payload.sdp && pc.signalingState === "have-local-offer") {
           await pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+          const queued = this._peerIceQueues.get(fromGuid) || [];
+          this._peerIceQueues.delete(fromGuid);
+          for (const c of queued) { await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}); }
           await this._tuneSenders(pc);
           await NS.Api.nativeHdKeyframe();
+        }
+      } else if (payload.t === "ice-v" && this.streaming && Array.isArray(payload.cs)) {
+        const pc = this.viewerPeers.get(fromGuid);
+        if (pc && pc.remoteDescription) {
+          for (const c of payload.cs) { await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}); }
+        } else {
+          const q = this._peerIceQueues.get(fromGuid) || [];
+          q.push(...payload.cs);
+          this._peerIceQueues.set(fromGuid, q);
         }
       } else if (payload.t === "bye" && this.viewerPeers.has(fromGuid)) {
         const pc = this.viewerPeers.get(fromGuid);
         this.viewerPeers.delete(fromGuid);
+        this._peerIceQueues.delete(fromGuid);
         try { pc && pc.close(); } catch {}
       } else if (payload.t === "offer" && this.viewing && this.viewingInfo && payload.id === this.viewingInfo.id) {
+        if (this._viewerJoinRetryTimer) { clearInterval(this._viewerJoinRetryTimer); this._viewerJoinRetryTimer = null; }
         const pc = this.viewingPeer;
         if (!pc || !payload.sdp) return;
         await pc.setRemoteDescription({ type: "offer", sdp: payload.sdp });
+        const queued = this._viewerPendingIce.splice(0, this._viewerPendingIce.length);
+        for (const c of queued) { await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}); }
         const ans = await pc.createAnswer();
         await pc.setLocalDescription(ans);
-        await this._waitIceGather(pc, 1500);
+        await this._waitIceGather(pc, 800);
         const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : ans.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 14000);
         await this._sendSignal(chatId, myGuid, fromGuid, {
           id: this.viewingInfo.id,
           t: "answer",
           sdp
         });
+      } else if (payload.t === "ice-s" && this.viewing && this.viewingInfo && payload.id === this.viewingInfo.id && Array.isArray(payload.cs)) {
+        const pc = this.viewingPeer;
+        if (pc && pc.remoteDescription) {
+          for (const c of payload.cs) { await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}); }
+        } else {
+          this._viewerPendingIce.push(...payload.cs);
+        }
       }
     }
 
     async _handleViewerJoin(chatId, myGuid, viewerGuid) {
       const old = this.viewerPeers.get(viewerGuid);
       if (old) { try { old.close(); } catch {} }
+      this._peerIceQueues.delete(viewerGuid);
 
       const pc = new RTCPeerConnection(this._getIceConfig());
       this.viewerPeers.set(viewerGuid, pc);
+
+      let iceBuf = [];
+      let iceFlushTm = null;
+      pc.onicecandidate = (e) => {
+        if (!e.candidate) return;
+        iceBuf.push(e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+        if (!iceFlushTm) {
+          iceFlushTm = setTimeout(() => {
+            iceFlushTm = null;
+            if (!iceBuf.length || !this.streaming || this.viewerPeers.get(viewerGuid) !== pc) { iceBuf = []; return; }
+            const batch = iceBuf.splice(0, iceBuf.length);
+            if (this.streamInfo) {
+              this._sendSignal(chatId, myGuid, viewerGuid, { id: this.streamInfo.id, t: "ice-s", cs: batch }).catch(() => {});
+            }
+          }, 150);
+        }
+      };
 
       if (this.localStream) {
         for (const trk of this.localStream.getTracks()) {
@@ -669,13 +739,14 @@
           NS.Api.nativeHdKeyframe();
         } else if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
           this.viewerPeers.delete(viewerGuid);
+          this._peerIceQueues.delete(viewerGuid);
           try { pc.close(); } catch {}
         }
       };
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await this._waitIceGather(pc, 1500);
+      await this._waitIceGather(pc, 800);
       const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 14000);
       await NS.Api.nativeHdKeyframe();
       await this._sendSignal(chatId, myGuid, viewerGuid, {
@@ -784,7 +855,12 @@
           const AC = window.AudioContext || window.webkitAudioContext;
           this.audioCtx = new AC();
         }
-        if (this.audioCtx.state === "suspended") this.audioCtx.resume().catch(() => {});
+        if (this.audioCtx && typeof this.audioCtx.onstatechange !== "function") {
+          this.audioCtx.onstatechange = () => this._applyGain();
+        }
+        if (this.audioCtx.state === "suspended") {
+          this.audioCtx.resume().then(() => this._applyGain()).catch(() => {});
+        }
         if (this.audioSrc) { try { this.audioSrc.disconnect(); } catch {} }
         if (this.audioGain) { try { this.audioGain.disconnect(); } catch {} }
 
@@ -810,9 +886,19 @@
     }
 
     _applyGain() {
-      if (!this.audioGain || !this.audioCtx) return;
-      const eff = this.viewerMuted ? 0 : Math.max(0, Math.min(2.0, this.viewerMasterVol));
-      this.audioGain.gain.setValueAtTime(eff, this.audioCtx.currentTime);
+      const eff = this.viewerMuted ? 0 : Math.max(0, Math.min(2.5, this.viewerMasterVol * this.viewerUserVol));
+      const ctxRunning = !!(this.audioGain && this.audioCtx && this.audioCtx.state === "running");
+      if (this.audioGain && this.audioCtx) {
+        this.audioGain.gain.setValueAtTime(eff, this.audioCtx.currentTime);
+      }
+      if (this._attachedVideoEl) {
+        if (this.viewing && !ctxRunning) {
+          this._attachedVideoEl.muted = (eff === 0);
+          this._attachedVideoEl.volume = Math.min(1.0, eff);
+        } else {
+          this._attachedVideoEl.muted = true;
+        }
+      }
     }
 
     setViewerMasterVolume(vol01) {
@@ -825,6 +911,7 @@
 
     setViewerUserVolume(streamerGuid, volPct, muted) {
       if (!this.viewing || !this.viewingInfo || this.viewingInfo.streamerGuid !== streamerGuid) return;
+      this.viewerUserVol = Math.max(0, Math.min(2.0, (Number(volPct) ?? 100) / 100));
       this.viewerMuted = !!muted;
       this._applyGain();
     }

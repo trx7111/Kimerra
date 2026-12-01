@@ -1,6 +1,7 @@
 #pragma once
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -27,5 +28,10 @@ void hidePortableClosingSplash();
 
 bool readPortableGpuAccel(const PortableSession& session);
 bool writePortableGpuAccel(const PortableSession& session, bool enabled);
+
+std::string getPortableTelemostVersion(const PortableSession& session);
+std::string checkTelemostPortableUpdate(const PortableSession& session);
+std::string startTelemostPortableUpdate(PortableSession& session, const std::string& downloadUrl, const std::string& expectedSha256, std::function<void()> requestRestart);
+std::string getTelemostPortableUpdateProgress();
 
 } // namespace tc

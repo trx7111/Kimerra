@@ -789,14 +789,18 @@
         !!NS.Sync.watchingHdStream ||
         (NS.Sync.selfStreamMode === "hd" && NS.Sync.showSelfHdInStage);
 
+      const dockLeft = Math.floor(r.left * dpr);
+      const dockTop = Math.floor(r.top * dpr);
+      const dockW = Math.ceil(r.right * dpr) - dockLeft;
+      const dockH = Math.ceil(r.bottom * dpr) - dockTop;
       const callOccluded = occluded || hdActiveInStage;
       const payload = {
         enabled: true,
         occluded: callOccluded,
-        x: Math.round(r.left * dpr),
-        y: Math.round(r.top * dpr),
-        w: Math.round(r.width * dpr),
-        h: Math.round(r.height * dpr),
+        x: dockLeft,
+        y: dockTop,
+        w: dockW,
+        h: dockH,
         cropBottom,
         dpr
       };
@@ -1063,6 +1067,12 @@
         </div>
         <div class="tc-rail-spacer"></div>
         <div class="tc-guild-sep"></div>
+        <div class="tc-guild-wrap" data-tip="Классический вид Яндекс Телемоста">
+          <div class="tc-guild-pill"></div>
+          <button class="tc-guild-btn tc-guild-neutral tc-telemost-switch-btn" data-act="classic-mode">
+            ${ICONS.telemostLogo(24)}
+          </button>
+        </div>
         <div class="tc-guild-wrap" data-tip="Настройки Kimerra">
           <div class="tc-guild-pill"></div>
           <button class="tc-guild-btn tc-guild-neutral" data-act="settings" style="position:relative">
@@ -1176,6 +1186,8 @@
         NS.Sync.setHomeMode();
       };
       rail.querySelector("[data-act='create-join']").onclick = () => this.openCreateOrJoinModal();
+      const clsBtn = rail.querySelector("[data-act='classic-mode']");
+      if (clsBtn) clsBtn.onclick = () => this.setClassicMode(true);
       rail.querySelector("[data-act='settings']").onclick = () => this.openSettings("account");
     }
 
@@ -1304,8 +1316,9 @@
                     <div class="tc-voice-flags">
                       ${occ.hdStream ? `<span class="tc-live-pill vdo" title="HD стрим (VDO / Kimerra)">LIVE</span>` : (occ.stream ? `<span class="tc-live-pill" title="Стандартный стрим">LIVE</span>` : "")}
                       ${occ.cam ? ICONS.cam(12) : ""}
-                      ${occ.voiceFx && occ.voiceFx !== "none" ? `<span style="color:#c084fc;display:inline-flex" title="Эффект голоса">${ICONS.wand(12)}</span>` : ""}
-                      ${occ.serverMuted ? `<span class="tc-flag-muted" title="Заглушён админом">${ICONS.serverMute(13)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(13)}</span>` : "")}
+                      ${occ.voiceFx && occ.voiceFx !== "none" ? `<span style="color:#c084fc;display:inline-flex" title="Эффект голоса: ${esc(NS.VoiceFx ? NS.VoiceFx.getEffectMeta(occ.voiceFx).name : occ.voiceFx)}">${ICONS.wand(12)}</span>` : ""}
+                      ${occ.voiceProfile === "studio" || occ.voiceProfile === "voice_isolation" ? `<span style="color:#60a5fa;display:inline-flex" title="${occ.voiceProfile === "studio" ? "Студийный профиль звука" : "Изоляция голоса"}">${ICONS.sliders(11)}</span>` : ""}
+                      ${occ.serverMuted ? `<span class="tc-flag-server-muted" title="Заглушён админом (серверный мьют)">${ICONS.serverMute(13)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(13)}</span>` : "")}
                       ${occ.deafened ? `<span class="tc-flag-muted">${ICONS.headphonesOff(13)}</span>` : ""}
                     </div>
                   </div>
@@ -1447,8 +1460,11 @@
               ${statusBadgeHtml(myStatus, 12)}
             </div>
             <div class="tc-user-me-text">
-              <div class="tc-user-me-name">${esc(myName)}</div>
-              <div class="tc-user-me-sub">${NS.Sync.selfDeafened ? "Звук выкл." : NS.Sync.selfServerMuted ? "Заглушён адм." : NS.Sync.selfMuted ? "Без микро" : esc(statusLabel(myStatus))}</div>
+              <div class="tc-user-me-name" style="display:flex;align-items:center;gap:4px">
+                <span class="tc-ellipsis">${esc(myName)}</span>
+                ${NS.Sync.selfServerMuted ? `<span class="tc-flag-server-muted" title="Заглушён сервером (админом)">${ICONS.serverMute(11)}</span>` : ""}
+              </div>
+              <div class="tc-user-me-sub">${NS.Sync.selfDeafened ? "Звук выкл." : NS.Sync.selfServerMuted ? "Серверный мьют" : NS.Sync.selfMuted ? "Без микро" : esc(statusLabel(myStatus))}</div>
             </div>
           </div>
           <div class="tc-user-controls">
@@ -1861,7 +1877,8 @@
                 <span class="tc-tile-name">${isAdm ? "👑 " : ""}${esc(dName)}</span>
                 <div class="tc-voice-flags">
                   ${occ.stream ? (occ.hdStream ? `<span class="tc-live-pill vdo">LIVE</span>` : `<span class="tc-live-pill">LIVE</span>`) : ""}
-                  ${occ.serverMuted ? `<span class="tc-flag-muted" title="Заглушён админом">${ICONS.serverMute(14)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(14)}</span>` : "")}
+                  ${occ.voiceFx && occ.voiceFx !== "none" ? `<span style="color:#c084fc;display:inline-flex" title="Эффект голоса: ${esc(NS.VoiceFx ? NS.VoiceFx.getEffectMeta(occ.voiceFx).name : occ.voiceFx)}">${ICONS.wand(13)}</span>` : ""}
+                  ${occ.serverMuted ? `<span class="tc-flag-server-muted" title="Заглушён админом">${ICONS.serverMute(14)}</span>` : (occ.muted ? `<span class="tc-flag-muted">${ICONS.micOff(14)}</span>` : "")}
                   ${occ.deafened ? `<span class="tc-flag-muted">${ICONS.headphonesOff(14)}</span>` : ""}
                 </div>
               </div>
@@ -1895,7 +1912,7 @@
             const btn = stg.querySelector(sel);
             if (btn) btn.onclick = fn;
           };
-          rebindAct("[data-act='unwatch-hd']", async () => { await NS.Sync.stopWatchingHdStream(); this.toast("HD-просмотр свёрнут", "info"); });
+          rebindAct("[data-act='unwatch-hd']", async () => { await NS.Sync.stopWatchingHdStream(true); this.toast("HD-просмотр свёрнут", "info"); });
           rebindAct("[data-act='toggle-self-hd']", () => { NS.Sync.showSelfHdInStage = !NS.Sync.showSelfHdInStage; this.renderStage(); this.forceSyncDockNow(); });
           rebindAct("[data-act='stop-hd']", async () => { await NS.Sync.stopStream(); this.toast("HD-стрим остановлен", "info"); });
 
@@ -2170,7 +2187,7 @@
       const unwatchHdBtn = stg.querySelector("[data-act='unwatch-hd']");
       if (unwatchHdBtn) {
         unwatchHdBtn.onclick = async () => {
-          await NS.Sync.stopWatchingHdStream();
+          await NS.Sync.stopWatchingHdStream(true);
           this.toast("HD-просмотр свёрнут", "info");
         };
       }
@@ -2665,10 +2682,13 @@
       const view = NS.Sync.getChannelView(chatId);
       const myGuid = NS.Api.getMyGuid();
       const dName = NS.Sync.getDisplayName(chatId, targetGuid);
-      if (!currentRoomId && view && view.presenceByRoom) {
+      let targetOcc = null;
+      if (view && view.presenceByRoom) {
         for (const [rid, occs] of view.presenceByRoom.entries()) {
-          if (occs.some((o) => o.guid === targetGuid)) {
-            currentRoomId = rid;
+          const found = occs.find((o) => o.guid === targetGuid);
+          if (found) {
+            currentRoomId = currentRoomId || rid;
+            targetOcc = found;
             break;
           }
         }
@@ -2679,7 +2699,39 @@
       const targetTipBlocked = !!(view && view.tipBlocked && view.tipBlocked[targetGuid]);
 
       const items = [
-        { labelHeader: dName },
+        { labelHeader: dName }
+      ];
+      if (targetGuid !== myGuid && targetOcc && (targetOcc.hdStream || targetOcc.stream)) {
+        items.push({
+          label: "📺 Смотреть трансляцию",
+          onClick: async () => {
+            try {
+              if (currentRoomId && (NS.Sync.voiceChannelId !== chatId || NS.Sync.activeRoomId !== currentRoomId)) {
+                await NS.Sync.joinRoom(chatId, currentRoomId);
+              }
+              if (this.stageMode === "popout") this.setStageMode("embedded");
+              if (targetOcc.hdStream) {
+                if (NS.Sync._dismissedHdIds) NS.Sync._dismissedHdIds.delete(targetOcc.hdStream.id);
+                await NS.Sync.watchHdStream(targetGuid, targetOcc.hdStream);
+                this.toast(`Смотрите трансляцию ${dName}`, "info");
+              } else {
+                if (NS.Sync.watchingHdStream) await NS.Sync.stopWatchingHdStream(false);
+                if (!this.docked) {
+                  this.docked = true;
+                  localStorage.setItem("tc_docked", "1");
+                }
+                this.renderStage();
+                this.forceSyncDockNow();
+                NS.Api.focusMeeting();
+                this.toast(`Открыт стрим ${dName}`, "info");
+              }
+            } catch (err) {
+              this.toast((err && err.message) || "Не удалось открыть трансляцию", "error");
+            }
+          }
+        });
+      }
+      items.push(
         {
           label: "Личное сообщение",
           onClick: () => this.openDmByGuid(targetGuid)
@@ -2691,7 +2743,7 @@
             this.toast("GUID участника скопирован", "info");
           }
         }
-      ];
+      );
 
       if (targetGuid !== myGuid) {
         items.push({
@@ -2762,6 +2814,16 @@
             }
 
             items.push({ sep: true });
+            if (targetOcc) {
+              items.push({
+                label: "Выгнать из комнаты",
+                danger: true,
+                onClick: async () => {
+                  await NS.Sync.sendModerationCommand(chatId, targetGuid, "room_kick");
+                  this.toast(`${dName} выгнан из комнаты`, "warn");
+                }
+              });
+            }
             items.push({
               label: "Кикнуть с канала",
               danger: true,
@@ -4602,12 +4664,25 @@
         const pct = Math.max(0, Math.min(100, pr.percent || 0));
         const modeLabel = up.isPortable ? "Portable (Единый файл KimerraPortable.exe)" : "Патч (Kimerra.exe)";
         const sizeMb = up.assetSize ? (up.assetSize / (1024 * 1024)).toFixed(1) + " МБ" : "";
+        const tm = NS.Sync.tmUpdaterState || {};
+        const tmPr = tm.progress || {};
+        const tmPct = Math.max(0, Math.min(100, tmPr.percent || 0));
+        const tmSizeMb = tm.size ? (tm.size / (1024 * 1024)).toFixed(1) + " МБ" : "";
+        const tmStageLabel = tmPr.detail
+          || (tmPr.state === "verifying" ? "Проверка SHA-256..."
+            : tmPr.state === "unpacking" ? "Распаковка MSI в песочницу (без следов)..."
+            : tmPr.state === "packing" ? "Переупаковка KimerraPortable.exe..."
+            : tmPr.state === "applying" ? "Применение нового рантайма и перезапуск..."
+            : "Скачивание обновления Телемоста...");
+        if (up.isPortable && !tm.checked && !tm.checking && !tm.installing) {
+          NS.Sync.checkTelemostUpdate(true).catch(() => {});
+        }
         paneHtml += `
           <h2>Обновления Kimerra</h2>
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.4")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.5")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -4670,6 +4745,50 @@
               </div>
             ` : ""}
           </div>
+          ${up.isPortable ? `
+          <div class="tc-settings-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Встроенный Яндекс Телемост (Zero-Trace)</div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">
+                  Встроенная версия: <b>${esc(tm.currentVersion || "проверяется...")}</b>${tm.latestVersion ? ` • Последняя на сервере Яндекса: <b>${esc(tm.latestVersion)}</b>` : ""}
+                </div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Обновление скачивается и распаковывается в песочнице с сохранением входа и удалением всех следов</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button id="tc-tmupd-check" class="tc-btn tc-btn-ghost" ${tm.checking || tm.installing ? "disabled" : ""}>
+                  ${ICONS.refresh(14)} <span>${tm.checking ? "Проверка..." : "Проверить Телемост"}</span>
+                </button>
+                ${tm.hasUpdate && tm.downloadUrl ? `
+                  <button id="tc-tmupd-install" class="tc-btn tc-btn-success" ${tm.installing ? "disabled" : ""}>
+                    ${ICONS.download(14)} <span>${tm.installing ? "Обновляю..." : `Обновить Телемост до ${esc(tm.latestVersion)} ${tmSizeMb ? "(" + esc(tmSizeMb) + ")" : ""}`}</span>
+                  </button>
+                ` : ""}
+              </div>
+            </div>
+            ${tm.checked || tm.error ? `
+              <div class="tc-info-banner" style="border-color:${tm.hasUpdate ? "rgba(35,165,90,0.5)" : (tm.error ? "rgba(218,55,60,0.4)" : "var(--tc-border)")}">
+                ${ICONS.info(17)}
+                <div>
+                  ${tm.error
+                    ? `<div style="color:#f87171">${esc(tm.error)}</div>`
+                    : tm.hasUpdate
+                    ? `<div style="color:#4ade80;font-weight:700">Доступна новая версия Яндекс Телемоста ${esc(tm.latestVersion)}!</div>`
+                    : `<div style="color:#4ade80">Встроенный Яндекс Телемост актуален (${esc(tm.latestVersion || tm.currentVersion || "ок")}).</div>`}
+                </div>
+              </div>
+            ` : ""}
+            ${tm.installing ? `
+              <div style="display:flex;flex-direction:column;gap:6px">
+                <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--tc-text-secondary)">
+                  <span>${esc(tmStageLabel)}</span>
+                  <span>${tmPct}%</span>
+                </div>
+                <div class="tc-upd-progress"><div class="tc-upd-progress-bar" style="width:${tmPct}%"></div></div>
+              </div>
+            ` : ""}
+          </div>
+          ` : ""}
         `;
       } else if (this.settingsTab === "about") {
         const st = await NS.Api.nativeStatus();
@@ -4688,7 +4807,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.4")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.5")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -4991,6 +5110,16 @@
       const updInst = root.querySelector("#tc-upd-install");
       if (updInst) updInst.onclick = async () => {
         await NS.Sync.installUpdate();
+        this.renderSettings();
+      };
+      const tmUpdChk = root.querySelector("#tc-tmupd-check");
+      if (tmUpdChk) tmUpdChk.onclick = async () => {
+        await NS.Sync.checkTelemostUpdate(false);
+        this.renderSettings();
+      };
+      const tmUpdInst = root.querySelector("#tc-tmupd-install");
+      if (tmUpdInst) tmUpdInst.onclick = async () => {
+        await NS.Sync.installTelemostUpdate();
         this.renderSettings();
       };
       const updAutoChk = root.querySelector("#tc-upd-autochk");

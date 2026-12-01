@@ -28,6 +28,7 @@
   NS.ICONS = {
     kimerraLogo: kimerraLogoImg,
     discordLogo: kimerraLogoImg,
+    telemostLogo: (s = 22) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="#17191f" stroke="#2dc770" stroke-width="1.5"/><circle cx="11.2" cy="12" r="5.6" fill="none" stroke="#ffffff" stroke-width="2.1"/><circle cx="11.2" cy="12" r="2.2" fill="#ffffff"/><circle cx="18.2" cy="7.4" r="1.9" fill="#2dc770"/></svg>`,
     plus: (s = 18) => svg(`<path d="M12 5v14M5 12h14"/>`, s),
     speaker: (s = 16) => svg(`<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>`, s),
     mic: (s = 18) => svg(`<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>`, s),
@@ -75,7 +76,7 @@
     fullscreenExit: (s = 16) => svg(`<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>`, s),
     eye: (s = 16) => svg(`<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>`, s),
     eyeOff: (s = 16) => svg(`<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/>`, s),
-    serverMute: (s = 15) => svg(`<line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><circle cx="19" cy="5" r="3" fill="#da373c" stroke="#da373c"/>`, s),
+    serverMute: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2 4 5.5v6.2c0 4.9 3.4 9.3 8 10.3 4.6-1 8-5.4 8-10.3V5.5L12 2Z" fill="rgba(255,71,87,0.22)" stroke="#ff4757" stroke-width="1.8"/><rect x="8.5" y="10.5" width="7" height="5.5" rx="1.2" stroke="#ff6b78" stroke-width="1.6" fill="none"/><path d="M10 10.5V8.8a2 2 0 1 1 4 0v1.7" stroke="#ff6b78" stroke-width="1.6" stroke-linecap="round"/><line x1="6" y1="18" x2="18" y2="6" stroke="#ff4757" stroke-width="1.8" stroke-linecap="round"/></svg>`,
     chevronUp: (s = 14) => svg(`<polyline points="18 15 12 9 6 15"/>`, s),
     volume: (s = 16) => svg(`<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>`, s),
     volumeOff: (s = 16) => svg(`<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>`, s),

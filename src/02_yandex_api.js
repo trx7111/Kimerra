@@ -1148,6 +1148,15 @@
                 !/(joinMeeting|focusMeeting|handleNotificationBannerAction|dismiss|hide|close|permission|settings)/i.test(meth)) {
               return;
             }
+            if (meth === "handleNotificationBannerAction" && msg.data.payload &&
+                msg.data.payload.preset === "update_available" && msg.data.payload.action !== "dismiss" &&
+                window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) {
+              if (NS.UI && typeof NS.UI.openSettings === "function") {
+                NS.UI.openSettings("updates");
+                NS.UI.toast && NS.UI.toast("Используйте встроенное Zero-Trace обновление Телемоста в Kimerra", "info");
+              }
+              return;
+            }
           } catch {}
           return origSend(msg);
         };
@@ -1328,6 +1337,9 @@
     nativeStatsUsers(payload) { return this.nativeCall("/api/stats/users", "POST", payload || {}, 10000); }
     nativeUpdaterInstall(downloadUrl) { return this.nativeCall("/api/updater/install", "POST", { downloadUrl }, 6000); }
     nativeUpdaterProgress() { return this.nativeCall("/api/updater/progress", "GET", null, 3000); }
+    nativeTelemostUpdateCheck() { return this.nativeCall("/api/telemost/update-check", "GET", null, 14000); }
+    nativeTelemostUpdateInstall(downloadUrl, sha256 = "") { return this.nativeCall("/api/telemost/update-install", "POST", { downloadUrl, sha256 }, 6000); }
+    nativeTelemostUpdateProgress() { return this.nativeCall("/api/telemost/update-progress", "GET", null, 3000); }
     nativeGetSystemPrefs() { return this.nativeCall("/api/system/prefs", "GET"); }
     nativeSetSystemPrefs(prefs) { return this.nativeCall("/api/system/prefs", "POST", prefs || {}); }
     nativeRestart() { return this.nativeCall("/api/app/restart", "POST", {}); }

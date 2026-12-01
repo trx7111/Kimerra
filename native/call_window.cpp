@@ -1120,10 +1120,11 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
 
     // Handle optional leave confirmation popup ("Выйти" / "Покинуть", avoiding "Завершить для всех")
     if (clicked && action == "leave") {
-        Sleep(250);
-        if (IsWindow(ch)) {
+        Sleep(200);
+        auto tryClickLeaveConfirm = [&](IUIAutomationElement* searchRoot) {
+            if (!searchRoot) return;
             IUIAutomationElementArray* arr2 = nullptr;
-            if (SUCCEEDED(root->FindAll(TreeScope_Descendants, trueCond, &arr2)) && arr2) {
+            if (SUCCEEDED(searchRoot->FindAll(TreeScope_Descendants, trueCond, &arr2)) && arr2) {
                 int len2 = 0;
                 arr2->get_Length(&len2);
                 for (int i = 0; i < len2; ++i) {
@@ -1149,6 +1150,24 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
                 }
                 arr2->Release();
             }
+        };
+        if (IsWindow(ch)) {
+            tryClickLeaveConfirm(root);
+        }
+        HWND mh = mainHwnd_.load();
+        EnumCtx pctx{targetPid_, {}};
+        EnumWindows(enumAllPidWindowsProc, reinterpret_cast<LPARAM>(&pctx));
+        for (HWND h : pctx.hwnds) {
+            if (h == ch || h == mh || !IsWindowVisible(h)) continue;
+            IUIAutomationElement* pRoot = nullptr;
+            if (SUCCEEDED(uia->ElementFromHandle(h, &pRoot)) && pRoot) {
+                tryClickLeaveConfirm(pRoot);
+                pRoot->Release();
+            }
+        }
+        Sleep(250);
+        if (IsWindow(ch) && IsWindowVisible(ch)) {
+            PostMessageW(ch, WM_CLOSE, 0, 0);
         }
     }
 
