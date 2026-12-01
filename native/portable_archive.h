@@ -414,7 +414,7 @@ inline bool writeChunkedArchive(
     // Build raw serialized stream of all entries
     std::vector<uint8_t> rawStream;
     for (const auto& e : entries) {
-        HANDLE hf = CreateFileW(e.absPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE hf = CreateFileW(e.absPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf == INVALID_HANDLE_VALUE) continue;
         uint16_t pLen = static_cast<uint16_t>(e.relPathUtf8.size());
         uint64_t fSize = e.size;

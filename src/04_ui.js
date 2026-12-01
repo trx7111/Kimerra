@@ -92,7 +92,9 @@
       this.chatCollapsed = localStorage.getItem("tc_chat_collapsed") === "1";
       this.theme = localStorage.getItem("tc_theme") || "dark";
       this.accent = localStorage.getItem("tc_accent") || "#5865f2";
+      this.sidebarWidth = Math.max(190, Math.min(440, parseInt(localStorage.getItem("tc_sidebar_width") || "244", 10) || 244));
       this.chatWidth = Math.max(240, Math.min(620, parseInt(localStorage.getItem("tc_chat_width") || "356", 10) || 356));
+      this._suppressRailClickUntil = 0;
       this.sysPrefs = { gpuAccel: true, autoStart: false };
       this.gpuRestartNeeded = false;
       this.classicMode = false;
@@ -260,6 +262,10 @@
       const sidebar = document.createElement("aside");
       sidebar.id = "tc-channel-sidebar";
 
+      const sidebarResizer = document.createElement("div");
+      sidebarResizer.id = "tc-sidebar-resizer";
+      sidebarResizer.title = "Потяните для изменения ширины панели комнат (двойной клик — сброс)";
+
       const stage = document.createElement("section");
       stage.id = "tc-center-stage";
 
@@ -269,6 +275,7 @@
 
       layout.appendChild(rail);
       layout.appendChild(sidebar);
+      layout.appendChild(sidebarResizer);
       layout.appendChild(stage);
       layout.appendChild(resizer);
 
@@ -318,7 +325,8 @@
       fab.onclick = () => this.setClassicMode(false);
       document.body.appendChild(fab);
 
-      this.els = { layout, rail, sidebar, stage, resizer, updBanner, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, toasts, fab };
+      this.els = { layout, rail, sidebar, sidebarResizer, stage, resizer, updBanner, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, toasts, fab };
+      this.installSidebarResizer(sidebarResizer);
       this.installChatResizer(resizer);
 
       document.addEventListener("click", (e) => {
@@ -380,6 +388,54 @@
 
       NS.Sync.onChange(() => this.render());
       this.render();
+    }
+
+    installSidebarResizer(resizer) {
+      if (!resizer || resizer._bound) return;
+      resizer._bound = true;
+      resizer.ondblclick = () => {
+        this.sidebarWidth = 244;
+        localStorage.setItem("tc_sidebar_width", "244");
+        this.applyThemePrefs();
+        const swVal = document.getElementById("tc-sidebar-w-val");
+        if (swVal) swVal.textContent = "244";
+        const swRng = document.getElementById("tc-sidebar-w-range");
+        if (swRng) swRng.value = "244";
+        this.scheduleDockSync();
+      };
+      resizer.onmousedown = (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const startX = e.clientX;
+        const startW = this.sidebarWidth || 244;
+        document.body.classList.add("tc-resizing-sidebar");
+        const shield = document.createElement("div");
+        shield.className = "tc-drag-shield";
+        document.body.appendChild(shield);
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          const next = Math.max(190, Math.min(440, Math.round(startW + dx)));
+          if (next === this.sidebarWidth) return;
+          this.sidebarWidth = next;
+          this.applyThemePrefs();
+          const swVal = document.getElementById("tc-sidebar-w-val");
+          if (swVal) swVal.textContent = String(next);
+          const swRng = document.getElementById("tc-sidebar-w-range");
+          if (swRng) swRng.value = String(next);
+          this.scheduleDockSync();
+        };
+        const onUp = () => {
+          document.body.classList.remove("tc-resizing-sidebar");
+          shield.remove();
+          window.removeEventListener("mousemove", onMove, true);
+          window.removeEventListener("mouseup", onUp, true);
+          localStorage.setItem("tc_sidebar_width", String(this.sidebarWidth));
+          this.forceSyncDockNow();
+        };
+        window.addEventListener("mousemove", onMove, true);
+        window.addEventListener("mouseup", onUp, true);
+      };
     }
 
     installChatResizer(resizer) {
@@ -465,6 +521,7 @@
       document.body.setAttribute("data-tc-theme", this.theme);
       document.documentElement.style.setProperty("--tc-blurple", this.accent);
       document.documentElement.style.setProperty("--tc-blurple-hover", darkenHex(this.accent, 18));
+      document.documentElement.style.setProperty("--tc-sidebar-width", `${this.sidebarWidth}px`);
       document.documentElement.style.setProperty("--tc-chat-width", `${this.chatWidth}px`);
     }
 
@@ -529,13 +586,33 @@
       }, 3200);
     }
 
+    hideYandexOnboardingPopups() {
+      document.querySelectorAll("[data-tc-promo-hidden='1']").forEach((el) => {
+        el.removeAttribute("data-tc-promo-hidden");
+        el.removeAttribute("data-tc-hidden");
+      });
+      if (!NS.Api.blockYandexNotifications) return;
+      document.querySelectorAll(".ui-popup, [role='dialog'], [class*='onboarding' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='promo' i]").forEach((el) => {
+        if (!el || (el.id && el.id.startsWith("tc-")) || el.closest("#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) return;
+        const txt = el.textContent || "";
+        const cls = String(el.className || "");
+        if (/Ширину колонок можно менять|Потяните границу списка чатов|А что ещё\?/i.test(txt) ||
+            /onboarding|whats-new|WhatsNew|promo/i.test(cls)) {
+          el.setAttribute("data-tc-promo-hidden", "1");
+          el.setAttribute("data-tc-hidden", "1");
+        }
+      });
+    }
+
     setupPopupObserver() {
       if (this._popupObserver) return;
       let timer = null;
       const kick = () => {
+        this.hideYandexOnboardingPopups();
         if (timer) return;
         timer = setTimeout(() => {
           timer = null;
+          this.hideYandexOnboardingPopups();
           if (NS.Sync && NS.Sync.activeRoomId) this.scheduleDockSync();
         }, 25);
       };
@@ -546,8 +623,8 @@
             if (node.id && node.id.startsWith("tc-")) continue;
             if (
               node.matches &&
-              (node.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal") ||
-                node.querySelector(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal"))
+              (node.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, [class*='onboarding' i], [class*='whats-new' i]") ||
+                node.querySelector(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, [class*='onboarding' i], [class*='whats-new' i]"))
             ) {
               kick();
               return;
@@ -556,6 +633,7 @@
         }
       });
       this._popupObserver.observe(document.body, { childList: true, subtree: true });
+      this.hideYandexOnboardingPopups();
     }
 
     _rectOverlapsVp(el, vpRect, minPx = 16) {
@@ -1009,10 +1087,68 @@
 
       rail.querySelectorAll("[data-act='select-ch']").forEach((btn) => {
         btn.onclick = () => {
+          if (Date.now() < this._suppressRailClickUntil) return;
           if (tipEl) tipEl.style.display = "none";
           if (this.stageMode === "fullscreen") this.setStageMode("embedded");
           NS.Sync.setActiveChannel(btn.dataset.chatId);
         };
+      });
+      rail.querySelectorAll(".tc-guild-wrap[data-chat-id]").forEach((wrap) => {
+        wrap.addEventListener("mousedown", (e) => {
+          if (e.button !== 0) return;
+          const dragId = wrap.dataset.chatId;
+          if (!dragId) return;
+          const startX = e.clientX;
+          const startY = e.clientY;
+          let dragging = false;
+          let dropTargetId = null;
+          let dropAfter = false;
+
+          const clearDropMarks = () => {
+            rail.querySelectorAll(".tc-guild-drop-before, .tc-guild-drop-after").forEach((el) => {
+              el.classList.remove("tc-guild-drop-before", "tc-guild-drop-after");
+            });
+          };
+
+          const onMove = (ev) => {
+            if (!dragging) {
+              if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+              dragging = true;
+              wrap.classList.add("tc-guild-dragging");
+              if (tipEl) tipEl.style.display = "none";
+            }
+            ev.preventDefault();
+            clearDropMarks();
+            dropTargetId = null;
+            const wraps = Array.from(rail.querySelectorAll(".tc-guild-wrap[data-chat-id]"));
+            for (const cand of wraps) {
+              if (cand === wrap) continue;
+              const cr = cand.getBoundingClientRect();
+              if (ev.clientY >= cr.top - 8 && ev.clientY <= cr.bottom + 8) {
+                dropTargetId = cand.dataset.chatId;
+                dropAfter = ev.clientY >= cr.top + cr.height / 2;
+                cand.classList.add(dropAfter ? "tc-guild-drop-after" : "tc-guild-drop-before");
+                break;
+              }
+            }
+          };
+
+          const onUp = () => {
+            window.removeEventListener("mousemove", onMove, true);
+            window.removeEventListener("mouseup", onUp, true);
+            wrap.classList.remove("tc-guild-dragging");
+            clearDropMarks();
+            if (dragging) {
+              this._suppressRailClickUntil = Date.now() + 260;
+              if (dropTargetId && dropTargetId !== dragId) {
+                NS.Sync.reorderChannel(dragId, dropTargetId, dropAfter);
+              }
+            }
+          };
+
+          window.addEventListener("mousemove", onMove, true);
+          window.addEventListener("mouseup", onUp, true);
+        });
       });
       rail.querySelectorAll("[data-tc-ctx='channel']").forEach((wrap) => {
         wrap.oncontextmenu = (e) => {
@@ -4179,6 +4315,13 @@
           <div class="tc-settings-card">
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Ширина панели комнат (<span id="tc-sidebar-w-val">${this.sidebarWidth}</span> px)</div>
+                <div class="tc-setting-row-desc">Тяните границу левой панели мышью или настройте ползунком (190–440 px)</div>
+              </div>
+              <input id="tc-sidebar-w-range" type="range" min="190" max="440" step="4" value="${this.sidebarWidth}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
                 <div class="tc-setting-row-title">Ширина правого чата (<span id="tc-chat-w-val">${this.chatWidth}</span> px)</div>
                 <div class="tc-setting-row-desc">Тяните границу чата мышью или настройте ползунком (240–620 px)</div>
               </div>
@@ -4350,10 +4493,10 @@
             <div style="font-weight:700;font-size:14px;color:#fff">Уведомления</div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
-                <div class="tc-setting-row-title">Не показывать уведомления от Яндекс Телемоста</div>
-                <div class="tc-setting-row-desc">Скрывает всплывающие окна и системные уведомления Телемоста (включено по умолчанию)</div>
+                <div class="tc-setting-row-title">Уведомления и подсказки от Яндекс Телемоста</div>
+                <div class="tc-setting-row-desc">Системные уведомления, всплывашки и обучающие карточки Телемоста (по умолчанию выключено)</div>
               </div>
-              <label class="tc-switch tc-switch-blurple"><input id="tc-block-ym-notif" type="checkbox" ${NS.Api.blockYandexNotifications !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-block-ym-notif" type="checkbox" ${!NS.Api.blockYandexNotifications ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
@@ -4469,8 +4612,8 @@
               <div class="tc-info-banner">
                 ${ICONS.shield(18)}
                 <div>
-                  <div><b>Портативный режим (Единый файл):</b> обновления Kimerra скачиваются компактным патчем (KimerraPortableStub.exe) и сохраняют ваш аккаунт и встроенный Телемост без лишних файлов на ПК.</div>
-                  <div style="color:var(--tc-text-muted);font-size:12px;margin-top:2px">Если сам Яндекс Телемост обновится внутри сессии, Kimerra автоматически встроит обновлённый Телемост обратно в единый EXE.</div>
+                  <div><b>Портативный режим (Единый файл KimerraPortable.exe):</b> при обновлении Kimerra с GitHub загружается только компактная часть самой оболочки (~1.4 МБ через HTTP Range), а ваш аккаунт и встроенный Телемост переносятся внутри одного `.exe` без лишних файлов на ПК.</div>
+                  <div style="color:var(--tc-text-muted);font-size:12px;margin-top:2px">Если сам Яндекс Телемост обновится внутри сессии, Kimerra автоматически встроит обновлённый Телемост обратно в единый KimerraPortable.exe и удалит все временные/системные следы.</div>
                 </div>
               </div>
             ` : ""}
@@ -4792,6 +4935,16 @@
         };
       });
 
+      const sw = root.querySelector("#tc-sidebar-w-range");
+      if (sw) sw.oninput = (e) => {
+        this.sidebarWidth = parseInt(e.target.value, 10);
+        localStorage.setItem("tc_sidebar_width", String(this.sidebarWidth));
+        const valEl = root.querySelector("#tc-sidebar-w-val");
+        if (valEl) valEl.textContent = String(this.sidebarWidth);
+        this.applyThemePrefs();
+        this.scheduleDockSync();
+      };
+
       const cw = root.querySelector("#tc-chat-w-range");
       if (cw) cw.oninput = (e) => {
         this.chatWidth = parseInt(e.target.value, 10);
@@ -4818,8 +4971,9 @@
 
       const blkYm = root.querySelector("#tc-block-ym-notif");
       if (blkYm) blkYm.onchange = (e) => {
-        NS.Api.setBlockYandexNotifications(e.target.checked);
-        this.toast(e.target.checked ? "Уведомления Яндекс Телемоста скрыты" : "Уведомления Яндекс Телемоста включены", "info");
+        NS.Api.setBlockYandexNotifications(!e.target.checked);
+        this.hideYandexOnboardingPopups();
+        this.toast(e.target.checked ? "Уведомления Яндекс Телемоста включены" : "Уведомления и подсказки Яндекс Телемоста скрыты", "info");
       };
       const kUpdNotif = root.querySelector("#tc-kimerra-upd-notif");
       if (kUpdNotif) kUpdNotif.onchange = (e) => {

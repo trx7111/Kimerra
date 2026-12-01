@@ -11,7 +11,7 @@ rc.exe /nologo /fo dist\telecord.res res\telecord.rc || exit /b 1
 cl.exe /nologo /O2 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /Ires /Inative ^
   native\main.cpp native\audio_deafen.cpp native\call_window.cpp native\cdp_client.cpp native\hotkeys.cpp native\overlay.cpp native\stream_preview.cpp native\hd_stream.cpp native\updater.cpp ^
   dist\telecord.res /Fe:dist\Kimerra.exe /Fo:dist\ ^
-  /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
+  /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /DELAYLOAD:MFPlat.dll delayimp.lib || exit /b 1
 
 echo [3/6] Compiling Portable watchdog ytc_flush.exe...
 cl.exe /nologo /O2 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /Ires /Inative ^
@@ -25,14 +25,14 @@ cl.exe /nologo /O2 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /Ires /Inati
   /Fe:dist\ytc_packer.exe /Fo:dist\ytc_packer.obj ^
   /link /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF || exit /b 1
 
-echo [5/6] Compiling PortableStub.exe and KimerraPortableStub.exe...
+echo [5/6] Compiling PortableStub.exe...
+if exist dist\KimerraPortableStub.exe del /f /q dist\KimerraPortableStub.exe
 if not exist dist\p_obj mkdir dist\p_obj
 rc.exe /nologo /DYT_PORTABLE /fo dist\portable.res res\telecord.rc || exit /b 1
 cl.exe /nologo /O2 /MT /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /DYT_PORTABLE /Ires /Inative ^
   native\main.cpp native\audio_deafen.cpp native\call_window.cpp native\cdp_client.cpp native\hotkeys.cpp native\overlay.cpp native\stream_preview.cpp native\hd_stream.cpp native\updater.cpp native\portable.cpp ^
   dist\portable.res /Fe:dist\PortableStub.exe /Fo:dist\p_obj\ ^
-  /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF || exit /b 1
-copy /Y dist\PortableStub.exe dist\KimerraPortableStub.exe >nul || exit /b 1
+  /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /DELAYLOAD:MFPlat.dll delayimp.lib || exit /b 1
 
 echo [6/6] Packaging KimerraPortable.exe...
 if exist "C:\Program Files\Yandex\YandexTelemost\YandexTelemost.exe" (

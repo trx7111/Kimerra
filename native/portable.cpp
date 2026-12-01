@@ -7,6 +7,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -351,6 +352,14 @@ void seedPortableTelemostRegistry() {
 }
 
 bool shouldIncludeProfileFile(const std::string& relLower) {
+    // Critical: preserve Chromium LevelDB LocalStorage / IndexedDB WAL (*.log), CURRENT, MANIFEST-* and *.ldb
+    if (relLower.find("\\local storage\\") != std::string::npos ||
+        relLower.find("\\session storage\\") != std::string::npos ||
+        relLower.find("\\indexeddb\\") != std::string::npos ||
+        relLower.find("\\leveldb\\") != std::string::npos) {
+        if (relLower.size() >= 5 && relLower.compare(relLower.size() - 5, 5, "\\lock") == 0) return false;
+        return true;
+    }
     auto containsSeg = [&](const std::string& s) {
         return relLower.find("\\" + s + "\\") != std::string::npos || relLower.find(s + "\\") == 0;
     };
@@ -505,6 +514,7 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
     g_pi.hostInstalls.clear();
     for (const std::wstring& d : {
             std::wstring(L"C:\\Program Files\\Yandex\\YandexTelemost"),
+            std::wstring(L"C:\\Program Files (x86)\\Yandex\\YandexTelemost"),
             std::wstring(localApp) + L"\\Yandex\\YandexTelemost",
             std::wstring(localApp) + L"\\Programs\\Yandex\\YandexTelemost"
         }) {
@@ -764,6 +774,41 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush) 
 
     // 4. Absorb any self-update performed by Telemost into single KimerraPortable.exe & remove leftover host files
     if (!session.skipTrailerFlush) {
+        auto toLowerW = [](std::wstring s) {
+            for (wchar_t& c : s) {
+                if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
+            }
+            return s;
+        };
+        auto findRunningTelemostInstaller = [&]() -> bool {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == INVALID_HANDLE_VALUE) return false;
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            bool found = false;
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    std::wstring exe = toLowerW(pe.szExeFile);
+                    if (exe.find(L"yandextelemostsetup") != std::wstring::npos ||
+                        exe.find(L"telemostsetup") != std::wstring::npos ||
+                        exe == L"service_update.exe" ||
+                        exe == L"yandextelemostupdateservice.exe") {
+                        found = true;
+                        break;
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+            return found;
+        };
+        if (findRunningTelemostInstaller()) {
+            updatePortableClosingSplash(42, L"\u041e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...");
+            DWORD waitStart = GetTickCount();
+            while (GetTickCount() - waitStart < 90000 && findRunningTelemostInstaller()) {
+                Sleep(350);
+            }
+        }
+
         std::wstring updatedRuntimeDir;
         std::wstring hostCleanupDir;
         for (const auto& hi : g_pi.hostInstalls) {
@@ -782,7 +827,48 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush) 
             }
         }
         if (!updatedRuntimeDir.empty()) {
-            updatePortableClosingSplash(50, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
+            // Terminate any newly spawned host Telemost processes outside our sandbox so hostCleanupDir is unlocked
+            std::wstring sbLower = toLowerW(session.sandboxDir);
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32W pe{};
+                pe.dwSize = sizeof(pe);
+                if (Process32FirstW(snap, &pe)) {
+                    do {
+                        std::wstring exe = toLowerW(pe.szExeFile);
+                        if (exe == L"yandextelemost.exe" || exe == L"qtwebengineprocess.exe" ||
+                            exe == L"yandextelemostupdateservice.exe" || exe == L"service_update.exe") {
+                            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                            if (hp) {
+                                wchar_t pathBuf[MAX_PATH]{};
+                                DWORD sz = MAX_PATH;
+                                bool inSandbox = false;
+                                if (QueryFullProcessImageNameW(hp, 0, pathBuf, &sz)) {
+                                    inSandbox = toLowerW(pathBuf).find(sbLower) != std::wstring::npos;
+                                }
+                                if (!inSandbox) TerminateProcess(hp, 0);
+                                CloseHandle(hp);
+                            }
+                        }
+                    } while (Process32NextW(snap, &pe));
+                }
+                CloseHandle(snap);
+            }
+            // Guarantee core self-contained redistributable DLLs remain present in updated runtime
+            for (const wchar_t* dll : {
+                    L"vcruntime140.dll", L"vcruntime140_1.dll", L"vcruntime140_threads.dll",
+                    L"msvcp140.dll", L"msvcp140_1.dll", L"msvcp140_2.dll",
+                    L"msvcp140_atomic_wait.dll", L"msvcp140_codecvt_ids.dll",
+                    L"concrt140.dll", L"ucrtbase.dll", L"d3dcompiler_47.dll"
+                }) {
+                std::wstring dstDll = updatedRuntimeDir + L"\\" + dll;
+                std::wstring srcDll = session.appDir + L"\\" + dll;
+                if (!prt::pathExistsAny(dstDll) && prt::pathExistsAny(srcDll)) {
+                    CopyFileW(srcDll.c_str(), dstDll.c_str(), TRUE);
+                }
+            }
+
+            updatePortableClosingSplash(56, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
             std::vector<uint8_t> rtArch;
             uint32_t rtCrc = 0, rfc = 0;
             uint64_t rRaw = 0;
@@ -791,7 +877,18 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush) 
             }
             if (!hostCleanupDir.empty()) {
                 prt::deleteDirRecursiveSafe(hostCleanupDir);
+                size_t slash = hostCleanupDir.find_last_of(L"\\/");
+                if (slash != std::wstring::npos) {
+                    std::wstring p1 = hostCleanupDir.substr(0, slash);
+                    RemoveDirectoryW(p1.c_str());
+                    size_t slash2 = p1.find_last_of(L"\\/");
+                    if (slash2 != std::wstring::npos) {
+                        std::wstring p2 = p1.substr(0, slash2);
+                        if (toLowerW(p2).ends_with(L"\\programs")) RemoveDirectoryW(p1.c_str());
+                    }
+                }
                 removeTelemostHostShortcuts();
+                restoreRunKeyValue(g_pi.hostRunVal);
                 RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Yandex.Telemost");
             }
         }

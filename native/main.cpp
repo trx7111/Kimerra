@@ -693,7 +693,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 HWND mh = callMgr.getMainHwnd();
                 if (mh && IsWindow(mh)) PostMessageW(mh, WM_CLOSE, 0, 0);
             }
-            if (WaitForSingleObject(pi.hProcess, 1200) == WAIT_TIMEOUT) {
+            if (WaitForSingleObject(pi.hProcess, 3500) == WAIT_TIMEOUT) {
                 terminateProcessTree(pi.dwProcessId);
                 WaitForSingleObject(pi.hProcess, 1000);
             }

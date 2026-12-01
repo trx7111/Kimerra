@@ -1,10 +1,14 @@
 #include "updater.h"
 #include "json_util.h"
+#ifdef YT_PORTABLE
+#include "portable_format.h"
+#endif
 #include <winhttp.h>
 #include <shellapi.h>
 #include <bcrypt.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace tc {
@@ -61,7 +65,7 @@ bool httpGetHttps(const std::wstring& url, std::string& outBody, int& outStatus)
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -111,7 +115,7 @@ bool httpGetWebRedirectLocation(const std::wstring& url, std::string& outLocatio
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 5000, 5000, 6000, 8000);
     DWORD noRedir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -480,7 +484,74 @@ std::string UpdaterManager::startDownloadAndApply(
         DWORD pid = GetCurrentProcessId();
         std::wstring tempExe = std::wstring(tempDir) + L"ytc_upd_" + std::to_wstring(pid) + L".exe";
 
-        auto tryDownloadUrl = [&](const std::string& targetUrl, DWORD& outStatus) -> bool {
+        auto parseContentRangeTotal = [](const std::wstring& cr, uint64_t& outTotal) -> bool {
+            size_t slash = cr.rfind(L'/');
+            if (slash == std::wstring::npos || slash + 1 >= cr.size()) return false;
+            wchar_t* end = nullptr;
+            unsigned long long v = std::wcstoull(cr.c_str() + slash + 1, &end, 10);
+            if (!end || end == cr.c_str() + slash + 1 || v == 0) return false;
+            outTotal = static_cast<uint64_t>(v);
+            return true;
+        };
+
+        auto httpGetRangeBytes = [&](const std::string& targetUrl, uint64_t startByte, uint64_t endByte, std::vector<uint8_t>& outBytes, uint64_t& outTotalLen, DWORD& outStatus) -> bool {
+            outBytes.clear();
+            outTotalLen = 0;
+            outStatus = 0;
+            std::wstring wurl = utf8ToWide(targetUrl);
+            URL_COMPONENTSW uc{};
+            uc.dwStructSize = sizeof(uc);
+            wchar_t host[256]{};
+            wchar_t path[2048]{};
+            uc.lpszHostName = host;
+            uc.dwHostNameLength = 255;
+            uc.lpszUrlPath = path;
+            uc.dwUrlPathLength = 2047;
+            if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) return false;
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            if (!hSess) return false;
+            WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 30000);
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+            bool ok = false;
+            HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+            if (hConn) {
+                DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+                HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
+                if (hReq) {
+                    std::wstring rngHdr = L"Range: bytes=" + std::to_wstring(startByte) + L"-" + std::to_wstring(endByte) + L"\r\n";
+                    if (WinHttpSendRequest(hReq, rngHdr.c_str(), static_cast<DWORD>(rngHdr.size()), nullptr, 0, 0, 0) &&
+                        WinHttpReceiveResponse(hReq, nullptr)) {
+                        DWORD status = 0, stSz = sizeof(status);
+                        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &stSz, nullptr);
+                        outStatus = status;
+                        wchar_t crBuf[256]{};
+                        DWORD crSz = sizeof(crBuf);
+                        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, const_cast<wchar_t*>(L"Content-Range"), crBuf, &crSz, nullptr)) {
+                            parseContentRangeTotal(crBuf, outTotalLen);
+                        }
+                        if (status == 206) {
+                            DWORD avail = 0;
+                            while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && outBytes.size() < 4 * 1024 * 1024) {
+                                std::vector<uint8_t> buf(avail);
+                                DWORD read = 0;
+                                if (WinHttpReadData(hReq, buf.data(), avail, &read) && read > 0) {
+                                    outBytes.insert(outBytes.end(), buf.begin(), buf.begin() + read);
+                                } else break;
+                            }
+                            ok = !outBytes.empty();
+                        }
+                    }
+                    WinHttpCloseHandle(hReq);
+                }
+                WinHttpCloseHandle(hConn);
+            }
+            WinHttpCloseHandle(hSess);
+            return ok;
+        };
+
+        auto tryDownloadUrl = [&](const std::string& targetUrl, DWORD& outStatus, bool useRange = false, uint64_t rangeEndInclusive = 0) -> bool {
             outStatus = 0;
             std::wstring wurl = utf8ToWide(targetUrl);
             URL_COMPONENTSW uc{};
@@ -494,7 +565,7 @@ std::string UpdaterManager::startDownloadAndApply(
             if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
                 return false;
             }
-            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
             if (!hSess) return false;
             WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -507,7 +578,12 @@ std::string UpdaterManager::startDownloadAndApply(
                 DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
                 HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr, nullptr, nullptr, flags);
                 if (hReq) {
-                    if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
+                    std::wstring hdrs;
+                    if (useRange) {
+                        hdrs = L"Range: bytes=0-" + std::to_wstring(rangeEndInclusive) + L"\r\n";
+                    }
+                    if (WinHttpSendRequest(hReq, hdrs.empty() ? nullptr : hdrs.c_str(),
+                                           hdrs.empty() ? 0 : static_cast<DWORD>(hdrs.size()), nullptr, 0, 0, 0) &&
                         WinHttpReceiveResponse(hReq, nullptr)) {
                         DWORD status = 0, stSz = sizeof(status);
                         WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &stSz, nullptr);
@@ -520,9 +596,10 @@ std::string UpdaterManager::startDownloadAndApply(
                         }
                         {
                             std::lock_guard<std::mutex> lk(mtx_);
-                            totalBytes_ = contentLen;
+                            totalBytes_ = useRange ? (rangeEndInclusive + 1) : contentLen;
                         }
-                        if (status >= 200 && status < 300) {
+                        bool statusOk = useRange ? (status == 206) : (status >= 200 && status < 300);
+                        if (statusOk) {
                             HANDLE hFile = CreateFileW(tempExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                             if (hFile != INVALID_HANDLE_VALUE) {
                                 std::vector<char> buf(65536);
@@ -545,7 +622,8 @@ std::string UpdaterManager::startDownloadAndApply(
                                     }
                                 }
                                 CloseHandle(hFile);
-                                ok = !ioErr && totalDownloaded > 200 * 1024;
+                                ok = !ioErr && totalDownloaded > 200 * 1024 &&
+                                     (!useRange || totalDownloaded == rangeEndInclusive + 1);
                             }
                         }
                     }
@@ -558,16 +636,32 @@ std::string UpdaterManager::startDownloadAndApply(
         };
 
         DWORD dlStatus = 0;
-        bool dlOk = tryDownloadUrl(downloadUrl, dlStatus);
-        if (!dlOk && YT_IS_PORTABLE && dlStatus == 404) {
-            std::string stubSuff = std::string("/") + YT_ASSET_NAME;
-            if (downloadUrl.size() > stubSuff.size() &&
-                downloadUrl.compare(downloadUrl.size() - stubSuff.size(), stubSuff.size(), stubSuff) == 0) {
-                std::string fbUrl = downloadUrl.substr(0, downloadUrl.size() - stubSuff.size()) + "/" + YT_FALLBACK_ASSET_NAME;
-                if (isAllowedDownloadUrl(fbUrl)) {
-                    dlOk = tryDownloadUrl(fbUrl, dlStatus);
+        bool dlOk = false;
+#ifdef YT_PORTABLE
+        // Stream only the lightweight PE stub (~1.4 MB) directly out of KimerraPortable.exe via HTTP Range
+        {
+            std::vector<uint8_t> headProbe, tailBytes;
+            uint64_t totalRemoteLen = 0;
+            if (httpGetRangeBytes(downloadUrl, 0, 63, headProbe, totalRemoteLen, dlStatus) &&
+                totalRemoteLen > sizeof(prt::PortableFooter) + 200 * 1024) {
+                uint64_t footerStart = totalRemoteLen - sizeof(prt::PortableFooter);
+                uint64_t unusedTotal = 0;
+                if (httpGetRangeBytes(downloadUrl, footerStart, totalRemoteLen - 1, tailBytes, unusedTotal, dlStatus) &&
+                    tailBytes.size() == sizeof(prt::PortableFooter)) {
+                    prt::PortableFooter rf{};
+                    std::memcpy(&rf, tailBytes.data(), sizeof(rf));
+                    if (std::memcmp(rf.magic, prt::PORTABLE_FOOTER_MAGIC, 8) == 0 &&
+                        rf.runtimeOffset >= 200ULL * 1024 &&
+                        rf.runtimeOffset <= 25ULL * 1024 * 1024 &&
+                        rf.runtimeOffset < totalRemoteLen) {
+                        dlOk = tryDownloadUrl(downloadUrl, dlStatus, true, rf.runtimeOffset - 1);
+                    }
                 }
             }
+        }
+#endif
+        if (!dlOk) {
+            dlOk = tryDownloadUrl(downloadUrl, dlStatus, false, 0);
         }
 
         if (!dlOk) {

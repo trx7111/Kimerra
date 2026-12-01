@@ -103,6 +103,12 @@
       this.selfDeafened = false;
       this.selfCamera = false;
       this.selfStreaming = false;
+      try {
+        const rawOrd = JSON.parse(localStorage.getItem("tc_channel_order") || "[]");
+        this.channelOrder = Array.isArray(rawOrd) ? rawOrd.filter((x) => typeof x === "string") : [];
+      } catch {
+        this.channelOrder = [];
+      }
       this.selfStreamMode = null;
       this.selfHdStream = null;
       this.watchingHdStream = null;
@@ -952,7 +958,7 @@
 
     getChannels() {
       const myGuid = NS.Api.getMyGuid();
-      return NS.Api.getGroupChats().filter((c) => {
+      const filtered = NS.Api.getGroupChats().filter((c) => {
         if (!c || !c.chat_id) return false;
         const v = this.channelCache.get(c.chat_id);
         if (v && v.banned && myGuid && v.banned[myGuid] && myGuid !== v.adminGuid) {
@@ -960,6 +966,36 @@
         }
         return true;
       });
+      if (!Array.isArray(this.channelOrder) || this.channelOrder.length === 0) {
+        return filtered;
+      }
+      const rank = new Map();
+      this.channelOrder.forEach((id, idx) => rank.set(id, idx));
+      return filtered.slice().sort((a, b) => {
+        const ra = rank.has(a.chat_id) ? rank.get(a.chat_id) : 1e9;
+        const rb = rank.has(b.chat_id) ? rank.get(b.chat_id) : 1e9;
+        return ra - rb;
+      });
+    }
+
+    reorderChannel(draggedId, targetId, placeAfter = false) {
+      if (!draggedId || !targetId || draggedId === targetId) return;
+      const ordered = this.getChannels().map((c) => c.chat_id);
+      const fromIdx = ordered.indexOf(draggedId);
+      if (fromIdx === -1) return;
+      ordered.splice(fromIdx, 1);
+      let toIdx = ordered.indexOf(targetId);
+      if (toIdx === -1) {
+        ordered.push(draggedId);
+      } else {
+        if (placeAfter) toIdx += 1;
+        ordered.splice(toIdx, 0, draggedId);
+      }
+      this.channelOrder = ordered;
+      try {
+        localStorage.setItem("tc_channel_order", JSON.stringify(ordered));
+      } catch {}
+      this.emit();
     }
 
     async joinChannelByInvite(input) {

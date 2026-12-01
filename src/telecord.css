@@ -31,6 +31,7 @@
   --tc-border-strong: rgba(255, 255, 255, 0.13);
   --tc-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   --tc-font: 'gg sans', 'Segoe UI', 'YS Text', system-ui, -apple-system, sans-serif;
+  --tc-sidebar-width: 244px;
   --tc-chat-width: 356px;
 }
 
@@ -104,6 +105,7 @@ body.tc-active .yamb-panel-resize-handle {
 /* Classic mode restores native Telemost cleanly */
 body:not(.tc-active) #tc-guild-rail,
 body:not(.tc-active) #tc-channel-sidebar,
+body:not(.tc-active) #tc-sidebar-resizer,
 body:not(.tc-active) #tc-center-stage,
 body:not(.tc-active) #tc-settings-root {
   display: none !important;
@@ -207,6 +209,25 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
   justify-content: center;
   flex-shrink: 0;
 }
+.tc-guild-wrap.tc-guild-dragging {
+  opacity: 0.42;
+  transform: scale(0.92);
+}
+.tc-guild-wrap.tc-guild-drop-before::before,
+.tc-guild-wrap.tc-guild-drop-after::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--tc-blurple);
+  box-shadow: 0 0 8px var(--tc-blurple);
+  z-index: 30;
+  pointer-events: none;
+}
+.tc-guild-wrap.tc-guild-drop-before::before { top: -5px; }
+.tc-guild-wrap.tc-guild-drop-after::after { bottom: -5px; }
 
 .tc-guild-pill {
   position: absolute;
@@ -296,8 +317,10 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
 
 #tc-channel-sidebar {
   order: 2;
-  flex: 0 0 244px;
-  width: 244px;
+  flex: 0 0 var(--tc-sidebar-width);
+  width: var(--tc-sidebar-width);
+  min-width: 190px;
+  max-width: 440px;
   height: 100%;
   background: var(--tc-bg-sidebar);
   display: flex;
@@ -306,6 +329,32 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
   user-select: none;
   z-index: 15;
   overflow: hidden;
+}
+body.tc-active.tc-resizing-sidebar #tc-channel-sidebar {
+  transition: none !important;
+  user-select: none !important;
+}
+
+#tc-sidebar-resizer {
+  order: 3;
+  flex: 0 0 6px;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 25;
+  position: relative;
+  margin-left: -3px;
+  margin-right: -3px;
+  transition: background 0.14s ease;
+}
+#tc-sidebar-resizer:hover,
+body.tc-resizing-sidebar #tc-sidebar-resizer {
+  background: var(--tc-blurple);
+}
+body.tc-active.tc-stage-fullscreen #tc-sidebar-resizer,
+body:not(.tc-active) #tc-sidebar-resizer {
+  display: none !important;
 }
 
 .tc-chan-header {
@@ -675,7 +724,7 @@ body:not(.tc-active).tc-initialized #tc-classic-fab {
    ========================================================================== */
 
 #tc-center-stage {
-  order: 3;
+  order: 4;
   flex: 1 1 auto;
   min-width: 220px;
   height: 100%;
@@ -1011,7 +1060,7 @@ body.tc-active.tc-stage-fullscreen #tc-center-stage {
    ========================================================================== */
 
 #tc-chat-resizer {
-  order: 4;
+  order: 5;
   flex: 0 0 5px;
   width: 5px;
   height: 100%;
@@ -1031,7 +1080,7 @@ body:not(.tc-active) #tc-chat-resizer {
 }
 
 body.tc-active .yamb-Main {
-  order: 5;
+  order: 6;
   flex: 0 0 var(--tc-chat-width) !important;
   width: var(--tc-chat-width) !important;
   min-width: 240px !important;
@@ -1098,7 +1147,7 @@ body.tc-active .yamb-Main article.message:hover {
 
 @media (max-width: 1220px) {
   body.tc-active .tc-stage-subtitle { display: none; }
-  body.tc-active #tc-channel-sidebar { flex: 0 0 220px; width: 220px; }
+  body.tc-active #tc-channel-sidebar { flex: 0 0 min(var(--tc-sidebar-width), 280px); width: min(var(--tc-sidebar-width), 280px); }
   body.tc-active .tc-stage-header { padding: 0 10px; }
 }
 
@@ -2221,10 +2270,16 @@ body.tc-active.tc-stage-fullscreen .tc-fs-exit-fab { display: inline-flex; }
   overscroll-behavior: contain;
 }
 
-/* Hide Yandex native in-DOM toast/popup notifications when blocked */
+/* Hide Yandex native in-DOM toast/popup/onboarding notifications when blocked */
 body.tc-block-ym-notif [class*="toast"]:not([id^="tc-"]):not([class*="tc-"]),
 body.tc-block-ym-notif [class*="Toast"]:not([id^="tc-"]):not([class*="tc-"]),
 body.tc-block-ym-notif [class*="notification-popup"]:not([class*="tc-"]),
-body.tc-block-ym-notif .yamb-notification-banner {
+body.tc-block-ym-notif .yamb-notification-banner,
+body.tc-block-ym-notif [class*="onboarding" i]:not([class*="tc-"]),
+body.tc-block-ym-notif [class*="whats-new" i]:not([class*="tc-"]),
+body.tc-block-ym-notif [class*="WhatsNew"]:not([class*="tc-"]),
+body.tc-block-ym-notif [class*="promo-popup" i]:not([class*="tc-"]),
+body.tc-block-ym-notif [data-test-tag*="onboarding" i],
+body.tc-block-ym-notif [data-test-tag*="whats-new" i] {
   display: none !important;
 }

@@ -237,11 +237,11 @@ async function runPatchTest() {
         trayMode: st && st.trayMode
       };
     })()`);
-    assert(brand.native.appName === "Kimerra" && brand.native.version === "1.0.1", "Version mismatch: " + JSON.stringify(brand.native));
+    assert(brand.native.appName === "Kimerra" && brand.native.version === "1.0.2", "Version mismatch: " + JSON.stringify(brand.native));
     assert(brand.hasHomeLogo && brand.hasFavicon, "Logo/favicon missing");
     assert(brand.blockYmNotif === true && brand.hasBlockClass, "Yandex notification blocker should default ON");
     assert(brand.sys && brand.sys.ok && brand.sys.gpuAccel === true && brand.sys.autoStart === false, "System prefs default mismatch: " + JSON.stringify(brand.sys));
-    console.log("  [OK] v1.0.1 Branding, Notif Blocker & System Prefs:", JSON.stringify({ version: brand.native.version, sys: brand.sys }));
+    console.log("  [OK] v1.0.2 Branding, Notif Blocker & System Prefs:", JSON.stringify({ version: brand.native.version, sys: brand.sys }));
 
     // 3. System Prefs (/api/system/prefs): autoStart registry round-trip + gpuAccel round-trip
     await cdp.eval(`window.Kimerra.Api.nativeSetSystemPrefs({ autoStart: true, gpuAccel: false })`);
@@ -485,6 +485,56 @@ async function runPatchTest() {
       const pinHidden = pinBox.getAttribute("data-tc-hidden") === "1" || getComputedStyle(pinBox).display === "none";
       pinBox.remove();
 
+      // Onboarding popup hiding test ("Ширину колонок можно менять" / "А что ещё?") + positive checkbox state
+      NS.UI.settingsTab = "sounds";
+      await NS.UI.renderSettings();
+      const ymNotifChkDefault = document.getElementById("tc-block-ym-notif")?.checked;
+      NS.UI.closeSettings();
+      const promo = document.createElement("div");
+      promo.className = "ui-popup yamb-onboarding-card";
+      promo.innerHTML = "<div>Ширину колонок можно менять</div><button>А что ещё?</button>";
+      document.body.appendChild(promo);
+      await new Promise(r => setTimeout(r, 80));
+      const promoHidden = promo.getAttribute("data-tc-hidden") === "1" || getComputedStyle(promo).display === "none";
+      promo.remove();
+
+      // Sidebar width resizer drag + dblclick reset
+      const sbResizer = document.getElementById("tc-sidebar-resizer");
+      const beforeSbW = NS.UI.sidebarWidth;
+      sbResizer.dispatchEvent(new MouseEvent("mousedown", { clientX: 316, bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 376, bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 376, bubbles: true }));
+      const afterSbW = NS.UI.sidebarWidth;
+      const cssVarSbW = getComputedStyle(document.documentElement).getPropertyValue("--tc-sidebar-width").trim();
+      sbResizer.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      const resetSbW = NS.UI.sidebarWidth;
+      NS.UI.sidebarWidth = beforeSbW;
+      NS.UI.applyThemePrefs();
+
+      // Channel drag-and-drop reorder test
+      localStorage.removeItem("tc_channel_order");
+      NS.Sync.channelOrder = [];
+      const stObj = NS.Api.getState();
+      stObj.chats = {
+        "chdnd1": { chat_id: "chdnd1", name: "ChanOne", type: "group", creator_guid: "me-guid-1", members: ["me-guid-1"], relations: { role: 2 } },
+        "chdnd2": { chat_id: "chdnd2", name: "ChanTwo", type: "group", creator_guid: "me-guid-1", members: ["me-guid-1"], relations: { role: 2 } }
+      };
+      NS.UI.renderGuildRail();
+      const beforeOrd = Array.from(document.querySelectorAll("#tc-guild-rail .tc-guild-wrap[data-chat-id]")).map(w => w.dataset.chatId);
+      const wrap1 = document.querySelector("#tc-guild-rail .tc-guild-wrap[data-chat-id='chdnd1']");
+      const wrap2 = document.querySelector("#tc-guild-rail .tc-guild-wrap[data-chat-id='chdnd2']");
+      const r1 = wrap1.getBoundingClientRect();
+      const r2 = wrap2.getBoundingClientRect();
+      wrap1.dispatchEvent(new MouseEvent("mousedown", { button: 0, clientX: r1.left + 10, clientY: r1.top + 10, bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: r2.left + 10, clientY: r2.bottom - 2, bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: r2.left + 10, clientY: r2.bottom - 2, bubbles: true }));
+      const afterOrd = Array.from(document.querySelectorAll("#tc-guild-rail .tc-guild-wrap[data-chat-id]")).map(w => w.dataset.chatId);
+      const savedOrd = localStorage.getItem("tc_channel_order");
+      stObj.chats = {};
+      localStorage.removeItem("tc_channel_order");
+      NS.Sync.channelOrder = [];
+      NS.UI.renderGuildRail();
+
       // Chat resizer drag test
       const resizer = document.getElementById("tc-chat-resizer");
       const beforeW = NS.UI.chatWidth;
@@ -497,14 +547,17 @@ async function runPatchTest() {
       NS.UI.chatWidth = beforeW;
       NS.UI.applyThemePrefs();
 
-      return { stdDisabled, stdLabel, isoEnabled, bannerShown, bannerHidden, scrolledTop, scDiag, pinHidden, beforeW, afterW, cssVarW };
+      return { stdDisabled, stdLabel, isoEnabled, bannerShown, bannerHidden, scrolledTop, scDiag, pinHidden, ymNotifChkDefault, promoHidden, beforeSbW, afterSbW, cssVarSbW, resetSbW, beforeOrd, afterOrd, savedOrd, beforeW, afterW, cssVarW };
     })()`);
     assert(uiWidgetsRes.stdDisabled && uiWidgetsRes.stdLabel.includes("Стандарт") && uiWidgetsRes.isoEnabled, "Standard VAD toggle failed: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.bannerShown && uiWidgetsRes.bannerHidden, "Update banner show/hide failed: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.scrolledTop > 0, "Wheel scroll did not scroll container: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.pinHidden, "TreeWalker failed to hide pinned ⟪TC:STATE⟫ element");
+    assert(uiWidgetsRes.ymNotifChkDefault === false && uiWidgetsRes.promoHidden, "Notification default OFF or Yandex onboarding hider failed: " + JSON.stringify(uiWidgetsRes));
+    assert(uiWidgetsRes.afterSbW > uiWidgetsRes.beforeSbW && uiWidgetsRes.cssVarSbW === `${uiWidgetsRes.afterSbW}px` && uiWidgetsRes.resetSbW === 244, "Sidebar resizer drag/reset failed: " + JSON.stringify(uiWidgetsRes));
+    assert(JSON.stringify(uiWidgetsRes.beforeOrd) !== JSON.stringify(uiWidgetsRes.afterOrd) && uiWidgetsRes.afterOrd.indexOf("chdnd2") < uiWidgetsRes.afterOrd.indexOf("chdnd1") && uiWidgetsRes.savedOrd && uiWidgetsRes.savedOrd.includes("chdnd2"), "Channel drag reorder failed: " + JSON.stringify(uiWidgetsRes));
     assert(uiWidgetsRes.afterW > uiWidgetsRes.beforeW && uiWidgetsRes.cssVarW === `${uiWidgetsRes.afterW}px`, "Chat resizer drag failed: " + JSON.stringify(uiWidgetsRes));
-    console.log("  [OK] Standard Mic Lock, Banner, Wheel Scroll, TreeWalker Pin Hide, Resizer:", JSON.stringify(uiWidgetsRes));
+    console.log("  [OK] Mic Lock, Banner, Scroll, Pin/Promo Hide, Sidebar & Chat Resizers, Channel D&D:", JSON.stringify(uiWidgetsRes));
 
     // Quit cleanly
     await cdp.eval(`window.Kimerra.Api.nativeQuit()`).catch(() => {});
@@ -547,12 +600,10 @@ function readPortableFooter(exePath) {
 }
 
 async function runPortableTest() {
-  console.log("=== [TEST 2] Zero-Trace KimerraPortable.exe + Stub Update Binary ===");
+  console.log("=== [TEST 2] Zero-Trace KimerraPortable.exe (Two-Cycle Settings Persistence) ===");
   assert(fs.existsSync(PORTABLE_EXE_SRC), "KimerraPortable.exe missing: " + PORTABLE_EXE_SRC);
-  assert(fs.existsSync(STUB_EXE_SRC), "KimerraPortableStub.exe missing: " + STUB_EXE_SRC);
-  const stubFooter = readPortableFooter(STUB_EXE_SRC);
-  assert(stubFooter.magic !== "YTCPRT01" && stubFooter.totalSize < 5 * 1024 * 1024, `KimerraPortableStub.exe invalid or too large: magic=${stubFooter.magic} size=${stubFooter.totalSize}`);
-  console.log(`  [OK] KimerraPortableStub.exe verified (${(stubFooter.totalSize / (1024 * 1024)).toFixed(2)} MB, stub-only)`);
+  assert(!fs.existsSync(STUB_EXE_SRC), "KimerraPortableStub.exe must NOT exist in dist for single-file release!");
+  console.log("  [OK] Confirmed dist has NO KimerraPortableStub.exe");
 
   const isoDir = path.join(BUILD_DIR, "portable-test");
   fs.rmSync(isoDir, { recursive: true, force: true });
@@ -568,76 +619,113 @@ async function runPortableTest() {
   const regBefore = ps(`if (Test-Path 'HKCU:\\Software\\Yandex\\Telemost') { (Get-ItemProperty 'HKCU:\\Software\\Yandex\\Telemost').MessengerDeviceId } else { 'NONE' }`);
   const runBefore = ps(`try { (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction Stop).'Yandex.Telemost' } catch { 'ABSENT' }`);
 
-  console.log("  Launching isolated KimerraPortable.exe...");
-  const tStart = Date.now();
-  const child = spawn(isoExe, [], { detached: true, stdio: "ignore", cwd: isoDir });
-  child.unref();
+  const launchAndAttach = async (label) => {
+    console.log(`  [${label}] Launching isolated KimerraPortable.exe...`);
+    const tStart = Date.now();
+    const child = spawn(isoExe, [], { detached: true, stdio: "ignore", cwd: isoDir });
+    child.unref();
 
-  let launchedFromTemp = false;
-  let tmPath = "";
-  let tmPid = 0;
-  for (let i = 0; i < 120; i++) {
-    const procs = getTelemostProcs();
-    const tm = procs.find((p) => p.ProcessName === "YandexTelemost" && p.Path && p.Path.toLowerCase().includes("\\kimerrart"));
-    if (tm) {
-      launchedFromTemp = true;
-      tmPath = tm.Path;
-      tmPid = tm.Id;
-      break;
+    let tmPath = "";
+    let tmPid = 0;
+    for (let i = 0; i < 120; i++) {
+      const procs = getTelemostProcs();
+      const tm = procs.find((p) => p.ProcessName === "YandexTelemost" && p.Path && p.Path.toLowerCase().includes("\\kimerrart"));
+      if (tm) {
+        tmPath = tm.Path;
+        tmPid = tm.Id;
+        break;
+      }
+      await sleep(250);
     }
-    await sleep(250);
-  }
-  const startupMs = Date.now() - tStart;
-  assert(launchedFromTemp, "Portable YandexTelemost.exe never launched from %TEMP%\\KimerraRT");
-  console.log(`  [OK] Portable extracted & launched in ${startupMs} ms from ${tmPath} (PID ${tmPid})`);
+    const startupMs = Date.now() - tStart;
+    assert(!!tmPath, `[${label}] Portable YandexTelemost.exe never launched from %TEMP%\\KimerraRT`);
+    console.log(`  [OK] [${label}] Extracted & launched in ${startupMs} ms from ${tmPath} (PID ${tmPid})`);
 
-  const found = await discoverCdpTarget(15000);
-  assert(!!found.target, "Portable CDP target not reachable");
-  const cdp = new CdpSession(found.target.webSocketDebuggerUrl);
-  await sleep(1500);
-  const guard = await cdp.eval(`(() => ({
-    hasKimerra: !!window.Kimerra,
-    active: document.body.classList.contains("tc-active"),
-    hasRail: !!document.getElementById("tc-guild-rail"),
+    const found = await discoverCdpTarget(15000);
+    assert(!!found.target, `[${label}] Portable CDP target not reachable`);
+    const cdp = new CdpSession(found.target.webSocketDebuggerUrl);
+    for (let i = 0; i < 30; i++) {
+      const hasK = await cdp.eval(`!!(window.Kimerra && window.Kimerra.Api && window.Kimerra.UI)`).catch(() => false);
+      if (hasK) break;
+      await sleep(250);
+    }
+    await sleep(900);
+    return { cdp, startupMs };
+  };
+
+  const quitAndVerifyZeroTrace = async (cdp, label) => {
+    const tClose = Date.now();
+    await cdp.eval(`window.Kimerra.Api.nativeQuit()`).catch(() => {});
+    cdp.close();
+    for (let i = 0; i < 60; i++) {
+      if (getTelemostProcs().length === 0) {
+        const leftoverTemp = fs.readdirSync(process.env.TEMP).filter((d) => /^KimerraRT|^YTC_|^ytc_flush_/i.test(d));
+        if (leftoverTemp.length === 0) break;
+      }
+      await sleep(250);
+    }
+    const closeMs = Date.now() - tClose;
+    await sleep(450);
+
+    const procsAfter = getTelemostProcs();
+    assert(procsAfter.length === 0, `[${label}] Leftover processes after Portable exit: ` + JSON.stringify(procsAfter));
+    const tempLeft = fs.readdirSync(process.env.TEMP).filter((d) => /^KimerraRT|^YTC_|^ytc_flush_/i.test(d));
+    assert(tempLeft.length === 0, `[${label}] Leftover %TEMP% sandbox files: ` + JSON.stringify(tempLeft));
+    if (!hadLocalYandexBefore && fs.existsSync(localYandex)) {
+      throw new Error(`[${label}] Portable left AppData\\Local\\Yandex behind on clean host!`);
+    }
+    const regAfter = ps(`if (Test-Path 'HKCU:\\Software\\Yandex\\Telemost') { (Get-ItemProperty 'HKCU:\\Software\\Yandex\\Telemost').MessengerDeviceId } else { 'NONE' }`);
+    const runAfter = ps(`try { (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction Stop).'Yandex.Telemost' } catch { 'ABSENT' }`);
+    assert(regAfter === regBefore, `[${label}] Registry mismatch! Before=${regBefore} After=${regAfter}`);
+    assert(runAfter === runBefore, `[${label}] Run key mismatch! Before=${runBefore} After=${runAfter}`);
+    const isoContents = fs.readdirSync(isoDir);
+    assert(isoContents.length === 1 && isoContents[0] === "KimerraPortable.exe", `[${label}] Portable left sidecar files: ` + JSON.stringify(isoContents));
+    const postFooter = readPortableFooter(isoExe);
+    assert(postFooter.magic === "YTCPRT01" && postFooter.profileSize > 0n, `[${label}] Portable profile was NOT saved back into EXE trailer!`);
+    console.log(`  [OK] [${label}] Zero-Trace close in ${closeMs} ms! 0 temp/sidecars/registry residue, profile=${postFooter.profileSize} bytes`);
+  };
+
+  // Run 1: Verify login guard, change user preferences in localStorage, close cleanly
+  const r1 = await launchAndAttach("Run1");
+  const guard1 = await r1.cdp.eval(`(() => {
+    const NS = window.Kimerra;
+    const out = {
+      hasKimerra: !!NS,
+      active: document.body.classList.contains("tc-active"),
+      hasRail: !!document.getElementById("tc-guild-rail"),
+      ver: window.__TC_NATIVE__?.version
+    };
+    localStorage.setItem("tc_block_ym_notif", "0");
+    localStorage.setItem("tc_sidebar_width", "312");
+    localStorage.setItem("tc_channel_order", '["ch_b","ch_a"]');
+    NS.Api.setBlockYandexNotifications(false);
+    return out;
+  })()`);
+  assert(guard1.hasKimerra && !guard1.active && !guard1.hasRail && guard1.ver === "1.0.2", "Run1 login guard/version failed: " + JSON.stringify(guard1));
+  await sleep(350);
+  await quitAndVerifyZeroTrace(r1.cdp, "Run1");
+
+  // Run 2: Verify persisted localStorage settings survived inside KimerraPortable.exe
+  const r2 = await launchAndAttach("Run2");
+  const persisted = await r2.cdp.eval(`(() => ({
+    lsNotif: localStorage.getItem("tc_block_ym_notif"),
+    lsSidebarW: localStorage.getItem("tc_sidebar_width"),
+    lsChanOrder: localStorage.getItem("tc_channel_order"),
+    apiBlockNotif: window.Kimerra.Api.blockYandexNotifications,
+    uiSidebarW: window.Kimerra.UI.sidebarWidth,
     ver: window.__TC_NATIVE__?.version
   }))()`);
-  assert(guard.hasKimerra && !guard.active && !guard.hasRail && guard.ver === "1.0.1", "Portable unauthenticated login guard failed: " + JSON.stringify(guard));
-  console.log("  [OK] Portable login guard & v1.0.1 injection verified");
-
-  const tClose = Date.now();
-  await cdp.eval(`window.Kimerra.Api.nativeQuit()`).catch(() => {});
-  cdp.close();
-
-  for (let i = 0; i < 40; i++) {
-    if (getTelemostProcs().length === 0) {
-      const leftoverTemp = fs.readdirSync(process.env.TEMP).filter((d) => /^KimerraRT|^YTC_|^ytc_flush_/i.test(d));
-      if (leftoverTemp.length === 0) break;
-    }
-    await sleep(250);
-  }
-  const closeMs = Date.now() - tClose;
-  await sleep(400);
-
-  const procsAfter = getTelemostProcs();
-  assert(procsAfter.length === 0, "Leftover processes after Portable exit: " + JSON.stringify(procsAfter));
-
-  const tempLeft = fs.readdirSync(process.env.TEMP).filter((d) => /^KimerraRT|^YTC_|^ytc_flush_/i.test(d));
-  assert(tempLeft.length === 0, "Leftover %TEMP% sandbox files: " + JSON.stringify(tempLeft));
-
-  if (!hadLocalYandexBefore && fs.existsSync(localYandex)) {
-    throw new Error("Portable left AppData\\Local\\Yandex behind on clean host!");
-  }
-  const regAfter = ps(`if (Test-Path 'HKCU:\\Software\\Yandex\\Telemost') { (Get-ItemProperty 'HKCU:\\Software\\Yandex\\Telemost').MessengerDeviceId } else { 'NONE' }`);
-  const runAfter = ps(`try { (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction Stop).'Yandex.Telemost' } catch { 'ABSENT' }`);
-  assert(regAfter === regBefore, `Registry mismatch! Before=${regBefore} After=${regAfter}`);
-  assert(runAfter === runBefore, `Run key mismatch! Before=${runBefore} After=${runAfter}`);
-
-  const isoContents = fs.readdirSync(isoDir);
-  assert(isoContents.length === 1 && isoContents[0] === "KimerraPortable.exe", "Portable left sidecar files: " + JSON.stringify(isoContents));
-
-  const postFooter = readPortableFooter(isoExe);
-  assert(postFooter.magic === "YTCPRT01" && postFooter.profileSize > 0n, "Portable profile was NOT saved back into EXE trailer!");
-  console.log(`  [OK] Zero-Trace close in ${closeMs} ms! Host AppData & Registry 100% intact, 0 temp files, 0 sidecars, profile=${postFooter.profileSize} bytes`);
+  assert(
+    persisted.ver === "1.0.2" &&
+    persisted.lsNotif === "0" &&
+    persisted.lsSidebarW === "312" &&
+    persisted.lsChanOrder === '["ch_b","ch_a"]' &&
+    persisted.apiBlockNotif === false &&
+    persisted.uiSidebarW === 312,
+    "Portable settings did NOT persist across restart! Got: " + JSON.stringify(persisted)
+  );
+  console.log("  [OK] [Run2] Portable settings persistence verified:", JSON.stringify(persisted));
+  await quitAndVerifyZeroTrace(r2.cdp, "Run2");
 
   fs.rmSync(isoDir, { recursive: true, force: true });
 }
