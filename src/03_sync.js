@@ -9,14 +9,17 @@
   const AVATAR_PREFIX = "⟪TC:AVATAR⟫";
   const MOD_PREFIX = "⟪TC:MOD⟫";
   const TIP_PREFIX = "⟪TC:TIP⟫";
+  const POKE_PREFIX = "⟪TC:POKE⟫";
   const RTC_PREFIX = "⟪TC:RTC⟫";
+  const ACT_PREFIX = "⟪TC:ACT⟫";
+  const GICON_PREFIX = "⟪TC:GICON⟫";
   const MAX_ROOMS = 5;
   const PRESENCE_TTL_MS = 180000;
   const HEARTBEAT_MS = 30000;
   const LIVE_POLL_MS = 1800;
   const SPEAKING_REMOTE_TTL_MS = 5500;
 
-  NS.PROTOCOL = { STATE_PREFIX, PRES_PREFIX, CMD_PREFIX, AVATAR_PREFIX, MOD_PREFIX, TIP_PREFIX, RTC_PREFIX, MAX_ROOMS };
+  NS.PROTOCOL = { STATE_PREFIX, PRES_PREFIX, CMD_PREFIX, AVATAR_PREFIX, MOD_PREFIX, TIP_PREFIX, POKE_PREFIX, RTC_PREFIX, ACT_PREFIX, GICON_PREFIX, MAX_ROOMS };
 
   function safeJsonParse(str) {
     try { return JSON.parse(str); } catch { return null; }
@@ -201,18 +204,31 @@
       this._micMeterListeners = new Set();
       this._fastRtcUntil = 0;
       this._lastTipSentAt = new Map();
+      this._lastPokeSentAt = new Map();
       this._banNotifiedChats = new Set();
       this._dismissedHdIds = new Set();
       this._rtcChunks = new Map();
       this._joinLeaveBusy = false;
+      this._knownConsoleChatIds = new Set();
+      this._consoleByMain = new Map();
+      this._joinedConsoles = new Set();
+      this._consoleJoinBusy = new Set();
+      this._consoleCreateBusy = new Set();
       this.showGameActivity = localStorage.getItem("tc_show_game_activity") !== "0";
       this.currentGame = null;
+      this.gameIconsById = new Map();
+      this._publishedGameIcons = new Set();
+      this.whispers = safeJsonParse(localStorage.getItem("tc_whispers_v1") || "null") || {};
+      this.activeWhisperGuid = null;
+      this.incomingWhispers = new Set();
+      const defPoke = { text: "", emoji: "👉", size: "md", position: "center", blockIncoming: false };
+      this.pokePrefs = Object.assign(defPoke, safeJsonParse(localStorage.getItem("tc_poke_prefs_v1") || "null") || {});
       this.updaterState = {
         checking: false,
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.7",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.8",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -259,7 +275,7 @@
         this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 20000);
         const raw = JSON.stringify(data);
         if ((RTC_PREFIX + raw).length <= 3200) {
-          await this._sendEphemeralMessage(chatId, RTC_PREFIX + raw);
+          await this._sendProtocolMessage(chatId, RTC_PREFIX + raw, 30000);
           return;
         }
         const chunkLen = 2800;
@@ -267,7 +283,7 @@
         const cid = "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
         for (let i = 0; i < total; i++) {
           const pkt = { _c: 1, cid, p: i, n: total, to: data.to || "", d: raw.slice(i * chunkLen, (i + 1) * chunkLen) };
-          await this._sendEphemeralMessage(chatId, RTC_PREFIX + JSON.stringify(pkt));
+          await this._sendProtocolMessage(chatId, RTC_PREFIX + JSON.stringify(pkt), 30000);
         }
       };
       if (NS.HdRtc && typeof NS.HdRtc.setSignalSender === "function") {
@@ -275,6 +291,13 @@
       }
       if (NS.VoiceFx && typeof NS.VoiceFx.setSignalSender === "function") {
         NS.VoiceFx.setSignalSender(rtcSender);
+        if (typeof NS.VoiceFx.setWhisperCallback === "function") {
+          NS.VoiceFx.setWhisperCallback((fromGuid, active) => {
+            if (active) this.incomingWhispers.add(fromGuid);
+            else this.incomingWhispers.delete(fromGuid);
+            this.emit();
+          });
+        }
         if (typeof NS.VoiceFx.setRelayStateCallback === "function") {
           NS.VoiceFx.setRelayStateCallback((connected) => {
             if (!this.activeRoomId) return;
@@ -357,6 +380,12 @@
           else if (!isDown && this.selfMuted) this.toggleMute();
           return;
         }
+        if (typeof action === "string" && action.startsWith("whisper:")) {
+          const targetGuid = action.slice(8);
+          if (isDown) this.startWhisper(targetGuid);
+          else this.stopWhisper();
+          return;
+        }
         if (!isDown) return;
         if (action === "toggle_mic") this.toggleMute();
         else if (action === "toggle_deafen") this.toggleDeafen();
@@ -376,6 +405,11 @@
           if (payload.type === "audio") {
             const next = !!payload.value;
             const vCh = this.voiceChannelId || this.activeChannelId;
+            if (!next && this.activeWhisperGuid) {
+              this._lastLocalMuteAt = Date.now();
+              this._applyNativeMicMuted(true).catch(() => {});
+              return;
+            }
             if (!next && this.isSelfServerMuted(vCh)) {
               this.selfMuted = true;
               this.selfSpeaking = false;
@@ -385,6 +419,7 @@
               this.emit();
               return;
             }
+            if (next && this.activeWhisperGuid) return;
             if (next !== this.selfMuted) {
               this.selfMuted = next;
               if (this.activeChannelId && this.activeRoomId) {
@@ -482,14 +517,18 @@
         }
         if (this.selfStreamMode === "hd" && !(this.selfHdStream && this.selfHdStream.engine === "vdo")) {
           const hdSt = await NS.Api.nativeHdStreamStatus();
-          const pastGrace = Date.now() - this._hdLaunchedAt > 4500;
-          const rtcAlive = !!(NS.HdRtc && NS.HdRtc.isStreaming());
-          if (hdSt && hdSt.ok && pastGrace && !hdSt.active && !rtcAlive) {
+          const pastGrace = Date.now() - this._hdLaunchedAt > 3500;
+          if (hdSt && hdSt.ok && pastGrace && (!hdSt.active || hdSt.encoderOk === false)) {
+            if (NS.HdRtc && NS.HdRtc.isStreaming()) {
+              await NS.HdRtc.stopAll().catch(() => {});
+            }
             this.selfStreamMode = null;
             this.selfHdStream = null;
             this.selfStreaming = false;
             changed = true;
             presDirty = true;
+            const errSuffix = hdSt.lastError ? ` (${hdSt.lastError})` : "";
+            NS.UI && NS.UI.toast && NS.UI.toast("Захват экрана остановлен" + errSuffix, "error");
           }
         } else if (this.selfStreamMode !== "hd" && !this.watchingHdStream && typeof st.isScreenSharing === "boolean") {
           if (st.isScreenSharing && !this.selfStreaming) {
@@ -515,7 +554,7 @@
               presDirty = true;
               changed = true;
             }
-          } else if (this._shouldMuteNativeForVoiceFx()) {
+          } else if (this.activeWhisperGuid || this._shouldMuteNativeForVoiceFx()) {
             if (!nativeMuted) {
               await this._applyNativeMicMuted(true);
             }
@@ -626,19 +665,98 @@
     }
 
     async syncHotkeysToNative() {
+      const whisperBindings = Object.entries(this.whispers || {})
+        .filter(([, b]) => b && b.vk)
+        .map(([guid, b]) => ({
+          id: "whisper:" + guid,
+          action: "whisper:" + guid,
+          modifiers: b.modifiers || 0,
+          vk: b.vk,
+          enabled: true
+        }));
       await NS.Api.nativeSetHotkeysPayload({
         paused: this._hotkeysPaused,
         recording: this._hotkeysRecording,
-        bindings: this._hotkeys
-          .filter((h) => h.enabled !== false && h.vk)
-          .map((h) => ({
-            id: h.id,
-            action: h.action,
-            modifiers: h.modifiers || 0,
-            vk: h.vk,
-            enabled: true
-          }))
+        bindings: [
+          ...this._hotkeys
+            .filter((h) => h.enabled !== false && h.vk)
+            .map((h) => ({
+              id: h.id,
+              action: h.action,
+              modifiers: h.modifiers || 0,
+              vk: h.vk,
+              enabled: true
+            })),
+          ...whisperBindings
+        ]
       });
+    }
+
+    getWhisperBinding(guid) {
+      if (!guid || !this.whispers) return null;
+      const b = this.whispers[guid];
+      return (b && b.vk) ? b : null;
+    }
+
+    async setWhisperHotkey(guid, binding) {
+      if (!guid) return;
+      if (!binding || !binding.vk) {
+        return this.clearWhisperHotkey(guid);
+      }
+      this.whispers[guid] = {
+        vk: binding.vk,
+        modifiers: binding.modifiers || 0,
+        label: binding.label || `VK_${binding.vk}`
+      };
+      try { localStorage.setItem("tc_whispers_v1", JSON.stringify(this.whispers)); } catch {}
+      await this.syncHotkeysToNative();
+      if (this.voiceChannelId && this.activeRoomId) {
+        const view = this.channelCache.get(this.voiceChannelId);
+        if (view) this._syncVoiceFxRoomPeers(this.voiceChannelId, view.presenceByRoom, view);
+      }
+      this.emit();
+    }
+
+    async clearWhisperHotkey(guid) {
+      if (!guid || !this.whispers) return;
+      if (this.activeWhisperGuid === guid) await this.stopWhisper();
+      delete this.whispers[guid];
+      try { localStorage.setItem("tc_whispers_v1", JSON.stringify(this.whispers)); } catch {}
+      await this.syncHotkeysToNative();
+      if (this.voiceChannelId && this.activeRoomId) {
+        const view = this.channelCache.get(this.voiceChannelId);
+        if (view) this._syncVoiceFxRoomPeers(this.voiceChannelId, view.presenceByRoom, view);
+      }
+      this.emit();
+    }
+
+    async startWhisper(targetGuid) {
+      const vCh = this.voiceChannelId || this.activeChannelId;
+      if (!this.activeRoomId || !targetGuid || this.selfDeafened || this.isSelfServerMuted(vCh)) return false;
+      this.activeWhisperGuid = targetGuid;
+      this._lastLocalMuteAt = Date.now();
+      this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 15000);
+      await this._applyNativeMicMuted(true).catch(() => {});
+      if (NS.VoiceFx && typeof NS.VoiceFx.setWhisperActiveTarget === "function") {
+        await NS.VoiceFx.setWhisperActiveTarget(targetGuid);
+      }
+      this.emit();
+      return true;
+    }
+
+    async stopWhisper() {
+      const was = this.activeWhisperGuid;
+      this.activeWhisperGuid = null;
+      if (NS.VoiceFx && typeof NS.VoiceFx.setWhisperActiveTarget === "function") {
+        await NS.VoiceFx.setWhisperActiveTarget(null);
+      }
+      if (!was) return;
+      this._lastLocalMuteAt = Date.now();
+      const vCh = this.voiceChannelId || this.activeChannelId;
+      if (this.activeRoomId && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh) && !this._shouldMuteNativeForVoiceFx()) {
+        await this._applyNativeMicMuted(false).catch(() => {});
+      }
+      this.emit();
     }
 
     getOverlayConfig() {
@@ -787,25 +905,46 @@
 
     async syncChannelNow(chatId, includeMembers = false) {
       if (!chatId) return null;
-      const hist = await NS.Api.fetchChatHistory(chatId, 80);
+      const hist = await NS.Api.fetchChatHistory(chatId, 60);
       if (hist && Array.isArray(hist.messages)) {
         this._upsertFetchedMessages(chatId, hist.messages);
       }
-      // Always refresh pinned ⟪TC:STATE⟫ messages directly so edits never fall behind high-traffic RTC/chat messages
       const st = NS.Api.getState();
       const chat = (st && st.chats && st.chats[chatId]) || NS.Api.extraChats.get(chatId);
       const cachedView = this.channelCache.get(chatId);
-      const pinTs = new Set();
+      const conId = this._consoleByMain.get(chatId) || (cachedView && cachedView.consoleChatId) || null;
+      const inCon = !!(conId && ((st && st.chats && st.chats[conId]) || NS.Api.extraChats.has(conId) || this._joinedConsoles.has(conId)));
+      if (inCon) {
+        const hCon = await NS.Api.fetchChatHistory(conId, 100).catch(() => null);
+        if (hCon && Array.isArray(hCon.messages)) {
+          this._upsertFetchedMessages(conId, hCon.messages);
+        }
+      }
+      // Always refresh pinned ⟪TC:STATE⟫ messages directly so edits never fall behind high-traffic messages
+      const pinPairs = [];
       if (chat && Array.isArray(chat.pinned_messages)) {
-        for (const t of chat.pinned_messages) if (t) pinTs.add(t);
+        for (const t of chat.pinned_messages) if (t) pinPairs.push([chatId, t]);
       }
-      if (chat && chat.pinned_message_timestamp) pinTs.add(chat.pinned_message_timestamp);
-      if (cachedView && cachedView.stateMsg && cachedView.stateMsg.timestamp) {
-        pinTs.add(cachedView.stateMsg.timestamp);
+      if (chat && chat.pinned_message_timestamp) pinPairs.push([chatId, chat.pinned_message_timestamp]);
+      if (cachedView && cachedView.mainStateMsg && cachedView.mainStateMsg.timestamp) {
+        pinPairs.push([chatId, cachedView.mainStateMsg.timestamp]);
       }
-      for (const ts of pinTs) {
-        const pm = await NS.Api.fetchMessage(chatId, ts).catch(() => null);
-        if (pm) this._upsertFetchedMessages(chatId, [pm]);
+      if (inCon) {
+        const conChat = (st && st.chats && st.chats[conId]) || NS.Api.extraChats.get(conId);
+        if (conChat && Array.isArray(conChat.pinned_messages)) {
+          for (const t of conChat.pinned_messages) if (t) pinPairs.push([conId, t]);
+        }
+        if (cachedView && cachedView.consoleStateMsg && cachedView.consoleStateMsg.timestamp) {
+          pinPairs.push([conId, cachedView.consoleStateMsg.timestamp]);
+        }
+      }
+      const seenPin = new Set();
+      for (const [cid, ts] of pinPairs) {
+        const k = `${cid}:${ts}`;
+        if (seenPin.has(k)) continue;
+        seenPin.add(k);
+        const pm = await NS.Api.fetchMessage(cid, ts).catch(() => null);
+        if (pm) this._upsertFetchedMessages(cid, [pm]);
       }
       if (includeMembers) {
         const users = await NS.Api.fetchChatMembers(chatId);
@@ -1059,6 +1198,8 @@
         bn: view.banned,
         av: view.customAvatars,
         ca: this.getChannelAvatarUrl(view.chatId) || (view.chat && view.chat.avatar_id) || "",
+        cc: view.consoleChatId || "",
+        ac: view.activities || [],
         m: view.members,
         o: occs,
         s: statuses
@@ -1145,6 +1286,7 @@
       }
       this._lastChannelDigests.set(chatId, this._computeViewDigest(view));
       this.emit();
+      this.ensureConsoleChat(chatId).catch(() => {});
       if (chatId === this.activeChannelId) {
         if (!this._initPresChats) this._initPresChats = new Set();
         if (!this._initPresChats.has(chatId)) {
@@ -1154,10 +1296,112 @@
       }
     }
 
+    getProtocolChatId(chatId) {
+      if (!chatId) return chatId;
+      const v = this.channelCache.get(chatId);
+      const conId = this._consoleByMain.get(chatId) || (v && v.consoleChatId) || null;
+      if (!conId || conId === chatId) return chatId;
+      const st = NS.Api.getState();
+      const joined = !!(
+        (st && st.chats && st.chats[conId] && (!st.chats[conId].relations || st.chats[conId].relations.role !== 0)) ||
+        NS.Api.extraChats.has(conId) ||
+        this._joinedConsoles.has(conId)
+      );
+      return joined ? conId : chatId;
+    }
+
+    async _sendProtocolMessage(chatId, text, legacyTtlMs = 25000) {
+      const targetId = this.getProtocolChatId(chatId);
+      if (targetId && targetId !== chatId) {
+        return await NS.Api.sendSilentMessage(targetId, text);
+      }
+      return await this._sendEphemeralMessage(chatId, text, legacyTtlMs);
+    }
+
+    async ensureConsoleChat(chatId) {
+      if (!chatId || NS.Api.isConsoleChat({ chat_id: chatId })) return null;
+      const view = this.getChannelView(chatId);
+      if (!view) return null;
+      const st = NS.Api.getState();
+
+      if (view.consoleChatId) {
+        const conId = view.consoleChatId;
+        this._knownConsoleChatIds.add(conId);
+        this._consoleByMain.set(chatId, conId);
+        const alreadyIn = !!(
+          (st && st.chats && st.chats[conId] && (!st.chats[conId].relations || st.chats[conId].relations.role !== 0)) ||
+          NS.Api.extraChats.has(conId) ||
+          this._joinedConsoles.has(conId)
+        );
+        if (alreadyIn) {
+          this._joinedConsoles.add(conId);
+          if (!this.fetchedChats.has(conId)) {
+            this.fetchedChats.add(conId);
+            const hCon = await NS.Api.fetchChatHistory(conId, 120).catch(() => null);
+            if (hCon && Array.isArray(hCon.messages)) this._upsertFetchedMessages(conId, hCon.messages);
+            this.parseChannel(chatId);
+            this.emit();
+          }
+          return conId;
+        }
+        if (view.consoleInviteHash && !this._consoleJoinBusy.has(chatId)) {
+          this._consoleJoinBusy.add(chatId);
+          try {
+            const joined = await NS.Api.joinByInviteInput(view.consoleInviteHash);
+            const realId = (joined && joined.chat_id) || conId;
+            this._knownConsoleChatIds.add(realId);
+            this._consoleByMain.set(chatId, realId);
+            this._joinedConsoles.add(realId);
+            this.fetchedChats.add(realId);
+            const hCon = await NS.Api.fetchChatHistory(realId, 120).catch(() => null);
+            if (hCon && Array.isArray(hCon.messages)) this._upsertFetchedMessages(realId, hCon.messages);
+            this.parseChannel(chatId);
+            this.emit();
+            return realId;
+          } catch (err) {
+            console.warn("[Kimerra] auto-join console chat skipped:", (err && err.message) || err);
+          } finally {
+            this._consoleJoinBusy.delete(chatId);
+          }
+        }
+        return null;
+      }
+
+      if (view.isAdmin && NS.Api.apiClient && !this._consoleCreateBusy.has(chatId)) {
+        this._consoleCreateBusy.add(chatId);
+        try {
+          const baseName = (view.chat && view.chat.name) || "Канал";
+          const cChat = await NS.Api.createGroupChannel(`${baseName} console`, `⟪TC:CONSOLE:${chatId}⟫`);
+          if (cChat && cChat.chat_id) {
+            const conId = cChat.chat_id;
+            this._knownConsoleChatIds.add(conId);
+            this._consoleByMain.set(chatId, conId);
+            this._joinedConsoles.add(conId);
+            let hash = null;
+            try {
+              const url = await NS.Api.getInviteLink(conId, false);
+              if (url) hash = NS.Api.extractInviteHash(url);
+            } catch {}
+            await this._commitState(chatId, (s) => {
+              s.consoleChatId = conId;
+              if (hash) s.consoleInviteHash = hash;
+            });
+            return conId;
+          }
+        } catch (err) {
+          console.warn("[Kimerra] create console chat warning:", (err && err.message) || err);
+        } finally {
+          this._consoleCreateBusy.delete(chatId);
+        }
+      }
+      return null;
+    }
+
     getChannels() {
       const myGuid = NS.Api.getMyGuid();
       const filtered = NS.Api.getGroupChats().filter((c) => {
         if (!c || !c.chat_id) return false;
+        if (NS.Api.isConsoleChat(c) || this._knownConsoleChatIds.has(c.chat_id)) return false;
         const v = this.channelCache.get(c.chat_id);
         if (v && v.banned && myGuid && v.banned[myGuid] && myGuid !== v.adminGuid) {
           return false;
@@ -1243,11 +1487,19 @@
       if (!chatId || this._joinLeaveBusy) return;
       this._joinLeaveBusy = true;
       try {
+        const view = this.channelCache.get(chatId);
+        const conId = (view && view.consoleChatId) || this._consoleByMain.get(chatId) || null;
         if (this.activeChannelId === chatId && this.activeRoomId) {
           await this.leaveRoom();
         }
         await this.publishPresence(chatId, true, true);
         try { await NS.Api.leaveChannel(chatId); } catch {}
+        if (conId && conId !== chatId) {
+          try { await NS.Api.leaveChannel(conId); } catch {}
+          this._joinedConsoles.delete(conId);
+          this.fetchedMessagesByChat.delete(conId);
+          NS.Api.extraChats.delete(conId);
+        }
         this._purgeLocalChannel(chatId);
         this.refreshAll();
       } finally {
@@ -1261,6 +1513,8 @@
       NS.Api.subscribeOnline(dms.map((d) => d.partnerGuid).filter(Boolean));
 
       for (const c of NS.Api.getGroupChats()) {
+        if (!c || !c.chat_id) continue;
+        if (NS.Api.isConsoleChat(c) || this._knownConsoleChatIds.has(c.chat_id)) continue;
         this.parseChannel(c.chat_id);
       }
 
@@ -1297,10 +1551,12 @@
 
     setActiveChannel(chatId) {
       if (!chatId) return;
+      if (NS.Api.isConsoleChat({ chat_id: chatId }) || this._knownConsoleChatIds.has(chatId)) return;
       this.homeMode = false;
       this.activeChannelId = chatId;
       localStorage.setItem("tc_last_channel", chatId);
       this.ensureChannelLoaded(chatId);
+      this.ensureConsoleChat(chatId).catch(() => {});
       NS.Api.navigateToChat(chatId);
       this.emit();
     }
@@ -1308,19 +1564,45 @@
     parseChannel(chatId) {
       const st = NS.Api.getState();
       const chat = (st && st.chats && st.chats[chatId]) || NS.Api.extraChats.get(chatId);
-      const msgStore = st && st.messages && st.messages.chats && st.messages.chats[chatId];
-      const cache = (msgStore && msgStore.cache) || {};
-      const fetchedMap = this.fetchedMessagesByChat.get(chatId);
       const finalMerged = new Map();
-      for (const m of Object.values(cache)) {
-        if (m && m.timestamp && !m.deleted) finalMerged.set(m.timestamp, m);
-      }
-      if (fetchedMap) {
-        for (const [ts, m] of fetchedMap.entries()) {
-          if (!m || m.deleted) continue;
-          const prev = finalMerged.get(ts);
-          if (isNewerMsg(m, prev)) {
-            finalMerged.set(ts, m);
+      const collectChatMsgs = (cid) => {
+        if (!cid) return;
+        const msgStore = st && st.messages && st.messages.chats && st.messages.chats[cid];
+        const cache = (msgStore && msgStore.cache) || {};
+        const fetchedMap = this.fetchedMessagesByChat.get(cid);
+        for (const m of Object.values(cache)) {
+          if (m && m.timestamp && !m.deleted) {
+            const prev = finalMerged.get(m.timestamp);
+            if (!prev || isNewerMsg(m, prev) || cid !== chatId) finalMerged.set(m.timestamp, m);
+          }
+        }
+        if (fetchedMap) {
+          for (const [ts, m] of fetchedMap.entries()) {
+            if (!m || m.deleted) continue;
+            const prev = finalMerged.get(ts);
+            if (isNewerMsg(m, prev)) {
+              finalMerged.set(ts, m);
+            }
+          }
+        }
+      };
+      const prevView = this.channelCache.get(chatId);
+      let linkedConId = this._consoleByMain.get(chatId) || (prevView && prevView.consoleChatId) || null;
+      collectChatMsgs(chatId);
+      if (linkedConId) collectChatMsgs(linkedConId);
+
+      // Peek STATE_PREFIX first in case consoleChatId was newly discovered from main chat
+      if (!linkedConId) {
+        for (const m of finalMerged.values()) {
+          const txt = extractText(m);
+          if (txt && txt.startsWith(STATE_PREFIX)) {
+            const p = safeJsonParse(txt.slice(STATE_PREFIX.length));
+            if (p && p.consoleChatId && typeof p.consoleChatId === "string") {
+              linkedConId = p.consoleChatId;
+              this._knownConsoleChatIds.add(linkedConId);
+              this._consoleByMain.set(chatId, linkedConId);
+              collectChatMsgs(linkedConId);
+            }
           }
         }
       }
@@ -1332,24 +1614,36 @@
       const avatarEntries = new Map();
       const modMsgs = [];
       const tipMsgs = [];
+      const pokeMsgs = [];
       const rtcMsgs = [];
-      const myOwnPresMsgs = [];
+      const actMsgs = [];
+      const myOwnMainPresMsgs = [];
+      const myOwnConsolePresMsgs = [];
+      const gameIcons = new Map(prevView && prevView.gameIcons ? prevView.gameIcons : []);
       const myGuid = NS.Api.getMyGuid();
 
       for (const m of allMsgs) {
         const txt = extractText(m);
         if (!txt) continue;
         const fromGuid = (m.from && m.from.guid) || m.fromGuid || null;
+        const msgChatId = m.chatId || chatId;
 
         if (txt.startsWith(STATE_PREFIX)) {
           const parsed = safeJsonParse(txt.slice(STATE_PREFIX.length));
           if (parsed && typeof parsed === "object") {
-            stateMsgs.push({ msg: m, fromGuid, data: parsed });
+            stateMsgs.push({ msg: m, fromGuid, data: parsed, chatId: msgChatId });
+            if (parsed.consoleChatId && typeof parsed.consoleChatId === "string") {
+              this._knownConsoleChatIds.add(parsed.consoleChatId);
+              this._consoleByMain.set(chatId, parsed.consoleChatId);
+            }
           }
         } else if (txt.startsWith(PRES_PREFIX)) {
           const parsed = safeJsonParse(txt.slice(PRES_PREFIX.length));
           if (parsed && typeof parsed === "object" && fromGuid) {
-            if (fromGuid === myGuid) myOwnPresMsgs.push(m);
+            if (fromGuid === myGuid) {
+              if (linkedConId && msgChatId === linkedConId) myOwnConsolePresMsgs.push(m);
+              else myOwnMainPresMsgs.push(m);
+            }
             const prev = presByGuid.get(fromGuid);
             const curStamp = Math.max(parsed.sts || 0, parsed.ts || 0, getMsgServerMs(m));
             const prevStamp = prev ? Math.max(prev.data.sts || 0, prev.data.ts || 0, getMsgServerMs(prev.msg)) : -1;
@@ -1380,10 +1674,26 @@
           if (parsed && typeof parsed === "object" && fromGuid && parsed.to) {
             tipMsgs.push({ msg: m, fromGuid, data: parsed });
           }
+        } else if (txt.startsWith(POKE_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(POKE_PREFIX.length));
+          if (parsed && typeof parsed === "object" && fromGuid && parsed.to) {
+            pokeMsgs.push({ msg: m, fromGuid, data: parsed });
+          }
         } else if (txt.startsWith(RTC_PREFIX)) {
           const parsed = safeJsonParse(txt.slice(RTC_PREFIX.length));
           if (parsed && typeof parsed === "object" && fromGuid && (parsed.t || parsed._c === 1)) {
             rtcMsgs.push({ msg: m, fromGuid, data: parsed });
+          }
+        } else if (txt.startsWith(ACT_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(ACT_PREFIX.length));
+          if (parsed && typeof parsed === "object" && fromGuid && parsed.tab) {
+            actMsgs.push({ msg: m, fromGuid, data: parsed });
+          }
+        } else if (txt.startsWith(GICON_PREFIX)) {
+          const parsed = safeJsonParse(txt.slice(GICON_PREFIX.length));
+          if (parsed && parsed.id && typeof parsed.data === "string" && parsed.data.startsWith("data:image/")) {
+            gameIcons.set(String(parsed.id), parsed.data);
+            this.gameIconsById.set(String(parsed.id), parsed.data);
           }
         }
       }
@@ -1487,8 +1797,9 @@
         const msgServerMs = getMsgServerMs(entry.msg);
         const presFreshMs = (typeof p.sts === "number" && p.sts > 1e11) ? p.sts : Math.max(msgServerMs, p.ts || 0);
         const ageMs = presFreshMs > 0 ? Math.max(0, serverNow - presFreshMs) : Math.max(0, Date.now() - (p.ts || 0));
+        const gIcon = (p.game && p.game.id) ? (gameIcons.get(String(p.game.id)) || this.gameIconsById.get(String(p.game.id)) || null) : null;
         const presGame = (p.game && typeof p.game === "object" && p.game.n && ageMs <= PRESENCE_TTL_MS)
-          ? { id: String(p.game.id || "game"), n: String(p.game.n).slice(0, 48) }
+          ? { id: String(p.game.id || "game"), n: String(p.game.n).slice(0, 48), icon: gIcon }
           : null;
 
         const presRec = {
@@ -1524,7 +1835,8 @@
         presenceByRoom.get(presRec.roomId).push(presRec);
       }
       if (myGuid && this.showGameActivity && this.currentGame && this.currentGame.name) {
-        gameByGuid.set(myGuid, { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name).slice(0, 48) });
+        const gid = String(this.currentGame.id || "game");
+        gameByGuid.set(myGuid, { id: gid, n: String(this.currentGame.name).slice(0, 48), icon: this.currentGame.icon || this.gameIconsById.get(gid) || gameIcons.get(gid) || null });
       } else if (myGuid && !this.showGameActivity) {
         gameByGuid.delete(myGuid);
       }
@@ -1547,7 +1859,7 @@
           stream: this.selfStreaming || !!this.selfHdStream,
           hdStream: (this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
           game: (this.showGameActivity && this.currentGame && this.currentGame.name)
-            ? { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name).slice(0, 48) }
+            ? { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name).slice(0, 48), icon: this.currentGame.icon || this.gameIconsById.get(String(this.currentGame.id || "game")) || null }
             : null,
           speaking: this.selfSpeaking && !this.selfMuted && !this.selfDeafened && !serverMuted[myGuid],
           msgServerMs: serverNow,
@@ -1558,11 +1870,35 @@
         presenceByRoom.set(this.activeRoomId, list);
       }
 
-      myOwnPresMsgs.sort((a, b) => {
+      const sortPresDesc = (arr) => arr.sort((a, b) => {
         const va = a.version || 0, vb = b.version || 0;
         if (va !== vb) return vb - va;
         return (b.timestamp || 0) - (a.timestamp || 0);
       });
+      sortPresDesc(myOwnConsolePresMsgs);
+      sortPresDesc(myOwnMainPresMsgs);
+      const resolvedConsoleId = rawState.consoleChatId || linkedConId || null;
+      if (resolvedConsoleId) {
+        this._knownConsoleChatIds.add(resolvedConsoleId);
+        this._consoleByMain.set(chatId, resolvedConsoleId);
+      }
+      const conChatObj = resolvedConsoleId ? ((st && st.chats && st.chats[resolvedConsoleId]) || NS.Api.extraChats.get(resolvedConsoleId)) : null;
+      const conPinned = (conChatObj && conChatObj.pinned_messages) || [];
+      let mainStateMsg = null, consoleStateMsg = null;
+      for (const item of stateMsgs) {
+        const isCreator = defaultAdmin ? (item.fromGuid === defaultAdmin) : isChannelAdminByChat(chat, item.fromGuid);
+        if (!isCreator) continue;
+        if (resolvedConsoleId && item.chatId === resolvedConsoleId) {
+          if (!consoleStateMsg || conPinned.includes(item.msg.timestamp)) consoleStateMsg = item.msg;
+        } else if (item.chatId === chatId) {
+          if (!mainStateMsg || pinned.includes(item.msg.timestamp)) mainStateMsg = item.msg;
+        }
+      }
+      const protoTarget = this.getProtocolChatId(chatId);
+      const chosenMyPres = (resolvedConsoleId && protoTarget === resolvedConsoleId)
+        ? (myOwnConsolePresMsgs[0] || null)
+        : (myOwnMainPresMsgs[0] || myOwnConsolePresMsgs[0] || null);
+      const rawActivities = Array.isArray(rawState.activities) ? rawState.activities.filter((x) => typeof x === "string" && x) : [];
 
       const memberSet = new Set();
       for (const g of (this.membersByChat.get(chatId) || [])) memberSet.add(g);
@@ -1586,11 +1922,18 @@
       const view = {
         chatId,
         chat,
+        consoleChatId: resolvedConsoleId,
+        consoleInviteHash: rawState.consoleInviteHash || null,
+        activities: rawActivities,
+        gameIcons,
         adminGuid: defaultAdmin,
         isAdmin: !!defaultAdmin && defaultAdmin === myGuid,
         isModer: isModUser(myGuid),
-        stateMsg: chosenState ? chosenState.msg : null,
-        myPresMsg: myOwnPresMsgs[0] || null,
+        stateMsg: consoleStateMsg || mainStateMsg || (chosenState ? chosenState.msg : null),
+        mainStateMsg: mainStateMsg || null,
+        consoleStateMsg: consoleStateMsg || null,
+        myPresMsg: chosenMyPres,
+        myMainPresMsg: myOwnMainPresMsgs[0] || null,
         icon: null,
         color: rawState.color || null,
         channelAvatar,
@@ -1697,6 +2040,32 @@
         }
       }
 
+      // Handle incoming silent Pokes addressed to me
+      for (const pm of pokeMsgs) {
+        const d = pm.data;
+        if (!d || d.to !== myGuid || !d.seq || this.executedSeqs.has("poke:" + d.seq)) continue;
+        const msgMs = getMsgServerMs(pm.msg);
+        if (msgMs > 0 && (serverNow - msgMs > 30000 || (this._bootServerMs && msgMs < this._bootServerMs - 10000))) continue;
+        if (msgMs === 0 && d.ts && Math.abs(Date.now() - d.ts) > 30000) continue;
+
+        this.executedSeqs.add("poke:" + d.seq);
+        if (!this.pokePrefs.blockIncoming && !this.isUserLocallyMuted(pm.fromGuid)) {
+          const senderName = this.getDisplayName(chatId, pm.fromGuid);
+          NS.UI && NS.UI.showPokeFlash && NS.UI.showPokeFlash({
+            fromGuid: pm.fromGuid,
+            senderName,
+            text: String(d.text || ""),
+            emoji: String(d.emoji || "👉")
+          });
+        }
+      }
+
+      // Handle Activity tabs messages (Whiteboard, Cinema, DJ)
+      if (actMsgs.length > 0 && NS.Activities && typeof NS.Activities.ingestMessages === "function") {
+        actMsgs.sort((a, b) => (getMsgServerMs(a.msg) || a.data.ts || 0) - (getMsgServerMs(b.msg) || b.data.ts || 0));
+        NS.Activities.ingestMessages(chatId, actMsgs, view);
+      }
+
       // Handle WebRTC HD stream & Voice FX signaling (with chunked SDP reassembly)
       if (rtcMsgs.length > 0) {
         for (const [cid, rec] of this._rtcChunks.entries()) {
@@ -1705,8 +2074,10 @@
         const dispatchRtc = (fromGuid, d) => {
           if (!d || (d.to && d.to !== myGuid)) return;
           if (fromGuid !== myGuid) this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 18000);
-          if (d.kind === "vfx" && NS.VoiceFx) {
+          if ((d.kind === "vfx" || d.kind === "whisper") && NS.VoiceFx) {
             NS.VoiceFx.handleSignal(chatId, fromGuid, d).catch(() => {});
+          } else if (d.kind === "act" && NS.Activities && typeof NS.Activities.handleRtcSignal === "function") {
+            NS.Activities.handleRtcSignal(chatId, fromGuid, d);
           } else if (NS.HdRtc) {
             NS.HdRtc.handleSignal(chatId, fromGuid, d).catch((err) => {
               console.warn("[Kimerra] RTC signal handle warning:", err);
@@ -1767,18 +2138,30 @@
       return NS.Api.getAvatarUrl(NS.Api.getUser(guid));
     }
 
+    getGameIcon(chatId, gameId) {
+      if (!gameId) return null;
+      const k = String(gameId);
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      if (view && view.gameIcons && view.gameIcons.has(k)) return view.gameIcons.get(k);
+      return this.gameIconsById.get(k) || null;
+    }
+
     getMemberGame(chatId, guid) {
       if (!guid) return null;
       if (guid === NS.Api.getMyGuid()) {
         if (!this.showGameActivity || !this.currentGame || !this.currentGame.name) return null;
-        return { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name) };
+        const gid = String(this.currentGame.id || "game");
+        return { id: gid, n: String(this.currentGame.name), icon: this.currentGame.icon || this.getGameIcon(chatId, gid) };
       }
       const view = chatId ? this.channelCache.get(chatId) : null;
       if (view && view.gameByGuid && view.gameByGuid.has(guid)) {
-        return view.gameByGuid.get(guid);
+        const g = view.gameByGuid.get(guid);
+        return g ? { ...g, icon: g.icon || this.getGameIcon(chatId, g.id) } : null;
       }
       const prev = this._latestPresenceByGuid.get(guid);
-      return (prev && prev.online && prev.game && prev.game.n) ? prev.game : null;
+      return (prev && prev.online && prev.game && prev.game.n)
+        ? { ...prev.game, icon: prev.game.icon || this.getGameIcon(chatId, prev.game.id) }
+        : null;
     }
 
     async refreshGameActivity(forcePublish = false) {
@@ -1793,14 +2176,26 @@
         return null;
       }
       const res = await NS.Api.nativeGameActivity().catch(() => null);
+      const gIcon = (res && typeof res.icon === "string" && res.icon.startsWith("data:image/")) ? res.icon : null;
       const next = (res && res.ok && res.active && res.name)
-        ? { id: String(res.id || "game"), name: String(res.name).slice(0, 48), exe: String(res.exe || "") }
+        ? { id: String(res.id || "game"), name: String(res.name).slice(0, 48), exe: String(res.exe || ""), icon: gIcon }
         : null;
-      const prevKey = this.currentGame ? `${this.currentGame.id}:${this.currentGame.name}` : "";
-      const nextKey = next ? `${next.id}:${next.name}` : "";
+      if (next && next.icon) {
+        this.gameIconsById.set(next.id, next.icon);
+      }
+      const prevKey = this.currentGame ? `${this.currentGame.id}:${this.currentGame.name}:${!!this.currentGame.icon}` : "";
+      const nextKey = next ? `${next.id}:${next.name}:${!!next.icon}` : "";
       this.currentGame = next;
+      const ch = this.voiceChannelId || this.activeChannelId;
+      if (next && next.icon && ch) {
+        const view = this.channelCache.get(ch);
+        const pubKey = `${ch}:${next.id}`;
+        if (next.icon.length <= 3600 && !(view && view.gameIcons && view.gameIcons.has(next.id)) && !this._publishedGameIcons.has(pubKey)) {
+          this._publishedGameIcons.add(pubKey);
+          this._sendProtocolMessage(ch, GICON_PREFIX + JSON.stringify({ v: 1, id: next.id, data: next.icon }), 60000).catch(() => {});
+        }
+      }
       if (prevKey !== nextKey || forcePublish) {
-        const ch = this.voiceChannelId || this.activeChannelId;
         if (ch) this.publishPresence(ch, !this.activeRoomId, false).catch(() => {});
         this.emit();
       }
@@ -1839,22 +2234,23 @@
       if (!view.isAdmin && view.adminGuid && view.adminGuid !== myGuid && !isModAllowed) {
         throw new Error("Недостаточно прав для смены аватарки");
       }
+      const protoChatId = this.getProtocolChatId(chatId);
       const payload = { v: 1, target: targetKey, data: dataUrl || null };
       const text = AVATAR_PREFIX + JSON.stringify(payload);
       const existing = view.avatarMsgs && view.avatarMsgs.get(targetKey);
       let res = null;
-      if (existing && existing.timestamp) {
+      if (existing && existing.timestamp && existing.chatId === protoChatId) {
         try {
-          res = await NS.Api.editSilentMessage(chatId, existing, text);
+          res = await NS.Api.editSilentMessage(protoChatId, existing, text);
         } catch {
-          res = await NS.Api.sendSilentMessage(chatId, text);
+          res = await NS.Api.sendSilentMessage(protoChatId, text);
         }
       } else {
-        res = await NS.Api.sendSilentMessage(chatId, text);
+        res = await NS.Api.sendSilentMessage(protoChatId, text);
       }
       if (res && res.timestamp) {
-        this._upsertFetchedMessages(chatId, [{
-          chatId,
+        this._upsertFetchedMessages(protoChatId, [{
+          chatId: protoChatId,
           messageId: res.messageId,
           timestamp: res.timestamp,
           editTimestamp: Math.floor(NS.Api.getServerNowMs() * 1000),
@@ -1871,8 +2267,8 @@
           }).catch(() => {});
         }
       }
-      const h = await NS.Api.fetchChatHistory(chatId, 40);
-      if (h && h.messages) this._upsertFetchedMessages(chatId, h.messages);
+      const h = await NS.Api.fetchChatHistory(protoChatId, 40);
+      if (h && h.messages) this._upsertFetchedMessages(protoChatId, h.messages);
       this.parseChannel(chatId);
       if (NS.UI && NS.UI.rescanChatDom) NS.UI.rescanChatDom();
       this.emit();
@@ -1912,12 +2308,13 @@
       const seq = Date.now() + Math.floor(Math.random() * 100);
       const sts = Math.round(NS.Api.getServerNowMs());
       const myGuid = NS.Api.getMyGuid();
+      const protoChatId = this.getProtocolChatId(chatId);
       const text = MOD_PREFIX + JSON.stringify({ v: 1, seq, ts: Date.now(), sts, target: targetGuid, action, value });
       this._fastRtcUntil = Date.now() + 8000;
-      const res = await NS.Api.sendSilentMessage(chatId, text);
+      const res = await this._sendProtocolMessage(chatId, text, 25000);
       if (res && res.timestamp) {
-        this._upsertFetchedMessages(chatId, [{
-          chatId,
+        this._upsertFetchedMessages(protoChatId, [{
+          chatId: protoChatId,
           messageId: res.messageId,
           timestamp: res.timestamp,
           version: res.version || 1,
@@ -1992,7 +2389,58 @@
       this._lastTipSentAt.set(targetGuid, Date.now());
       const seq = Date.now() + Math.floor(Math.random() * 100);
       const text = TIP_PREFIX + JSON.stringify({ v: 1, seq, ts: Date.now(), from: myGuid, to: targetGuid });
-      await this._sendEphemeralMessage(chatId, text);
+      await this._sendProtocolMessage(chatId, text, 10000);
+    }
+
+    async sendPoke(chatId, targetGuid, overrideText = null, overrideEmoji = null) {
+      const myGuid = NS.Api.getMyGuid();
+      if (!myGuid || !targetGuid || targetGuid === myGuid) return;
+      const lastAt = this._lastPokeSentAt.get(targetGuid) || 0;
+      if (Date.now() - lastAt < 2000) {
+        throw new Error("Подождите пару секунд перед следующей тычкой");
+      }
+      this._lastPokeSentAt.set(targetGuid, Date.now());
+      const seq = Date.now() + Math.floor(Math.random() * 100);
+      const pTxt = String(overrideText !== null ? overrideText : (this.pokePrefs.text || "")).trim().slice(0, 64);
+      const pEmo = String(overrideEmoji !== null ? overrideEmoji : (this.pokePrefs.emoji || "👉")).trim().slice(0, 8);
+      const text = POKE_PREFIX + JSON.stringify({ v: 1, seq, ts: Date.now(), from: myGuid, to: targetGuid, text: pTxt, emoji: pEmo });
+      await this._sendProtocolMessage(chatId, text, 10000);
+    }
+
+    updatePokePrefs(patch) {
+      this.pokePrefs = { ...this.pokePrefs, ...(patch || {}) };
+      try { localStorage.setItem("tc_poke_prefs_v1", JSON.stringify(this.pokePrefs)); } catch {}
+      this.emit();
+    }
+
+    async sendActivityMessage(chatId, payloadObj) {
+      if (!chatId || !payloadObj) return null;
+      const myGuid = NS.Api.getMyGuid();
+      const packet = { v: 1, from: myGuid, ts: Date.now(), ...payloadObj };
+      const text = ACT_PREFIX + JSON.stringify(packet);
+      const protoChatId = this.getProtocolChatId(chatId);
+      const res = await this._sendProtocolMessage(chatId, text, 15000);
+      if (res && res.timestamp) {
+        this._upsertFetchedMessages(protoChatId, [{
+          chatId: protoChatId,
+          messageId: res.messageId,
+          timestamp: res.timestamp,
+          version: res.version || 1,
+          from: { guid: myGuid },
+          type: "plain",
+          data: { text: { message_text: text } }
+        }]);
+      }
+      return res;
+    }
+
+    async setChannelActivities(chatId, activities) {
+      const clean = Array.isArray(activities)
+        ? Array.from(new Set(activities.map((x) => String(x || "").trim()).filter(Boolean)))
+        : [];
+      await this._commitState(chatId, (s) => {
+        s.activities = clean;
+      });
     }
 
     async setChannelAvatar(chatId, srcOrFile) {
@@ -2034,6 +2482,9 @@
         v: 1,
         creator: view.adminGuid || myGuid,
         admin: view.adminGuid || myGuid,
+        consoleChatId: view.consoleChatId || undefined,
+        consoleInviteHash: view.consoleInviteHash || undefined,
+        activities: Array.isArray(view.activities) ? view.activities.slice(0, 12) : [],
         icon: undefined,
         color: view.color || undefined,
         rooms: view.rooms.slice(0, MAX_ROOMS),
@@ -2053,20 +2504,60 @@
       if (Array.isArray(next.cmds)) next.cmds = next.cmds.slice(-8);
 
       const text = STATE_PREFIX + JSON.stringify(next);
+      const conId = next.consoleChatId || view.consoleChatId || this._consoleByMain.get(chatId) || null;
+      const protoTarget = conId && this.getProtocolChatId(chatId) === conId ? conId : chatId;
+
+      const upsertAndRefresh = async (targetCid, msgObj, needPin) => {
+        if (!msgObj || !msgObj.timestamp) return;
+        this._upsertFetchedMessages(targetCid, [{
+          chatId: targetCid,
+          messageId: msgObj.messageId,
+          timestamp: msgObj.timestamp,
+          version: msgObj.version || 1,
+          from: { guid: myGuid },
+          type: "plain",
+          data: { text: { message_text: text } }
+        }]);
+        if (needPin) await NS.Api.pinMessage(targetCid, msgObj.timestamp).catch(() => {});
+      };
+
+      if (protoTarget !== chatId) {
+        // Primary state lives in Shadow Console Chat
+        let conWritten = false;
+        if (view.consoleStateMsg && view.consoleStateMsg.timestamp) {
+          try {
+            const edited = await NS.Api.editSilentMessage(protoTarget, view.consoleStateMsg, text);
+            await upsertAndRefresh(protoTarget, edited, false);
+            conWritten = true;
+          } catch {}
+        }
+        if (!conWritten) {
+          const sent = await NS.Api.sendSilentMessage(protoTarget, text);
+          await upsertAndRefresh(protoTarget, sent, true);
+        }
+        // Keep main pinned state in sync via in-place edit only so legacy v1.0.7 users & new invitees stay synced without extra messages
+        if (view.mainStateMsg && view.mainStateMsg.timestamp) {
+          try {
+            const edMain = await NS.Api.editSilentMessage(chatId, view.mainStateMsg, text);
+            await upsertAndRefresh(chatId, edMain, false);
+          } catch {}
+        } else {
+          try {
+            const sentMain = await NS.Api.sendSilentMessage(chatId, text);
+            await upsertAndRefresh(chatId, sentMain, true);
+          } catch {}
+        }
+        const hCon = await NS.Api.fetchChatHistory(protoTarget, 40).catch(() => null);
+        if (hCon && hCon.messages) this._upsertFetchedMessages(protoTarget, hCon.messages);
+        this.parseChannel(chatId);
+        this.emit();
+        return;
+      }
+
       if (view.stateMsg && view.stateMsg.timestamp) {
         try {
           const edited = await NS.Api.editSilentMessage(chatId, view.stateMsg, text);
-          if (edited && edited.timestamp) {
-            this._upsertFetchedMessages(chatId, [{
-              chatId,
-              messageId: edited.messageId,
-              timestamp: edited.timestamp,
-              version: edited.version,
-              from: { guid: myGuid },
-              type: "plain",
-              data: { text: { message_text: text } }
-            }]);
-          }
+          await upsertAndRefresh(chatId, edited, false);
           const h = await NS.Api.fetchChatHistory(chatId, 40);
           if (h && h.messages) this._upsertFetchedMessages(chatId, h.messages);
           this.parseChannel(chatId);
@@ -2077,18 +2568,7 @@
         }
       }
       const sent = await NS.Api.sendSilentMessage(chatId, text);
-      if (sent && sent.timestamp) {
-        this._upsertFetchedMessages(chatId, [{
-          chatId,
-          messageId: sent.messageId,
-          timestamp: sent.timestamp,
-          version: sent.version || 1,
-          from: { guid: myGuid },
-          type: "plain",
-          data: { text: { message_text: text } }
-        }]);
-        await NS.Api.pinMessage(chatId, sent.timestamp);
-      }
+      await upsertAndRefresh(chatId, sent, true);
       const h2 = await NS.Api.fetchChatHistory(chatId, 40);
       if (h2 && h2.messages) this._upsertFetchedMessages(chatId, h2.messages);
       this.parseChannel(chatId);
@@ -2148,6 +2628,9 @@
       const descChanged = typeof description === "string" && view.chat && view.chat.description !== description;
       if (nameChanged || descChanged) {
         await NS.Api.setChatInfo(chatId, nameChanged ? name.trim() : undefined, descChanged ? description : undefined);
+        if (nameChanged && view.consoleChatId) {
+          NS.Api.setChatInfo(view.consoleChatId, `${name.trim()} console`, undefined).catch(() => {});
+        }
       }
       await this._commitState(chatId, (s) => {
         s.icon = undefined;
@@ -2194,11 +2677,14 @@
         }
       });
       this._fastRtcUntil = Date.now() + 8000;
-      await this._sendEphemeralMessage(chatId, CMD_PREFIX + JSON.stringify(cmdObj), 25000).catch(() => {});
+      await this._sendProtocolMessage(chatId, CMD_PREFIX + JSON.stringify(cmdObj), 25000).catch(() => {});
       // Kick uses client-side voluntary exit so the user can rejoin later without hitting Yandex 403 blacklist
       if (type === "ban") {
         try {
           await NS.Api.kickMemberFromChat(chatId, targetGuid);
+          if (view.consoleChatId) {
+            NS.Api.kickMemberFromChat(view.consoleChatId, targetGuid).catch(() => {});
+          }
           const users = await NS.Api.fetchChatMembers(chatId);
           if (Array.isArray(users) && users.length > 0) {
             this.membersByChat.set(chatId, users.map((u) => u && u.guid).filter(Boolean));
@@ -2428,19 +2914,23 @@
       const text = PRES_PREFIX + JSON.stringify(payload);
       const myGuid = NS.Api.getMyGuid();
 
-      // Always reuse & edit existing presence message so chat history never accumulates status spam
-      let canEdit = !!(view.myPresMsg && view.myPresMsg.timestamp);
+      const protoChatId = this.getProtocolChatId(chatId);
+      // Always reuse & edit existing presence message in the target protocol chat
+      let canEdit = !!(view.myPresMsg && view.myPresMsg.timestamp && (protoChatId === chatId || view.myPresMsg.chatId === protoChatId));
 
       try {
         let res = null;
         if (canEdit) {
-          res = await NS.Api.editSilentMessage(chatId, view.myPresMsg, text);
+          res = await NS.Api.editSilentMessage(protoChatId, view.myPresMsg, text);
         } else {
-          res = await NS.Api.sendSilentMessage(chatId, text);
+          res = await NS.Api.sendSilentMessage(protoChatId, text);
+          if (protoChatId !== chatId && view.myMainPresMsg && view.myMainPresMsg.timestamp) {
+            NS.Api.deleteSilentMessage(chatId, view.myMainPresMsg).catch(() => {});
+          }
         }
         if (res && res.timestamp) {
-          this._upsertFetchedMessages(chatId, [{
-            chatId,
+          this._upsertFetchedMessages(protoChatId, [{
+            chatId: protoChatId,
             messageId: res.messageId,
             timestamp: res.timestamp,
             editTimestamp: Math.floor(NS.Api.getServerNowMs() * 1000),
@@ -2453,10 +2943,10 @@
         }
       } catch {
         try {
-          const res2 = await NS.Api.sendSilentMessage(chatId, text);
+          const res2 = await NS.Api.sendSilentMessage(protoChatId, text);
           if (res2 && res2.timestamp) {
-            this._upsertFetchedMessages(chatId, [{
-              chatId,
+            this._upsertFetchedMessages(protoChatId, [{
+              chatId: protoChatId,
               messageId: res2.messageId,
               timestamp: res2.timestamp,
               editTimestamp: Math.floor(NS.Api.getServerNowMs() * 1000),
@@ -2604,6 +3094,7 @@
     }
 
     _shouldMuteNativeForVoiceFx(peerGuids = null) {
+      if (this.activeWhisperGuid) return true;
       if (!this.isVoiceFxTransmitting()) return false;
       let peers = peerGuids;
       if (!Array.isArray(peers)) {
@@ -2768,10 +3259,13 @@
         }
       }
       this._syncPeerVolumeBoost(chatId, occs);
-      if (this._shouldMuteNativeForVoiceFx(peerGuids)) {
+      if (this.activeWhisperGuid || this._shouldMuteNativeForVoiceFx(peerGuids)) {
         this._applyNativeMicMuted(true).catch(() => {});
       }
       NS.VoiceFx.syncRoomState(chatId, this.activeRoomId, peerGuids, canTx).catch(() => {});
+      if (typeof NS.VoiceFx.syncWhisperPeers === "function") {
+        NS.VoiceFx.syncWhisperPeers(chatId, this.activeRoomId, Object.keys(this.whispers || {}), peerGuids);
+      }
     }
 
     async setMicVolume(percent) {
@@ -2991,6 +3485,8 @@
 
     async leaveRoom() {
       const prevCh = this.voiceChannelId || this.activeChannelId;
+      this.activeWhisperGuid = null;
+      this.incomingWhispers.clear();
       this.stopMicVad();
       NS.Api.nativeStreamPreview({ enabled: false });
       if (NS.VoiceFx) NS.VoiceFx.stopAll();

@@ -6,7 +6,7 @@
   const DEFAULT_PREFS = {
     streamMode: "hd",      // hd | interactive | telemost
     sourceId: "",          // last chosen monitor/window
-    preset: "qhd60",       // hd60 | fhd60 | qhd60 | native60
+    preset: "fhd60",       // hd60 | fhd60 | qhd60 | native60
     fps: 60,               // 30 | 60
     bitrate: 15000,        // kbps (4000..35000)
     codec: "H264",         // auto | H264 | VP9 | AV1 (DXGI / VDO)
@@ -200,6 +200,7 @@
       this.videoCodec = "";
       this.needKeyframe = true;
       this._droppedDeltaStreak = 0;
+      this._forceSwDecoder = false;
       this.curW = 0;
       this.curH = 0;
       this.videoGen = null;
@@ -383,12 +384,18 @@
       } catch {}
     }
 
-    _connectBinaryWs(port) {
-      if (!port || port <= 0) return;
+    _connectBinaryWs(port, attempt = 0) {
+      if (!port || port <= 0 || !this.streaming) return;
       try {
         if (this._binWs) { try { this._binWs.close(); } catch {} this._binWs = null; }
         const ws = new WebSocket(`ws://127.0.0.1:${port}`);
         ws.binaryType = "arraybuffer";
+        let opened = false;
+        ws.onopen = () => {
+          opened = true;
+          this.needKeyframe = true;
+          NS.Api.nativeHdKeyframe();
+        };
         ws.onmessage = (ev) => {
           if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 14) return;
           const dv = new DataView(ev.data);
@@ -407,6 +414,9 @@
         ws.onerror = () => {};
         ws.onclose = () => {
           if (this._binWs === ws) this._binWs = null;
+          if (!opened && this.streaming && attempt < 6) {
+            setTimeout(() => this._connectBinaryWs(port, attempt + 1), 250);
+          }
         };
         this._binWs = ws;
       } catch {}
@@ -441,6 +451,11 @@
         },
         error: (e) => {
           console.warn("[TeleCord HdRtc] VideoDecoder error:", e);
+          if (!this._forceSwDecoder) {
+            this._forceSwDecoder = true;
+            try { if (this.videoDecoder && this.videoDecoder.state !== "closed") this.videoDecoder.close(); } catch {}
+            this.videoDecoder = null;
+          }
           this.needKeyframe = true;
           NS.Api.nativeHdKeyframe();
         }
@@ -448,7 +463,7 @@
       const cfg = {
         codec: codec || "avc1.4d401f",
         optimizeForLatency: true,
-        hardwareAcceleration: "prefer-hardware"
+        hardwareAcceleration: this._forceSwDecoder ? "prefer-software" : "no-preference"
       };
       if (description) cfg.description = description;
       this.videoDecoder.configure(cfg);
@@ -502,6 +517,7 @@
       this.chatId = chatId;
       this.streaming = true;
       this.needKeyframe = true;
+      this._forceSwDecoder = false;
       this.decodedFrames = 0;
       this.decodedAudioChunks = 0;
       this.curW = 0;
@@ -529,9 +545,17 @@
         showCursor: merged.showCursor !== false
       });
 
-      if (!res || !res.ok) {
+      if (!res || !res.ok || res.encoderOk === false) {
+        const errCode = (res && res.error) ? ` (${res.error})` : "";
         await this.stopAll();
-        throw new Error("Не удалось запустить нативный захват экрана");
+        throw new Error("Не удалось запустить нативный захват экрана" + errCode);
+      }
+      if (res.width > 0 && res.height > 0) {
+        this.streamInfo.w = res.width;
+        this.streamInfo.h = res.height;
+      }
+      if (res.fps > 0) {
+        this.streamInfo.fps = res.fps;
       }
       if (isInt && intMeta) {
         await NS.Api.nativeInteractiveState({
@@ -591,7 +615,7 @@
     async startVdoStream(chatId, myGuid, opts = {}) {
       await this.stopAll();
       const { pr, w, h, fps, vb, codec, hint, audio, meshcast } = this._normalizeVdoOpts(opts);
-      this.updatePrefs({ ...(opts || {}), streamMode: "vdo", vdoCodec: codec, bitrate: vb, meshcast });
+      this.updatePrefs({ ...(opts || {}), streamMode: "hd", vdoCodec: codec, bitrate: vb, meshcast });
       const streamId = "km" + Math.random().toString(36).slice(2, 10);
       const pushUrl = this.buildVdoPushUrl(streamId, { w, h, fps, bitrate: vb, vdoCodec: codec, contentHint: hint, audio, meshcast });
       const viewUrl = this.buildVdoViewUrl(streamId, { bitrate: vb, vdoCodec: codec, audio, meshcast });

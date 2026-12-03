@@ -745,88 +745,104 @@ public:
         }
 
         for (UINT32 i = 0; i < actCount; ++i) {
-            if (!mft_) {
-                acts[i]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&mft_));
+            IMFTransform* cand = nullptr;
+            if (SUCCEEDED(acts[i]->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&cand))) && cand) {
+                ICodecAPI* api = nullptr;
+                if (SUCCEEDED(cand->QueryInterface(__uuidof(ICodecAPI), reinterpret_cast<void**>(&api))) && api) {
+                    VARIANT vTrue{};
+                    vTrue.vt = VT_BOOL;
+                    vTrue.boolVal = VARIANT_TRUE;
+                    api->SetValue(&CODECAPI_AVLowLatencyMode, &vTrue);
+
+                    VARIANT vRc{};
+                    vRc.vt = VT_UI4;
+                    vRc.ulVal = eAVEncCommonRateControlMode_CBR;
+                    api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &vRc);
+
+                    VARIANT vBr{};
+                    vBr.vt = VT_UI4;
+                    vBr.ulVal = static_cast<ULONG>(std::clamp(bitrateBps, 2000000, 45000000));
+                    api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &vBr);
+
+                    VARIANT vMaxBr{};
+                    vMaxBr.vt = VT_UI4;
+                    vMaxBr.ulVal = static_cast<ULONG>(std::clamp(static_cast<int>(bitrateBps * 1.25), 2500000, 50000000));
+                    api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &vMaxBr);
+
+                    VARIANT vQual{};
+                    vQual.vt = VT_UI4;
+                    vQual.ulVal = 85;
+                    api->SetValue(&CODECAPI_AVEncCommonQuality, &vQual);
+
+                    VARIANT vBFrames{};
+                    vBFrames.vt = VT_UI4;
+                    vBFrames.ulVal = 0;
+                    api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &vBFrames);
+
+                    VARIANT vQvS{};
+                    vQvS.vt = VT_UI4;
+                    vQvS.ulVal = 80;
+                    api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &vQvS);
+
+                    VARIANT vGop{};
+                    vGop.vt = VT_UI4;
+                    vGop.ulVal = static_cast<ULONG>((std::max)(30, fps * 2));
+                    api->SetValue(&CODECAPI_AVEncMPVGOPSize, &vGop);
+                }
+
+                UINT32 h264Level = (w > 1920 || h > 1080 || (static_cast<int64_t>(w) * h * fps > 1920LL * 1080 * 30))
+                    ? eAVEncH264VLevel5_1
+                    : eAVEncH264VLevel4_2;
+                const UINT32 profiles[] = { eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH264VProfile_Base };
+                bool outOk = false;
+                for (UINT32 prof : profiles) {
+                    IMFMediaType* outType = nullptr;
+                    if (FAILED(MFCreateMediaType(&outType)) || !outType) continue;
+                    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+                    outType->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::clamp(bitrateBps, 2000000, 45000000)));
+                    MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
+                    MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+                    outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                    outType->SetUINT32(MF_MT_MPEG2_PROFILE, prof);
+                    outType->SetUINT32(MF_MT_MPEG2_LEVEL, h264Level);
+                    HRESULT hrOut = cand->SetOutputType(0, outType, 0);
+                    outType->Release();
+                    if (SUCCEEDED(hrOut)) {
+                        outOk = true;
+                        break;
+                    }
+                }
+
+                bool inOk = false;
+                if (outOk) {
+                    IMFMediaType* inType = nullptr;
+                    if (SUCCEEDED(MFCreateMediaType(&inType)) && inType) {
+                        inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                        MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
+                        MFSetAttributeRatio(inType, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+                        inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                        inOk = SUCCEEDED(cand->SetInputType(0, inType, 0));
+                        inType->Release();
+                    }
+                }
+
+                if (outOk && inOk) {
+                    mft_ = cand;
+                    codecApi_ = api;
+                    break;
+                }
+                if (api) api->Release();
+                cand->Release();
             }
-            acts[i]->Release();
         }
+        for (UINT32 i = 0; i < actCount; ++i) acts[i]->Release();
         CoTaskMemFree(acts);
         if (!mft_) {
             release();
             return false;
         }
-
-        ICodecAPI* api = nullptr;
-        if (SUCCEEDED(mft_->QueryInterface(__uuidof(ICodecAPI), reinterpret_cast<void**>(&api))) && api) {
-            VARIANT vTrue{};
-            vTrue.vt = VT_BOOL;
-            vTrue.boolVal = VARIANT_TRUE;
-            api->SetValue(&CODECAPI_AVLowLatencyMode, &vTrue);
-
-            VARIANT vRc{};
-            vRc.vt = VT_UI4;
-            vRc.ulVal = eAVEncCommonRateControlMode_CBR;
-            api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &vRc);
-
-            VARIANT vBr{};
-            vBr.vt = VT_UI4;
-            vBr.ulVal = static_cast<ULONG>(std::clamp(bitrateBps, 2000000, 45000000));
-            api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &vBr);
-
-            VARIANT vMaxBr{};
-            vMaxBr.vt = VT_UI4;
-            vMaxBr.ulVal = static_cast<ULONG>(std::clamp(static_cast<int>(bitrateBps * 1.25), 2500000, 50000000));
-            api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &vMaxBr);
-
-            VARIANT vQual{};
-            vQual.vt = VT_UI4;
-            vQual.ulVal = 85;
-            api->SetValue(&CODECAPI_AVEncCommonQuality, &vQual);
-
-            VARIANT vBFrames{};
-            vBFrames.vt = VT_UI4;
-            vBFrames.ulVal = 0;
-            api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &vBFrames);
-
-            VARIANT vQvS{};
-            vQvS.vt = VT_UI4;
-            vQvS.ulVal = 80;
-            api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &vQvS);
-
-            VARIANT vGop{};
-            vGop.vt = VT_UI4;
-            vGop.ulVal = static_cast<ULONG>((std::max)(30, fps * 2));
-            api->SetValue(&CODECAPI_AVEncMPVGOPSize, &vGop);
-            codecApi_ = api;
-        }
-
-        IMFMediaType* outType = nullptr;
-        if (FAILED(MFCreateMediaType(&outType)) || !outType) { release(); return false; }
-        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        outType->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::clamp(bitrateBps, 2000000, 45000000)));
-        MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
-        MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
-        outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-        hr = mft_->SetOutputType(0, outType, 0);
-        if (FAILED(hr)) {
-            outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
-            hr = mft_->SetOutputType(0, outType, 0);
-        }
-        outType->Release();
-        if (FAILED(hr)) { release(); return false; }
-
-        IMFMediaType* inType = nullptr;
-        if (FAILED(MFCreateMediaType(&inType)) || !inType) { release(); return false; }
-        inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
-        MFSetAttributeRatio(inType, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
-        inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        hr = mft_->SetInputType(0, inType, 0);
-        inType->Release();
-        if (FAILED(hr)) { release(); return false; }
 
         mft_->GetOutputStreamInfo(0, &outStreamInfo_);
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -1242,9 +1258,6 @@ void HdStreamManager::stopBinaryWsServer() {
 
 std::string HdStreamManager::startCapture(const HdCaptureConfig& cfg, int cdpPort, const std::string& wsUrl) {
     stopCapture();
-    if (cdpPort <= 0 || wsUrl.empty()) {
-        return R"({"ok":false,"error":"cdp_not_ready"})";
-    }
 
     int wsPort = 0;
     {
@@ -1270,16 +1283,22 @@ std::string HdStreamManager::startCapture(const HdCaptureConfig& cfg, int cdpPor
         }
     }
 
+    if (wsPort == 0 && (cdpPort <= 0 || wsUrl.empty())) {
+        return R"({"ok":false,"active":false,"encoderOk":false,"error":"cdp_not_ready"})";
+    }
+
     {
         std::lock_guard<std::mutex> lk(cfgMtx_);
         activeCfg_ = cfg;
         actualW_ = 0;
         actualH_ = 0;
         captureMode_.clear();
+        lastError_.clear();
     }
     framesSent_.store(0);
     audioChunksSent_.store(0);
     encoderOk_.store(false);
+    initFinished_.store(false);
     keyframeRequested_.store(true);
     capturing_.store(true);
 
@@ -1290,7 +1309,48 @@ std::string HdStreamManager::startCapture(const HdCaptureConfig& cfg, int cdpPor
     if (cfg.audio) {
         audioThread_ = std::thread(&HdStreamManager::audioCaptureLoop, this);
     }
-    return std::string("{\"ok\":true,\"active\":true,\"wsPort\":") + std::to_string(wsPort) + "}";
+
+    for (int i = 0; i < 60 && !initFinished_.load(); ++i) {
+        Sleep(20);
+    }
+
+    if (initFinished_.load() && (!encoderOk_.load() || !capturing_.load())) {
+        std::string errMsg;
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            errMsg = lastError_.empty() ? "encoder_init_failed" : lastError_;
+        }
+        stopCapture();
+        return std::string("{\"ok\":false,\"active\":false,\"encoderOk\":false,\"error\":") + jsonEscape(errMsg) + "}";
+    }
+
+    int wOut = 0, hOut = 0, fpsOut = cfg.fps;
+    {
+        std::lock_guard<std::mutex> lk(cfgMtx_);
+        wOut = actualW_;
+        hOut = actualH_;
+        fpsOut = activeCfg_.fps;
+    }
+    return std::string("{\"ok\":true,\"active\":true,\"encoderOk\":") + (encoderOk_.load() ? "true" : "false") +
+           ",\"wsPort\":" + std::to_string(wsPort) +
+           ",\"width\":" + std::to_string(wOut) +
+           ",\"height\":" + std::to_string(hOut) +
+           ",\"fps\":" + std::to_string(fpsOut) + "}";
+}
+
+bool HdStreamManager::testEncoderInit(int w, int h, int fps, int bitrateBps) {
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    MfH264Encoder enc;
+    bool ok = false;
+    if (enc.init(w, h, fps, bitrateBps)) {
+        std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2, 16);
+        std::vector<uint8_t> au;
+        bool isKey = false;
+        ok = enc.encodeFrame(nv12.data(), nv12.size(), 0, true, au, isKey) && !au.empty();
+        enc.release();
+    }
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+    return ok;
 }
 
 std::string HdStreamManager::stopCapture() {
@@ -1305,6 +1365,7 @@ std::string HdStreamManager::stopCapture() {
     if (audioThread_.joinable()) audioThread_.join();
     if (videoThread_.joinable()) videoThread_.join();
     encoderOk_.store(false);
+    initFinished_.store(false);
     return R"({"ok":true,"active":false})";
 }
 
@@ -1318,6 +1379,7 @@ std::string HdStreamManager::getStatusJson() {
            ",\"encoderOk\":" + (encoderOk_.load() ? "true" : "false") +
            ",\"sourceId\":" + jsonEscape(activeCfg_.sourceId) +
            ",\"captureMode\":" + jsonEscape(captureMode_) +
+           ",\"lastError\":" + jsonEscape(lastError_) +
            ",\"width\":" + std::to_string(actualW_) +
            ",\"height\":" + std::to_string(actualH_) +
            ",\"fps\":" + std::to_string(activeCfg_.fps) +
@@ -1328,48 +1390,56 @@ std::string HdStreamManager::getStatusJson() {
 void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::string wsUrl) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    size_t pathPos = wsUrl.find("/devtools/");
-    if (pathPos == std::string::npos) {
-        capturing_.store(false);
-        CoUninitialize();
-        return;
-    }
-    std::wstring wPath = utf8ToWide(wsUrl.substr(pathPos));
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    HINTERNET hConn = hSess ? WinHttpConnect(hSess, L"127.0.0.1", static_cast<INTERNET_PORT>(cdpPort), 0) : nullptr;
-    HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", wPath.c_str(), nullptr, nullptr, nullptr, 0) : nullptr;
+    HINTERNET hSess = nullptr;
+    HINTERNET hConn = nullptr;
     HINTERNET hWs = nullptr;
-    if (hReq &&
-        WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
-        WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
-        WinHttpReceiveResponse(hReq, nullptr)) {
-        hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+    size_t pathPos = wsUrl.find("/devtools/");
+    if (cdpPort > 0 && pathPos != std::string::npos) {
+        std::wstring wPath = utf8ToWide(wsUrl.substr(pathPos));
+        hSess = WinHttpOpen(L"Kimerra/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+        hConn = hSess ? WinHttpConnect(hSess, L"127.0.0.1", static_cast<INTERNET_PORT>(cdpPort), 0) : nullptr;
+        HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", wPath.c_str(), nullptr, nullptr, nullptr, 0) : nullptr;
+        if (hReq &&
+            WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
+            WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
+            WinHttpReceiveResponse(hReq, nullptr)) {
+            hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+        }
+        if (hReq) WinHttpCloseHandle(hReq);
+        if (!hWs) {
+            if (hConn) { WinHttpCloseHandle(hConn); hConn = nullptr; }
+            if (hSess) { WinHttpCloseHandle(hSess); hSess = nullptr; }
+        }
     }
-    if (hReq) WinHttpCloseHandle(hReq);
-    if (!hWs) {
-        if (hConn) WinHttpCloseHandle(hConn);
-        if (hSess) WinHttpCloseHandle(hSess);
+
+    if (!hWs && binWsPort_.load() <= 0) {
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            lastError_ = "no_transport";
+        }
+        initFinished_.store(true);
         capturing_.store(false);
         CoUninitialize();
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(wsMtx_);
-        wsSess_ = hSess;
-        wsConn_ = hConn;
-        wsHandle_ = hWs;
-    }
-
-    wsDrainThread_ = std::thread([this, hWs]() {
-        char buf[4096];
-        while (capturing_.load()) {
-            DWORD read = 0;
-            WINHTTP_WEB_SOCKET_BUFFER_TYPE btype{};
-            DWORD err = WinHttpWebSocketReceive(hWs, buf, sizeof(buf), &read, &btype);
-            if (err != ERROR_SUCCESS || btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+    if (hWs) {
+        {
+            std::lock_guard<std::mutex> lk(wsMtx_);
+            wsSess_ = hSess;
+            wsConn_ = hConn;
+            wsHandle_ = hWs;
         }
-    });
+        wsDrainThread_ = std::thread([this, hWs]() {
+            char buf[4096];
+            while (capturing_.load()) {
+                DWORD read = 0;
+                WINHTTP_WEB_SOCKET_BUFFER_TYPE btype{};
+                DWORD err = WinHttpWebSocketReceive(hWs, buf, sizeof(buf), &read, &btype);
+                if (err != ERROR_SUCCESS || btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+            }
+        });
+    }
 
     // Resolve monitor or window target
     bool isWin = (cfg.sourceId.rfind("win:", 0) == 0);
@@ -1420,22 +1490,52 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
     int fps = std::clamp(cfg.fps, 15, 60);
     int outW = 0, outH = 0;
     computeOutputDims(srcW, srcH, cfg.width, cfg.height, outW, outH);
+
+    MfH264Encoder enc;
+    int mfBitrate = std::clamp(cfg.bitrateKbps, 2000, 35000) * 1000;
+    bool encReady = enc.init(outW, outH, fps, mfBitrate);
+    if (!encReady && (outW > 1920 || outH > 1080)) {
+        computeOutputDims(srcW, srcH, 1920, 1080, outW, outH);
+        encReady = enc.init(outW, outH, fps, mfBitrate);
+    }
+    if (!encReady) {
+        fps = 30;
+        computeOutputDims(srcW, srcH, 1920, 1080, outW, outH);
+        encReady = enc.init(outW, outH, fps, mfBitrate);
+    }
+    if (!encReady) {
+        fps = 30;
+        computeOutputDims(srcW, srcH, 1280, 720, outW, outH);
+        encReady = enc.init(outW, outH, fps, std::min(mfBitrate, 10000000));
+    }
+    if (!encReady) {
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            lastError_ = "h264_encoder_init_failed";
+        }
+        initFinished_.store(true);
+        dxgi.release();
+        capturing_.store(false);
+        {
+            std::lock_guard<std::mutex> lk(wsMtx_);
+            if (wsHandle_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsHandle_)); wsHandle_ = nullptr; }
+            if (wsConn_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsConn_)); wsConn_ = nullptr; }
+            if (wsSess_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsSess_)); wsSess_ = nullptr; }
+        }
+        if (wsDrainThread_.joinable()) wsDrainThread_.join();
+        CoUninitialize();
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(cfgMtx_);
         actualW_ = outW;
         actualH_ = outH;
+        activeCfg_.fps = fps;
         captureMode_ = isWin ? "PrintWindow" : (useDxgi ? "DXGI" : "BitBlt");
-    }
-
-    MfH264Encoder enc;
-    int mfBitrate = std::clamp(cfg.bitrateKbps, 2000, 35000) * 1000;
-    if (!enc.init(outW, outH, fps, mfBitrate)) {
-        dxgi.release();
-        capturing_.store(false);
-        CoUninitialize();
-        return;
+        lastError_.clear();
     }
     encoderOk_.store(true);
+    initFinished_.store(true);
 
     // GDI scratch buffer for BitBlt / PrintWindow fallback or window capture
     HDC scrDc = GetDC(nullptr);

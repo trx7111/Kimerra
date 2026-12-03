@@ -139,15 +139,26 @@
     rl: { g: "⚽", c: "#3b82f6" }
   };
 
+  function gameMonogram(name) {
+    const words = String(name || "").replace(/[^A-Za-zА-Яа-я0-9\s]/g, " ").trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+    return String(words[0] || "GM").slice(0, 2).toUpperCase();
+  }
+
   function gameBadgeHtml(game, compact = true) {
     if (!game || (!game.n && !game.name)) return "";
     const gName = game.n || game.name;
     const gId = String(game.id || "game").toLowerCase();
-    const meta = GAME_ICON_META[gId] || { g: "🎮", c: "#60a5fa" };
+    const meta = GAME_ICON_META[gId] || { g: null, c: "#60a5fa" };
+    const iconHtml = (game.icon && typeof game.icon === "string" && game.icon.startsWith("data:image/"))
+      ? `<img class="tc-game-icon-img" src="${esc(game.icon)}" alt="${esc(gName)}"/>`
+      : (meta.g
+          ? `<span class="tc-game-glyph">${meta.g}</span>`
+          : `<span class="tc-game-monogram" style="background:${meta.c}">${esc(gameMonogram(gName))}</span>`);
     if (compact) {
-      return `<span class="tc-game-badge" style="--tc-game-clr:${meta.c}" title="Играет в ${esc(gName)}"><span class="tc-game-glyph">${meta.g}</span></span>`;
+      return `<span class="tc-game-badge" data-tc-no-i18n="1" style="--tc-game-clr:${meta.c}" title="${esc((NS.I18n && NS.I18n.lang === "en" ? "Playing " : "Играет в ") + gName)}">${iconHtml}</span>`;
     }
-    return `<span class="tc-game-badge tc-game-badge-full" style="--tc-game-clr:${meta.c}" title="Играет в ${esc(gName)}"><span class="tc-game-glyph">${meta.g}</span><span>${esc(gName)}</span></span>`;
+    return `<span class="tc-game-badge tc-game-badge-full" data-tc-no-i18n="1" style="--tc-game-clr:${meta.c}" title="${esc((NS.I18n && NS.I18n.lang === "en" ? "Playing " : "Играет в ") + gName)}">${iconHtml}<span>${esc(gName)}</span></span>`;
   }
 
   function statusLabel(st) {
@@ -201,6 +212,7 @@
       this._micLevelUnsub = null;
       this.hdEnhancerOpen = false;
       this.hdVolOpen = false;
+      this.activeActivityByChannel = {};
       this.els = {};
       this._dockTimer = null;
       this._dockRaf = null;
@@ -408,13 +420,21 @@
       toasts.id = "tc-toast-stack";
       document.body.appendChild(toasts);
 
+      const pokeFlash = document.createElement("div");
+      pokeFlash.id = "tc-poke-flash";
+      document.body.appendChild(pokeFlash);
+
+      const whisperHud = document.createElement("div");
+      whisperHud.id = "tc-whisper-hud";
+      document.body.appendChild(whisperHud);
+
       const fab = document.createElement("button");
       fab.id = "tc-classic-fab";
       fab.innerHTML = `${ICONS.kimerraLogo(18)} <span>Вернуться в Kimerra</span>`;
       fab.onclick = () => this.setClassicMode(false);
       document.body.appendChild(fab);
 
-      this.els = { layout, rail, sidebar, sidebarResizer, stage, resizer, updBanner, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, toasts, fab };
+      this.els = { layout, rail, sidebar, sidebarResizer, stage, resizer, updBanner, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, toasts, pokeFlash, whisperHud, fab };
       this.installSidebarResizer(sidebarResizer);
       this.installChatResizer(resizer);
 
@@ -711,7 +731,7 @@
       if (!this.els.toasts) return;
       const el = document.createElement("div");
       el.className = `tc-toast ${kind}`;
-      el.textContent = text;
+      el.textContent = (NS.I18n && NS.I18n.lang === "en") ? NS.I18n.t(text) : text;
       this.els.toasts.appendChild(el);
       setTimeout(() => {
         el.style.opacity = "0";
@@ -925,12 +945,13 @@
       const hdActiveInStage =
         !!NS.Sync.watchingHdStream ||
         (NS.Sync.selfStreamMode === "hd" && NS.Sync.showSelfHdInStage);
+      const actActiveInStage = !!(!NS.Sync.homeMode && NS.Sync.activeChannelId && this.getActiveActivityTab(NS.Sync.activeChannelId));
 
       const dockLeft = Math.floor(r.left * dpr);
       const dockTop = Math.floor(r.top * dpr);
       const dockW = Math.ceil(r.right * dpr) - dockLeft;
       const dockH = Math.ceil(r.bottom * dpr) - dockTop;
-      const callOccluded = occluded || hdActiveInStage;
+      const callOccluded = occluded || hdActiveInStage || actActiveInStage;
       const payload = {
         enabled: true,
         occluded: callOccluded,
@@ -1129,6 +1150,72 @@
       });
     }
 
+    showPokeFlash({ fromGuid = "", senderName = "", text = "", emoji = "👉" } = {}) {
+      const el = this.els.pokeFlash || document.getElementById("tc-poke-flash");
+      if (!el) return;
+      const prefs = (NS.Sync && NS.Sync.pokePrefs) || {};
+      const pos = prefs.position || "center";
+      const sz = prefs.size || "md";
+      if (this._pokeTimer) {
+        clearTimeout(this._pokeTimer);
+        this._pokeTimer = null;
+      }
+      el.className = `show pos-${pos} sz-${sz}`;
+      const cleanEmo = String(emoji || "👉").trim() || "👉";
+      const cleanTxt = String(text || "").trim();
+      const isEn = NS.I18n && NS.I18n.lang === "en";
+      const subTxt = senderName ? `${senderName} ${isEn ? "poked you" : "тыкнул(а) вас"}` : (isEn ? "Poke" : "Тычка");
+      el.innerHTML = `
+        <div class="tc-poke-card">
+          <div class="tc-poke-emo">${esc(cleanEmo)}</div>
+          ${cleanTxt ? `<div class="tc-poke-txt" data-tc-no-i18n="1">${esc(cleanTxt)}</div>` : ""}
+          <div class="tc-poke-from" data-tc-no-i18n="1">${esc(subTxt)}</div>
+        </div>
+      `;
+      this._pokeTimer = setTimeout(() => {
+        el.classList.remove("show");
+        this._pokeTimer = null;
+      }, 1200);
+    }
+
+    updateWhisperHud() {
+      const el = this.els.whisperHud || document.getElementById("tc-whisper-hud");
+      if (!el || !NS.Sync) return;
+      const chId = NS.Sync.voiceChannelId || NS.Sync.activeChannelId;
+      const outG = NS.Sync.activeWhisperGuid;
+      const inArr = Array.from(NS.Sync.incomingWhispers || []);
+      if (!outG && inArr.length === 0) {
+        el.classList.remove("show");
+        el.innerHTML = "";
+        return;
+      }
+      const isEn = NS.I18n && NS.I18n.lang === "en";
+      const parts = [];
+      if (outG) {
+        const nm = NS.Sync.getDisplayName(chId, outG);
+        parts.push(`<span class="tc-wh-pill out">🎙 Whisper → ${esc(nm)}</span>`);
+      }
+      for (const ig of inArr) {
+        const nm = NS.Sync.getDisplayName(chId, ig);
+        parts.push(`<span class="tc-wh-pill in">🎧 ${esc(nm)} ${isEn ? "whispers to you" : "шепчет вам"}</span>`);
+      }
+      el.innerHTML = parts.join("");
+      el.classList.add("show");
+    }
+
+    onLanguageChanged() {
+      this.render();
+      if (this.settingsOpen) this.renderSettings();
+      if (this.ctxOpen) this.closeContextMenu();
+      const chId = NS.Sync && NS.Sync.activeChannelId;
+      const curTab = chId ? this.getActiveActivityTab(chId) : null;
+      const host = document.getElementById("tc-activity-host");
+      if (host && curTab && NS.Activities) {
+        NS.Activities.mountTab(host, chId, curTab);
+        NS.I18n && NS.I18n.lang === "en" && NS.I18n.translateSubtree(host);
+      }
+    }
+
     // ---------- Render Root ----------
     render() {
       if (!this.els.rail) return;
@@ -1136,6 +1223,12 @@
       this.renderGuildRail();
       this.renderSidebar();
       this.renderStage();
+      this.updateWhisperHud();
+      if (NS.I18n && NS.I18n.lang === "en") {
+        NS.I18n.translateSubtree(this.els.rail);
+        NS.I18n.translateSubtree(this.els.sidebar);
+        NS.I18n.translateSubtree(this.els.stage);
+      }
       this.scheduleDockSync();
     }
 
@@ -1437,13 +1530,16 @@
                 const isOccAdmin = occ.guid === view.adminGuid;
                 const isSpeak = !!occ.speaking && !occ.muted && !occ.deafened && !occ.serverMuted;
                 const avUrl = NS.Sync.getMemberAvatarUrl(chId, occ.guid);
+                const wBind = occ.guid !== myGuid ? NS.Sync.getWhisperBinding(occ.guid) : null;
+                const wActive = NS.Sync.activeWhisperGuid === occ.guid;
                 bodyHtml += `
                   <div class="tc-voice-user" data-tc-ctx="member" data-tc-popout="1" data-guid="${esc(occ.guid)}" data-room-id="${esc(room.id)}">
                     <div class="tc-voice-user-left">
                       <div class="tc-avatar-sm ${isSpeak ? "speaking" : ""}" data-tc-speak-guid="${esc(occ.guid)}" style="background:linear-gradient(135deg,${hashColor(occ.guid)[0]},${hashColor(occ.guid)[1]})">
                         ${avUrl ? `<img src="${esc(avUrl)}" alt="" onerror="this.parentNode.textContent='${esc(initials(dName))}'"/>` : esc(initials(dName))}
                       </div>
-                      <span class="tc-voice-user-name">${esc(dName)}</span>
+                      ${wBind ? `<span class="tc-whisper-badge ${wActive ? "active" : ""}" data-tc-no-i18n="1" title="${esc("Whisper: " + (wBind.label || ""))}">W</span>` : ""}
+                      <span class="tc-voice-user-name" data-tc-no-i18n="1">${esc(dName)}</span>
                       ${gameBadgeHtml(occ.game || NS.Sync.getMemberGame(chId, occ.guid), true)}
                       ${isOccAdmin ? `<span class="tc-admin-crown" title="Админ">${ICONS.crown(11)}</span>` : ""}
                     </div>
@@ -1488,7 +1584,9 @@
               const isLocMuted = guid !== myGuid && NS.Sync.isUserLocallyMuted(guid);
               const avUrl = NS.Sync.getMemberAvatarUrl(chId, guid);
               const mGame = dotCls !== "offline" ? NS.Sync.getMemberGame(chId, guid) : null;
-              const subDisplay = mGame ? `🎮 ${mGame.n || mGame.name}` : subTxt;
+              const subDisplay = mGame ? (mGame.n || mGame.name) : subTxt;
+              const wBind = guid !== myGuid ? NS.Sync.getWhisperBinding(guid) : null;
+              const wActive = NS.Sync.activeWhisperGuid === guid;
               bodyHtml += `
                 <div class="tc-member-row ${dotCls === "offline" ? "offline" : ""}" data-tc-ctx="member" data-tc-popout="1" data-guid="${esc(guid)}">
                   <div class="tc-member-left">
@@ -1498,11 +1596,12 @@
                     </div>
                     <div class="tc-member-info">
                       <div class="tc-member-name">
-                        <span>${esc(dName)}</span>
+                        ${wBind ? `<span class="tc-whisper-badge ${wActive ? "active" : ""}" data-tc-no-i18n="1" title="${esc("Whisper: " + (wBind.label || ""))}">W</span>` : ""}
+                        <span data-tc-no-i18n="1">${esc(dName)}</span>
                         ${gameBadgeHtml(mGame, true)}
                         ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(12)}</span>` : (role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
                       </div>
-                      <div class="tc-member-sub ${mGame ? "playing" : ""}">${esc(subDisplay)}</div>
+                      <div class="tc-member-sub ${mGame ? "playing" : ""}" ${mGame ? 'data-tc-no-i18n="1"' : ""}>${esc(subDisplay)}</div>
                     </div>
                   </div>
                   ${isLocMuted ? `<span class="tc-flag-muted" title="Заглушён локально">${ICONS.volumeOff(13)}</span>` : ""}
@@ -1742,6 +1841,18 @@
       };
     }
 
+    getActiveActivityTab(chId) {
+      if (!chId || NS.Sync.homeMode) return null;
+      const cur = this.activeActivityByChannel[chId];
+      if (!cur) return null;
+      const view = NS.Sync.getChannelView(chId);
+      if (view && Array.isArray(view.activities) && view.activities.includes(cur)) {
+        return cur;
+      }
+      this.activeActivityByChannel[chId] = null;
+      return null;
+    }
+
     renderStageHeader() {
       const hdr = this.els.stage.querySelector(".tc-stage-header");
       if (!hdr) return;
@@ -1782,20 +1893,48 @@
       }
       const firstStreamer = liveStreamers.length > 0 ? liveStreamers[0] : null;
       const firstStreamerName = firstStreamer ? NS.Sync.getDisplayName(chId, firstStreamer.guid) : "";
+      const enabledActs = (view && Array.isArray(view.activities)) ? view.activities : [];
+      const curActTab = this.getActiveActivityTab(chId);
+      const isEn = NS.I18n && NS.I18n.lang === "en";
+
+      let actTabsHtml = "";
+      if (view && (enabledActs.length > 0 || view.isAdmin)) {
+        actTabsHtml = `<div class="tc-act-tabs">`;
+        if (enabledActs.length > 0) {
+          actTabsHtml += `<button type="button" class="tc-act-tab-btn ${!curActTab ? "active" : ""}" data-act-tab="__call__" title="${room ? "Вернуться к звонку" : "Обзор комнат"}">${room ? "📞 Звонок" : "🏠 Обзор"}</button>`;
+          for (const actId of enabledActs) {
+            const meta = NS.Activities && NS.Activities.getCatalogItem(actId);
+            if (!meta) continue;
+            const muted = NS.Activities.isMuted(chId, actId);
+            const lbl = isEn ? meta.nameEn : meta.name;
+            actTabsHtml += `
+              <span class="tc-act-tab-wrap ${curActTab === actId ? "active" : ""} ${muted ? "muted" : ""}">
+                <button type="button" class="tc-act-tab-btn" data-act-tab="${esc(actId)}" title="${esc(lbl)}">${meta.icon} <span>${esc(lbl)}</span></button>
+                <button type="button" class="tc-act-mute-x" data-act-mute="${esc(actId)}" title="${muted ? "Включить вкладку" : "Заглушить вкладку для себя"}">${muted ? "↺" : "✕"}</button>
+              </span>
+            `;
+          }
+        }
+        if (view.isAdmin) {
+          actTabsHtml += `<button type="button" class="tc-act-add-btn" data-act="manage-activities" title="Настроить дополнительные вкладки (Whiteboard, Кинотеатр, Диджей)">${ICONS.plus(13)}</button>`;
+        }
+        actTabsHtml += `</div>`;
+      }
 
       hdr.innerHTML = `
         <div class="tc-stage-title">
           ${room ? ICONS.speaker(18) : ICONS.kimerraLogo(20)}
-          <span>${esc(room ? room.name : (view && view.chat && view.chat.name) || "Kimerra")}</span>
+          <span data-tc-no-i18n="1">${esc(room ? room.name : (view && view.chat && view.chat.name) || "Kimerra")}</span>
           ${room && NS.Sync.callStartedAt ? `<span id="tc-live-call-timer" class="tc-call-timer">${formatDuration(Date.now() - NS.Sync.callStartedAt)}</span>` : ""}
-          <span class="tc-stage-subtitle">
-            ${room ? esc((view && view.chat && view.chat.name) || "") : `${view ? view.rooms.length : 0}/${NS.PROTOCOL.MAX_ROOMS} комнат`}
+          <span class="tc-stage-subtitle" data-tc-no-i18n="1">
+            ${room ? esc((view && view.chat && view.chat.name) || "") : `${view ? view.rooms.length : 0}/${NS.PROTOCOL.MAX_ROOMS}`}
           </span>
-          ${firstStreamer ? `<span class="tc-live-pill ${firstStreamer.hdStream ? "vdo" : ""}">LIVE • ${esc(firstStreamerName)}</span>` : ""}
+          ${firstStreamer ? `<span class="tc-live-pill ${firstStreamer.hdStream ? "vdo" : ""}" data-tc-no-i18n="1">LIVE • ${esc(firstStreamerName)}</span>` : ""}
+          ${actTabsHtml}
         </div>
         <div class="tc-stage-actions">
-          ${voiceRoom ? `<button class="tc-pill-btn active" data-act="back-to-call" title="Вернуться к активной комнате">${ICONS.signal(13)}<span>В звонок: ${esc(voiceRoom.name)}</span></button>` : ""}
-          ${room ? `
+          ${voiceRoom ? `<button class="tc-pill-btn active" data-act="back-to-call" title="Вернуться к активной комнате">${ICONS.signal(13)}<span data-tc-no-i18n="1">${esc(voiceRoom.name)}</span></button>` : ""}
+          ${room && !curActTab ? `
             <div class="tc-seg-group" title="Формат отображения трансляции и звонка">
               <button class="tc-seg-btn ${this.stageMode === "embedded" ? "active" : ""}" data-smode="embedded">${ICONS.dock(13)}<span>В центре</span></button>
               <button class="tc-seg-btn ${this.stageMode === "fullscreen" ? "active" : ""}" data-smode="fullscreen">${ICONS.fullscreen(13)}<span>Весь экран</span></button>
@@ -1814,6 +1953,23 @@
 
       const backCallBtn = hdr.querySelector("[data-act='back-to-call']");
       if (backCallBtn && NS.Sync.voiceChannelId) backCallBtn.onclick = () => NS.Sync.setActiveChannel(NS.Sync.voiceChannelId);
+      hdr.querySelectorAll("[data-act-tab]").forEach((b) => {
+        b.onclick = () => {
+          const t = b.dataset.actTab;
+          this.activeActivityByChannel[chId] = (t === "__call__") ? null : t;
+          this.renderStage();
+          this.forceSyncDockNow();
+        };
+      });
+      hdr.querySelectorAll("[data-act-mute]").forEach((b) => {
+        b.onclick = (ev) => {
+          ev.stopPropagation();
+          if (NS.Activities) NS.Activities.toggleMute(chId, b.dataset.actMute);
+          this.renderStage();
+        };
+      });
+      const mngActsBtn = hdr.querySelector("[data-act='manage-activities']");
+      if (mngActsBtn) mngActsBtn.onclick = () => this.openManageActivitiesModal(chId);
       hdr.querySelectorAll("[data-smode]").forEach((b) => {
         b.onclick = () => this.setStageMode(b.dataset.smode);
       });
@@ -1821,6 +1977,7 @@
       if (invBtn) invBtn.onclick = () => this.openInviteModal(chId);
       const chBtn = hdr.querySelector("[data-act='toggle-chat']");
       if (chBtn) chBtn.onclick = () => this.toggleChat();
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(hdr);
     }
 
     renderStage() {
@@ -1942,6 +2099,21 @@
       // Channel Mode
       const chId = NS.Sync.activeChannelId;
       const view = chId ? NS.Sync.getChannelView(chId) : null;
+      const curActTab = view ? this.getActiveActivityTab(chId) : null;
+      if (curActTab && NS.Activities) {
+        const existingHost = stg.querySelector("#tc-activity-host");
+        if (existingHost && existingHost.dataset.actCh === chId && existingHost.dataset.actTab === curActTab) {
+          this.renderStageHeader();
+          return;
+        }
+        stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body"><div id="tc-activity-host" data-act-ch="${esc(chId)}" data-act-tab="${esc(curActTab)}"></div></div>`;
+        this.renderStageHeader();
+        NS.Activities.mountTab(stg.querySelector("#tc-activity-host"), chId, curActTab);
+        if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(stg);
+        this.forceSyncDockNow();
+        return;
+      }
+      if (NS.Activities) NS.Activities.unmount();
       const inThisChannel = chId && NS.Sync.activeRoomId && NS.Sync.voiceChannelId === chId;
       const activeRoom = inThisChannel && view ? view.rooms.find((r) => r.id === NS.Sync.activeRoomId) : null;
 
@@ -2950,6 +3122,76 @@
           ctx.appendChild(wrap);
           continue;
         }
+        if (item.type === "whisper") {
+          const wrap = document.createElement("div");
+          wrap.className = "tc-ctx-whisper-wrap";
+          const curW = NS.Sync.getWhisperBinding(item.guid);
+          const renderWh = (recording = false) => {
+            const bNow = NS.Sync.getWhisperBinding(item.guid);
+            wrap.innerHTML = `
+              <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--tc-text-secondary);margin-bottom:4px">
+                <span>🎙 Whisper (Рация)</span>
+                ${bNow ? `<span class="tc-whisper-badge" data-tc-no-i18n="1">W</span>` : ""}
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button type="button" class="tc-hk-keybtn ${recording ? "rec" : ""}" data-tc-wh-rec style="flex:1;height:28px;font-size:11px">
+                  ${recording ? "Нажмите клавишу..." : (bNow ? esc(bNow.label || "Клавиша") : "Назначить клавишу")}
+                </button>
+                ${bNow ? `<button type="button" class="tc-icon-btn" data-tc-wh-clr title="Убрать Whisper" style="width:26px;height:26px">✕</button>` : ""}
+              </div>
+            `;
+            const recBtn = wrap.querySelector("[data-tc-wh-rec]");
+            const clrBtn = wrap.querySelector("[data-tc-wh-clr]");
+            if (recBtn) {
+              recBtn.onclick = async (ev) => {
+                ev.stopPropagation();
+                renderWh(true);
+                const finishCap = async (cap) => {
+                  window.removeEventListener("keydown", domKeyCap, true);
+                  window.__tcHotkeyCaptured = null;
+                  await NS.Sync.setHotkeysRecording(false).catch(() => {});
+                  if (cap && cap.vk) {
+                    await NS.Sync.setWhisperHotkey(item.guid, {
+                      vk: cap.vk,
+                      modifiers: cap.modifiers || 0,
+                      label: cap.label || `VK_${cap.vk}`
+                    });
+                    this.toast(`Whisper для ${item.dName}: ${cap.label || ("VK_" + cap.vk)}`, "success");
+                  }
+                  if (ctx.contains(wrap)) renderWh(false);
+                };
+                const domKeyCap = (kev) => {
+                  if (["Control", "Shift", "Alt", "Meta"].includes(kev.key)) return;
+                  kev.preventDefault();
+                  kev.stopPropagation();
+                  if (kev.key === "Escape") { finishCap(null); return; }
+                  const mods = (kev.altKey ? 1 : 0) | (kev.ctrlKey ? 2 : 0) | (kev.shiftKey ? 4 : 0);
+                  const parts = [];
+                  if (mods & 2) parts.push("Ctrl");
+                  if (mods & 1) parts.push("Alt");
+                  if (mods & 4) parts.push("Shift");
+                  const kLabel = kev.key.length === 1 ? kev.key.toUpperCase() : kev.key;
+                  parts.push(kLabel);
+                  finishCap({ vk: kev.keyCode || 0, modifiers: mods, label: parts.join(" + ") });
+                };
+                window.__tcHotkeyCaptured = (cap) => finishCap(cap);
+                window.addEventListener("keydown", domKeyCap, true);
+                await NS.Sync.setHotkeysRecording(true).catch(() => {});
+              };
+            }
+            if (clrBtn) {
+              clrBtn.onclick = async (ev) => {
+                ev.stopPropagation();
+                await NS.Sync.clearWhisperHotkey(item.guid);
+                renderWh(false);
+              };
+            }
+          };
+          renderWh(false);
+          wrap.onclick = (ev) => ev.stopPropagation();
+          ctx.appendChild(wrap);
+          continue;
+        }
         const btn = document.createElement("button");
         btn.className = "tc-ctx-item" + (item.danger ? " danger" : "");
         btn.textContent = item.label;
@@ -2978,6 +3220,7 @@
       ctx.style.left = Math.max(8, x) + "px";
       ctx.style.top = Math.max(8, y) + "px";
       this.ctxOpen = true;
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(ctx);
       this.scheduleDockSync();
     }
 
@@ -3134,8 +3377,20 @@
             }
           }
         });
+        items.push({
+          label: "👉 Тыкнуть (Poke)",
+          onClick: async () => {
+            try {
+              await NS.Sync.sendPoke(chatId, targetGuid);
+              this.toast(`👉 Вы тыкнули ${dName}`, "success");
+            } catch (err) {
+              this.toast(err.message || "Подождите немного", "warn");
+            }
+          }
+        });
         items.push({ sep: true });
         items.push({ type: "volume", guid: targetGuid, dName });
+        items.push({ type: "whisper", guid: targetGuid, dName });
       }
 
       if (canModTarget) {
@@ -3244,6 +3499,7 @@
       root.onclick = (e) => { if (e.target === root) this.closeModal(); };
       root.querySelectorAll("[data-m-close]").forEach((b) => (b.onclick = () => this.closeModal()));
       onBind && onBind(root);
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(root);
     }
 
     closeModal() {
@@ -3253,6 +3509,99 @@
       this.els.modalRoot.innerHTML = "";
       NS.Sync.setHotkeysPaused(!!this.settingsOpen);
       this.scheduleDockSync();
+    }
+
+    openManageActivitiesModal(chId) {
+      const view = NS.Sync.getChannelView(chId);
+      if (!view || !view.isAdmin) return this.toast("Только администратор может настраивать вкладки", "warn");
+      const catalog = NS.Activities ? NS.Activities.getCatalog() : [];
+      let orderList = Array.isArray(view.activities) ? view.activities.slice() : [];
+
+      const renderList = (box) => {
+        const orderedItems = [
+          ...orderList.map((id) => catalog.find((c) => c.id === id)).filter(Boolean),
+          ...catalog.filter((c) => !orderList.includes(c.id))
+        ];
+        box.innerHTML = orderedItems.map((it) => {
+          const enabled = orderList.includes(it.id);
+          const idx = orderList.indexOf(it.id);
+          return `
+            <div class="tc-act-mng-row ${enabled ? "enabled" : ""}">
+              <label style="display:flex;align-items:center;gap:10px;flex:1;cursor:pointer">
+                <input type="checkbox" data-act-chk="${esc(it.id)}" ${enabled ? "checked" : ""}/>
+                <span style="font-size:20px">${it.icon}</span>
+                <div>
+                  <div style="font-weight:700;color:#fff;font-size:13px">${esc(it.name)}</div>
+                  <div style="font-size:11px;color:var(--tc-text-muted)">${esc(it.desc)}</div>
+                </div>
+              </label>
+              ${enabled ? `
+                <div style="display:flex;gap:4px">
+                  <button type="button" class="tc-icon-btn" data-act-up="${esc(it.id)}" ${idx <= 0 ? "disabled" : ""} title="Выше / левее">↑</button>
+                  <button type="button" class="tc-icon-btn" data-act-dn="${esc(it.id)}" ${idx >= orderList.length - 1 ? "disabled" : ""} title="Ниже / правее">↓</button>
+                </div>` : ""}
+            </div>
+          `;
+        }).join("");
+
+        box.querySelectorAll("[data-act-chk]").forEach((chk) => {
+          chk.onchange = () => {
+            const id = chk.dataset.actChk;
+            if (chk.checked) {
+              if (!orderList.includes(id)) orderList.push(id);
+            } else {
+              orderList = orderList.filter((x) => x !== id);
+            }
+            renderList(box);
+          };
+        });
+        box.querySelectorAll("[data-act-up]").forEach((b) => {
+          b.onclick = () => {
+            const idx = orderList.indexOf(b.dataset.actUp);
+            if (idx > 0) {
+              [orderList[idx - 1], orderList[idx]] = [orderList[idx], orderList[idx - 1]];
+              renderList(box);
+            }
+          };
+        });
+        box.querySelectorAll("[data-act-dn]").forEach((b) => {
+          b.onclick = () => {
+            const idx = orderList.indexOf(b.dataset.actDn);
+            if (idx >= 0 && idx < orderList.length - 1) {
+              [orderList[idx + 1], orderList[idx]] = [orderList[idx], orderList[idx + 1]];
+              renderList(box);
+            }
+          };
+        });
+      };
+
+      const body = `
+        <div style="font-size:12px;color:var(--tc-text-muted)">
+          Выберите вкладки, которые появятся в верхней части центрального окна у всех участников канала, и задайте их порядок.
+        </div>
+        <div id="tc-act-mng-list" style="display:flex;flex-direction:column;gap:8px"></div>
+      `;
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-act-mng-save" class="tc-btn tc-btn-primary">Сохранить</button>
+      `;
+      this.openModal("Дополнительные вкладки канала", body, foot, (root) => {
+        const listBox = root.querySelector("#tc-act-mng-list");
+        renderList(listBox);
+        root.querySelector("#tc-act-mng-save").onclick = async () => {
+          const btn = root.querySelector("#tc-act-mng-save");
+          btn.disabled = true;
+          try {
+            await NS.Sync.setChannelActivities(chId, orderList);
+            this.closeModal();
+            this.renderStage();
+            this.toast("Вкладки канала обновлены", "success");
+          } catch (err) {
+            btn.disabled = false;
+            this.toast((err && err.message) || "Ошибка сохранения", "error");
+          }
+        };
+      });
     }
 
     openCreateOrJoinModal() {
@@ -3299,6 +3648,7 @@
             const chat = await NS.Api.createGroupChannel(name, "Канал Kimerra");
             this.closeModal();
             NS.Sync.setActiveChannel(chat.chat_id);
+            await NS.Sync.ensureConsoleChat(chat.chat_id).catch(() => {});
             await NS.Sync.createRoom(chat.chat_id, "Основная");
             this.toast(`Канал «${name}» создан!`, "success");
           } catch (err) {
@@ -4715,9 +5065,19 @@
             </div>
             <div style="border-top:1px solid var(--tc-border);padding-top:12px" class="tc-setting-row">
               <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Язык интерфейса</div>
+                <div class="tc-setting-row-desc">Переключает язык всех меню и кнопок Kimerra моментально</div>
+              </div>
+              <div style="display:flex;gap:6px">
+                <button type="button" class="tc-btn ${(!NS.I18n || NS.I18n.lang !== "en") ? "tc-btn-primary" : "tc-btn-ghost"}" style="height:28px;padding:0 10px;font-size:12px" data-lang-pick="ru">Русский</button>
+                <button type="button" class="tc-btn ${(NS.I18n && NS.I18n.lang === "en") ? "tc-btn-primary" : "tc-btn-ghost"}" style="height:28px;padding:0 10px;font-size:12px" data-lang-pick="en">English</button>
+              </div>
+            </div>
+            <div style="border-top:1px solid var(--tc-border);padding-top:12px" class="tc-setting-row">
+              <div class="tc-setting-row-text">
                 <div class="tc-setting-row-title">Показывать текущую игру рядом с ником</div>
                 <div class="tc-setting-row-desc">${gAct
-                  ? (curG && curG.name ? `Сейчас в игре: 🎮 ${esc(curG.name)}` : "Автоопределение запущенной игры включено (сейчас игра не запущена)")
+                  ? (curG && curG.name ? `Сейчас в игре: ${gameBadgeHtml(curG, false)}` : "Автоопределение запущенной игры включено (сейчас игра не запущена)")
                   : "Скрыто — другие участники не видят, во что вы играете"}</div>
               </div>
               <label class="tc-switch tc-switch-blurple"><input id="tc-show-game-activity" type="checkbox" ${gAct ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
@@ -5072,6 +5432,16 @@
         paneHtml += `
           <h2>Внешний вид и макет</h2>
           <div class="tc-settings-card">
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Язык интерфейса</div>
+                <div class="tc-setting-row-desc">Русский / English — применяется ко всему интерфейсу моментально</div>
+              </div>
+              <select id="tc-lang-select" class="tc-input" style="width:160px">
+                <option value="ru" ${(!NS.I18n || NS.I18n.lang !== "en") ? "selected" : ""}>Русский</option>
+                <option value="en" ${(NS.I18n && NS.I18n.lang === "en") ? "selected" : ""}>English</option>
+              </select>
+            </div>
             <div class="tc-field-label">Тема оформления</div>
             <div class="tc-theme-grid">
               ${themes.map((t) => `<div class="tc-theme-card ${this.theme === t.id ? "active" : ""}" style="background:${t.bg}" data-theme-pick="${t.id}">${esc(t.name)}</div>`).join("")}
@@ -5295,6 +5665,58 @@
           </div>
 
           <div class="tc-settings-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <div>
+                <div class="tc-setting-row-title">Тычки (Poke — без звука)</div>
+                <div class="tc-setting-row-desc">Выводит на экран сообщение/эмодзи без звукового сигнала (ПКМ по участнику → «Тыкнуть»)</div>
+              </div>
+              <button id="tc-poke-test" class="tc-btn tc-btn-primary" style="height:30px;padding:0 12px;font-size:12px">Проверить</button>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 90px;gap:8px">
+              <div>
+                <label class="tc-field-label">Мой текст для исходящих тычек</label>
+                <input id="tc-poke-text" class="tc-input" maxlength="64" placeholder="Например: Алло, проснись!" value="${esc(NS.Sync.pokePrefs?.text || "")}"/>
+              </div>
+              <div>
+                <label class="tc-field-label">Эмодзи</label>
+                <input id="tc-poke-emoji" class="tc-input" maxlength="8" value="${esc(NS.Sync.pokePrefs?.emoji || "👉")}" style="text-align:center;font-size:16px"/>
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${["👉", "👋", "⚡", "👀", "❤️", "🔥", "🔔", "🗿"].map((em) => `<button type="button" class="tc-btn tc-btn-ghost" data-poke-emo="${em}" style="height:28px;padding:0 9px;font-size:15px">${em}</button>`).join("")}
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <div>
+                <label class="tc-field-label">Размер входящей тычки</label>
+                <select id="tc-poke-size" class="tc-input">
+                  <option value="sm" ${(NS.Sync.pokePrefs?.size === "sm") ? "selected" : ""}>Маленький</option>
+                  <option value="md" ${(!NS.Sync.pokePrefs?.size || NS.Sync.pokePrefs?.size === "md") ? "selected" : ""}>Средний</option>
+                  <option value="lg" ${(NS.Sync.pokePrefs?.size === "lg") ? "selected" : ""}>Крупный</option>
+                </select>
+              </div>
+              <div>
+                <label class="tc-field-label">Расположение на экране</label>
+                <select id="tc-poke-pos" class="tc-input">
+                  <option value="center" ${(!NS.Sync.pokePrefs?.position || NS.Sync.pokePrefs?.position === "center") ? "selected" : ""}>По центру (по умолчанию)</option>
+                  <option value="top" ${NS.Sync.pokePrefs?.position === "top" ? "selected" : ""}>Сверху по центру</option>
+                  <option value="bottom" ${NS.Sync.pokePrefs?.position === "bottom" ? "selected" : ""}>Снизу по центру</option>
+                  <option value="top-left" ${NS.Sync.pokePrefs?.position === "top-left" ? "selected" : ""}>Сверху слева</option>
+                  <option value="top-right" ${NS.Sync.pokePrefs?.position === "top-right" ? "selected" : ""}>Сверху справа</option>
+                  <option value="bottom-left" ${NS.Sync.pokePrefs?.position === "bottom-left" ? "selected" : ""}>Снизу слева</option>
+                  <option value="bottom-right" ${NS.Sync.pokePrefs?.position === "bottom-right" ? "selected" : ""}>Снизу справа</option>
+                </select>
+              </div>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Запретить принимать входящие тычки</div>
+                <div class="tc-setting-row-desc">Полностью блокирует всплывающие тычки от других участников</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-poke-block" type="checkbox" ${NS.Sync.pokePrefs?.blockIncoming ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+          </div>
+
+          <div class="tc-settings-card">
             <div style="font-weight:700;font-size:14px;color:#fff">Уведомления</div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
@@ -5373,7 +5795,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.7")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.8")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -5498,7 +5920,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.7")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.8")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -5867,6 +6289,12 @@
       const updAutoInst = root.querySelector("#tc-upd-autoinst");
       if (updAutoInst) updAutoInst.onchange = () => NS.Sync.setUpdaterPref("autoInstall", updAutoInst.checked);
 
+      root.querySelectorAll("[data-lang-pick]").forEach((btn) => {
+        btn.onclick = () => NS.I18n && NS.I18n.setLang(btn.dataset.langPick);
+      });
+      const langSel = root.querySelector("#tc-lang-select");
+      if (langSel) langSel.onchange = () => NS.I18n && NS.I18n.setLang(langSel.value);
+
       root.querySelectorAll("[data-theme-pick]").forEach((el) => {
         el.onclick = () => {
           this.theme = el.dataset.themePick;
@@ -5994,6 +6422,31 @@
         if (ttl) ttl.textContent = `Громкость Типов (${Math.round(parseFloat(e.target.value) * 100)}%)`;
       };
 
+      const pokeTxt = root.querySelector("#tc-poke-text");
+      const pokeEmo = root.querySelector("#tc-poke-emoji");
+      const pokeSz = root.querySelector("#tc-poke-size");
+      const pokePos = root.querySelector("#tc-poke-pos");
+      const pokeBlk = root.querySelector("#tc-poke-block");
+      const pokeTest = root.querySelector("#tc-poke-test");
+      if (pokeTxt) pokeTxt.oninput = () => NS.Sync.updatePokePrefs({ text: pokeTxt.value });
+      if (pokeEmo) pokeEmo.oninput = () => NS.Sync.updatePokePrefs({ emoji: pokeEmo.value || "👉" });
+      root.querySelectorAll("[data-poke-emo]").forEach((b) => {
+        b.onclick = () => {
+          if (pokeEmo) pokeEmo.value = b.dataset.pokeEmo;
+          NS.Sync.updatePokePrefs({ emoji: b.dataset.pokeEmo });
+        };
+      });
+      if (pokeSz) pokeSz.onchange = () => NS.Sync.updatePokePrefs({ size: pokeSz.value });
+      if (pokePos) pokePos.onchange = () => NS.Sync.updatePokePrefs({ position: pokePos.value });
+      if (pokeBlk) pokeBlk.onchange = () => NS.Sync.updatePokePrefs({ blockIncoming: !!pokeBlk.checked });
+      if (pokeTest) pokeTest.onclick = () => {
+        this.showPokeFlash({
+          senderName: "Тест",
+          text: NS.Sync.pokePrefs?.text || "Проверка тычки!",
+          emoji: NS.Sync.pokePrefs?.emoji || "👉"
+        });
+      };
+
       if (NS.HdRtc) {
         const bindSel = (sel, key, num = false) => {
           const el = root.querySelector(sel);
@@ -6092,6 +6545,7 @@
         });
         const escClose = root.querySelector("[data-s-close]");
         if (escClose) escClose.onclick = () => this.closeSettings();
+        if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(root);
       }
     }
   }

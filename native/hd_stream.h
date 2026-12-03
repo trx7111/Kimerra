@@ -32,6 +32,7 @@ public:
     std::string stopCapture();
     void requestKeyframe();
     std::string getStatusJson();
+    static bool testEncoderInit(int w, int h, int fps, int bitrateBps);
 
 private:
     void videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::string wsUrl);
@@ -45,6 +46,7 @@ private:
     std::atomic<bool> managerRunning_{false};
     std::atomic<bool> capturing_{false};
     std::atomic<bool> encoderOk_{false};
+    std::atomic<bool> initFinished_{false};
     std::atomic<bool> keyframeRequested_{false};
     std::atomic<uint64_t> framesSent_{0};
     std::atomic<uint64_t> audioChunksSent_{0};
@@ -65,6 +67,7 @@ private:
     int actualW_ = 0;
     int actualH_ = 0;
     std::string captureMode_;
+    std::string lastError_;
 
     std::mutex wsMtx_;
     void* wsSess_ = nullptr;

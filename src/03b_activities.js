@@ -1,0 +1,1555 @@
+(function () {
+  "use strict";
+
+  const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
+
+  const ACTIVITY_CATALOG = [
+    {
+      id: "whiteboard",
+      icon: "🎨",
+      name: "Whiteboard",
+      nameEn: "Whiteboard",
+      desc: "Бесконечный холст для рисования, картинок, стикеров, тир-листов и отправки в чат",
+      descEn: "Infinite canvas with drawing, images, sticky notes, tier lists and Send-to-Chat PNG"
+    },
+    {
+      id: "cinema",
+      icon: "🎬",
+      name: "Кинотеатр",
+      nameEn: "Cinema",
+      desc: "Совместный просмотр видео и стримов с общей перемоткой, паузой и режимом Danmaku",
+      descEn: "Synced watch party (YouTube, Twitch, VK, Rutube, MP4) with floating Danmaku"
+    },
+    {
+      id: "dj",
+      icon: "🎧",
+      name: "Диджей",
+      nameEn: "DJ Deck",
+      desc: "Общая музыкальная дека: очередь треков, эквалайзер и управление для модераторов",
+      descEn: "Shared music deck with queue, spectrum bars and moderator playback controls"
+    }
+  ];
+
+  const DANMAKU_STICKERS = ["🔥", "😂", "😱", "❤️", "💀", "👏", "🍿", "🚀", "👀", "⚡", "👑", "💯"];
+  const DANMAKU_GIFS = [
+    { id: "hype", label: "HYPE!", color: "#f59e0b", bg: "linear-gradient(90deg,#ea580c,#facc15)" },
+    { id: "gg", label: "GG WP", color: "#22c55e", bg: "linear-gradient(90deg,#16a34a,#4ade80)" },
+    { id: "rip", label: "F / RIP", color: "#ef4444", bg: "linear-gradient(90deg,#b91c1c,#f87171)" },
+    { id: "wow", label: "OMG!!", color: "#38bdf8", bg: "linear-gradient(90deg,#0284c7,#38bdf8)" },
+    { id: "pog", label: "POG", color: "#a855f7", bg: "linear-gradient(90deg,#7e22ce,#c084fc)" }
+  ];
+
+  const TIER_DEFAULTS = [
+    { label: "S", color: "#ff7f7f" },
+    { label: "A", color: "#ffbf7f" },
+    { label: "B", color: "#ffdf7f" },
+    { label: "C", color: "#bfff7f" },
+    { label: "D", color: "#7fbfff" }
+  ];
+
+  function uid() {
+    return "a" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function resolveMediaSource(rawUrl) {
+    const url = String(rawUrl || "").trim();
+    if (!url) return null;
+    if (!/^https?:\/\//i.test(url) && !/^data:audio\//i.test(url)) return null;
+
+    if (/^data:audio\//i.test(url) || /\.(mp4|webm|ogv|mov|m4v)(\?.*)?$/i.test(url)) {
+      return { kind: "video", provider: "Direct", url, embedUrl: url };
+    }
+    if (/\.(mp3|ogg|wav|flac|aac|m4a)(\?.*)?$/i.test(url)) {
+      return { kind: "audio", provider: "Audio", url, embedUrl: url };
+    }
+
+    const ytMatch = url.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{6,15})/i);
+    if (ytMatch && ytMatch[1]) {
+      const id = ytMatch[1];
+      return {
+        kind: "youtube",
+        provider: "YouTube",
+        id,
+        url,
+        embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(id)}?enablejsapi=1&rel=0&autoplay=1`
+      };
+    }
+
+    const twClip = url.match(/clips\.twitch\.tv\/([A-Za-z0-9_-]+)/i);
+    if (twClip && twClip[1]) {
+      const host = (typeof location !== "undefined" && location.hostname) || "localhost";
+      return {
+        kind: "iframe",
+        provider: "Twitch Clip",
+        url,
+        embedUrl: `https://clips.twitch.tv/embed?clip=${encodeURIComponent(twClip[1])}&parent=${encodeURIComponent(host)}&parent=telemost.yandex.ru&autoplay=true`
+      };
+    }
+    const twVod = url.match(/twitch\.tv\/videos\/(\d+)/i);
+    if (twVod && twVod[1]) {
+      const host = (typeof location !== "undefined" && location.hostname) || "localhost";
+      return {
+        kind: "iframe",
+        provider: "Twitch VOD",
+        url,
+        embedUrl: `https://player.twitch.tv/?video=${encodeURIComponent(twVod[1])}&parent=${encodeURIComponent(host)}&parent=telemost.yandex.ru&autoplay=true`
+      };
+    }
+    const twCh = url.match(/twitch\.tv\/([A-Za-z0-9_]+)/i);
+    if (twCh && twCh[1]) {
+      const host = (typeof location !== "undefined" && location.hostname) || "localhost";
+      return {
+        kind: "iframe",
+        provider: "Twitch",
+        url,
+        embedUrl: `https://player.twitch.tv/?channel=${encodeURIComponent(twCh[1])}&parent=${encodeURIComponent(host)}&parent=telemost.yandex.ru&autoplay=true`
+      };
+    }
+
+    const rtMatch = url.match(/rutube\.ru\/video\/([a-zA-Z0-9]+)/i);
+    if (rtMatch && rtMatch[1]) {
+      return {
+        kind: "iframe",
+        provider: "Rutube",
+        url,
+        embedUrl: `https://rutube.ru/play/embed/${encodeURIComponent(rtMatch[1])}`
+      };
+    }
+
+    const vkMatch = url.match(/(?:vk\.com|vkvideo\.ru)\/video(-?\d+)_(\d+)/i);
+    if (vkMatch) {
+      return {
+        kind: "iframe",
+        provider: "VK Video",
+        url,
+        embedUrl: `https://vk.com/video_ext.php?oid=${encodeURIComponent(vkMatch[1])}&id=${encodeURIComponent(vkMatch[2])}&autoplay=1`
+      };
+    }
+
+    const vimeo = url.match(/vimeo\.com\/(\d+)/i);
+    if (vimeo && vimeo[1]) {
+      return { kind: "iframe", provider: "Vimeo", url, embedUrl: `https://player.vimeo.com/video/${vimeo[1]}?autoplay=1` };
+    }
+
+    return { kind: "iframe", provider: "Web", url, embedUrl: url };
+  }
+
+  class ActivitiesEngine {
+    constructor() {
+      this.states = new Map(); // chatId -> { wb, cinema, dj }
+      this.seenOps = new Set();
+      this.listeners = new Set();
+      try {
+        this.mutedMap = JSON.parse(localStorage.getItem("tc_act_muted_v1") || "{}") || {};
+      } catch {
+        this.mutedMap = {};
+      }
+      this.danmakuEnabled = localStorage.getItem("tc_danmaku_enabled") !== "0";
+      this.cinemaLocalVol = Math.max(0, Math.min(100, parseInt(localStorage.getItem("tc_cinema_vol") || "80", 10) || 80));
+      this.djLocalVol = Math.max(0, Math.min(100, parseInt(localStorage.getItem("tc_dj_local_vol") || "75", 10) || 75));
+
+      this._mounted = null; // { chatId, tab, container, cleanup }
+      this._djAudio = null;
+      this._djCtx = null;
+      this._djGain = null;
+      this._djAnalyser = null;
+      this._djSrcNode = null;
+      this._djTimer = null;
+      this._imgCache = new Map();
+      this._danmakuLaneCursor = 0;
+    }
+
+    getCatalog() {
+      return ACTIVITY_CATALOG.slice();
+    }
+
+    getCatalogItem(id) {
+      return ACTIVITY_CATALOG.find((x) => x.id === id) || null;
+    }
+
+    onChange(fn) {
+      this.listeners.add(fn);
+      return () => this.listeners.delete(fn);
+    }
+
+    emit() {
+      for (const fn of this.listeners) {
+        try { fn(this); } catch {}
+      }
+    }
+
+    isMuted(chatId, actId) {
+      if (!chatId || !actId) return false;
+      return !!this.mutedMap[`${chatId}:${actId}`];
+    }
+
+    setMuted(chatId, actId, flag) {
+      if (!chatId || !actId) return;
+      const key = `${chatId}:${actId}`;
+      if (flag) this.mutedMap[key] = true;
+      else delete this.mutedMap[key];
+      try { localStorage.setItem("tc_act_muted_v1", JSON.stringify(this.mutedMap)); } catch {}
+      if (flag) {
+        this._teardownRuntimeForTab(chatId, actId);
+      }
+      if (this._mounted && this._mounted.chatId === chatId && this._mounted.tab === actId) {
+        this.mountTab(this._mounted.container, chatId, actId);
+      }
+      this.emit();
+    }
+
+    toggleMute(chatId, actId) {
+      this.setMuted(chatId, actId, !this.isMuted(chatId, actId));
+    }
+
+    setDanmakuEnabled(flag) {
+      this.danmakuEnabled = !!flag;
+      try { localStorage.setItem("tc_danmaku_enabled", this.danmakuEnabled ? "1" : "0"); } catch {}
+      const layer = document.querySelector("#tc-cin-danmaku");
+      if (layer) {
+        layer.style.display = this.danmakuEnabled ? "block" : "none";
+        if (!this.danmakuEnabled) layer.innerHTML = "";
+      }
+      this.emit();
+    }
+
+    _teardownRuntimeForTab(chatId, actId) {
+      if (actId === "dj") {
+        this._stopDjAudio();
+      }
+      if (this._mounted && this._mounted.chatId === chatId && this._mounted.tab === actId && typeof this._mounted.cleanup === "function") {
+        try { this._mounted.cleanup(); } catch {}
+      }
+    }
+
+    _removeDjEmbed() {
+      const host = document.getElementById("tc-dj-embed-host");
+      if (host) {
+        const fr = host.querySelector("#tc-dj-embed-frame");
+        if (fr) { try { fr.src = "about:blank"; } catch {} }
+        host.remove();
+      }
+      this._djEmbedUrl = "";
+    }
+
+    _stopDjAudio() {
+      if (this._djTimer) { clearInterval(this._djTimer); this._djTimer = null; }
+      if (this._djAudio) {
+        try { this._djAudio.pause(); this._djAudio.src = ""; } catch {}
+        this._djAudio = null;
+      }
+      this._removeDjEmbed();
+      if (this._djSrcNode) { try { this._djSrcNode.disconnect(); } catch {} this._djSrcNode = null; }
+      if (this._djGain) { try { this._djGain.disconnect(); } catch {} this._djGain = null; }
+      if (this._djAnalyser) { try { this._djAnalyser.disconnect(); } catch {} this._djAnalyser = null; }
+    }
+
+    unmount() {
+      if (this._mounted && typeof this._mounted.cleanup === "function") {
+        try { this._mounted.cleanup(); } catch {}
+      }
+      this._mounted = null;
+    }
+
+    getState(chatId) {
+      let s = this.states.get(chatId);
+      if (!s) {
+        s = {
+          wb: { items: [], cursors: {}, undoStack: [], redoStack: [] },
+          cinema: { url: "", title: "", media: null, playing: false, baseTimeSec: 0, updatedAtMs: 0, rate: 1, byName: "", queue: [] },
+          dj: { queue: [], index: 0, playing: false, baseTimeSec: 0, updatedAtMs: 0, volume: 75, shuffle: false, loop: "all" }
+        };
+        this.states.set(chatId, s);
+      }
+      return s;
+    }
+
+    ingestMessages(chatId, actMsgs, view) {
+      let changed = false;
+      for (const am of actMsgs) {
+        const d = am.data;
+        if (!d || !d.tab) continue;
+        const opKey = String(d.id || (am.msg && (am.msg.messageId || am.msg.timestamp)) || "");
+        if (opKey && this.seenOps.has(opKey)) continue;
+        if (opKey) this.seenOps.add(opKey);
+        if (this._applyOp(chatId, d, am.fromGuid, view, true)) changed = true;
+      }
+      if (changed) {
+        if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
+          try { this._mounted.onSync(); } catch {}
+        }
+        this.emit();
+      }
+    }
+
+    handleRtcSignal(chatId, fromGuid, pkt) {
+      if (!pkt || pkt.kind !== "act" || !pkt.op) return;
+      const op = pkt.op;
+      if (op.id && this.seenOps.has(op.id)) return;
+      if (op.id) this.seenOps.add(op.id);
+      const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
+      if (this._applyOp(chatId, op, fromGuid, view, false)) {
+        if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
+          try { this._mounted.onSync(); } catch {}
+        }
+      }
+    }
+
+    async _sendOp(chatId, tab, opBody, persist = true) {
+      const myGuid = NS.Api.getMyGuid();
+      const op = { id: uid(), tab, from: myGuid, ts: Date.now(), ...opBody };
+      this.seenOps.add(op.id);
+      const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
+      this._applyOp(chatId, op, myGuid, view, false);
+      if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
+        try { this._mounted.onSync(op); } catch {}
+      }
+      if (persist && NS.Sync && typeof NS.Sync.sendActivityMessage === "function") {
+        NS.Sync.sendActivityMessage(chatId, op).catch(() => {});
+      }
+      return op;
+    }
+
+    _canControlDj(chatId, actorGuid, view) {
+      const v = view || (NS.Sync ? NS.Sync.getChannelView(chatId) : null);
+      if (!v || !actorGuid) return false;
+      if (v.adminGuid && actorGuid === v.adminGuid) return true;
+      if (v.memberRoles && v.memberRoles[actorGuid] === "moder") return true;
+      return NS.Sync ? NS.Sync.isModerator(chatId, actorGuid) : false;
+    }
+
+    _applyOp(chatId, op, fromGuid, view, isHistorical = false) {
+      const s = this.getState(chatId);
+      const tab = op.tab;
+      const now = Date.now();
+
+      if (tab === "whiteboard") {
+        const wb = s.wb;
+        if (op.a === "add" && op.item && op.item.id) {
+          if (!wb.items.some((x) => x.id === op.item.id)) {
+            wb.items.push(op.item);
+            return true;
+          }
+        } else if (op.a === "upd" && op.item && op.item.id) {
+          const idx = wb.items.findIndex((x) => x.id === op.item.id);
+          if (idx >= 0) wb.items[idx] = { ...wb.items[idx], ...op.item };
+          else wb.items.push(op.item);
+          return true;
+        } else if (op.a === "del" && op.itemId) {
+          const before = wb.items.length;
+          wb.items = wb.items.filter((x) => x.id !== op.itemId);
+          return wb.items.length !== before;
+        } else if (op.a === "clear") {
+          wb.items = [];
+          return true;
+        } else if (op.a === "cursor" && fromGuid && fromGuid !== NS.Api.getMyGuid()) {
+          wb.cursors[fromGuid] = { x: op.x || 0, y: op.y || 0, name: op.name || "", color: op.color || "#5865f2", at: now };
+          return true;
+        }
+        return false;
+      }
+
+      if (tab === "cinema") {
+        const c = s.cinema;
+        if (op.a === "load") {
+          const media = op.media || resolveMediaSource(op.url);
+          if (!media) return false;
+          c.url = op.url || media.url || "";
+          c.title = op.title || media.provider || "Видео";
+          c.media = media;
+          c.playing = op.playing !== false;
+          c.baseTimeSec = Number(op.t || 0) || 0;
+          c.updatedAtMs = Number(op.ts || now);
+          c.rate = Number(op.rate || 1) || 1;
+          c.byName = op.byName || "";
+          return true;
+        } else if (op.a === "ctrl") {
+          if (typeof op.playing === "boolean") c.playing = op.playing;
+          if (typeof op.t === "number") c.baseTimeSec = Math.max(0, op.t);
+          if (typeof op.rate === "number") c.rate = Math.max(0.5, Math.min(2.0, op.rate));
+          c.updatedAtMs = Number(op.ts || now);
+          return true;
+        } else if (op.a === "qadd" && op.url) {
+          if (!c.queue.some((q) => q.id === op.qid)) {
+            c.queue.push({ id: op.qid || uid(), url: op.url, title: op.title || op.url, byName: op.byName || "" });
+            return true;
+          }
+        } else if (op.a === "qdel" && op.qid) {
+          c.queue = c.queue.filter((q) => q.id !== op.qid);
+          return true;
+        } else if (op.a === "danmaku") {
+          if (!isHistorical || now - (op.ts || 0) < 15000) {
+            if (this._mounted && this._mounted.chatId === chatId && this._mounted.tab === "cinema" && !this.isMuted(chatId, "cinema")) {
+              this._spawnDanmaku(op);
+            }
+          }
+          return false;
+        }
+        return false;
+      }
+
+      if (tab === "dj") {
+        const d = s.dj;
+        if (op.a === "add" && op.track && op.track.url) {
+          if (!d.queue.some((t) => t.id === op.track.id)) {
+            d.queue.push(op.track);
+            if (d.queue.length === 1 && !d.playing) {
+              d.index = 0;
+            }
+            return true;
+          }
+        } else if (op.a === "ctrl") {
+          const actor = fromGuid || op.from;
+          if (actor && view && !this._canControlDj(chatId, actor, view)) {
+            return false;
+          }
+          if (typeof op.index === "number" && op.index >= 0 && op.index < d.queue.length) d.index = op.index;
+          if (typeof op.playing === "boolean") d.playing = op.playing;
+          if (typeof op.t === "number") d.baseTimeSec = Math.max(0, op.t);
+          if (typeof op.volume === "number") d.volume = Math.max(0, Math.min(100, op.volume));
+          if (typeof op.shuffle === "boolean") d.shuffle = op.shuffle;
+          if (typeof op.loop === "string") d.loop = op.loop;
+          d.updatedAtMs = Number(op.ts || now);
+          return true;
+        } else if (op.a === "del" && op.tid) {
+          const actor = fromGuid || op.from;
+          if (actor && view && !this._canControlDj(chatId, actor, view)) return false;
+          const idx = d.queue.findIndex((t) => t.id === op.tid);
+          if (idx >= 0) {
+            d.queue.splice(idx, 1);
+            if (d.index >= d.queue.length) d.index = Math.max(0, d.queue.length - 1);
+            if (d.queue.length === 0) d.playing = false;
+            return true;
+          }
+        }
+        return false;
+      }
+      return false;
+    }
+
+    mountTab(containerEl, chatId, tabId) {
+      if (!containerEl || !chatId || !tabId) return;
+      this.unmount();
+
+      if (this.isMuted(chatId, tabId)) {
+        const item = this.getCatalogItem(tabId);
+        containerEl.innerHTML = `
+          <div class="tc-act-muted-screen">
+            <div style="font-size:38px">${item ? item.icon : "🔇"}</div>
+            <div style="font-size:16px;font-weight:700;color:#fff">Вкладка «${esc(item ? item.name : tabId)}» заглушена</div>
+            <div style="font-size:13px;color:var(--tc-text-muted);max-width:380px">
+              Медиа, плеер и фоновые ресурсы этой вкладки отключены локально для вас.
+            </div>
+            <button type="button" class="tc-btn tc-btn-primary" id="tc-act-unmute-btn">Включить вкладку</button>
+          </div>
+        `;
+        const ub = containerEl.querySelector("#tc-act-unmute-btn");
+        if (ub) ub.onclick = () => this.setMuted(chatId, tabId, false);
+        this._mounted = { chatId, tab: tabId, container: containerEl, cleanup: () => {}, onSync: () => {} };
+        return;
+      }
+
+      if (tabId === "whiteboard") {
+        this._mountWhiteboard(containerEl, chatId);
+      } else if (tabId === "cinema") {
+        this._mountCinema(containerEl, chatId);
+      } else if (tabId === "dj") {
+        this._mountDj(containerEl, chatId);
+      }
+    }
+
+    // ==================== WHITEBOARD ====================
+    _drawItemToCtx(ctx, item, isSelected = false) {
+      if (!item) return;
+      ctx.save();
+      const lw = item.lw || 3;
+      const clr = item.color || "#ffffff";
+      if (item.type === "pen" || item.type === "hl") {
+        const pts = item.pts || [];
+        if (pts.length > 0) {
+          ctx.beginPath();
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = clr;
+          ctx.lineWidth = item.type === "hl" ? Math.max(12, lw * 3) : lw;
+          ctx.globalAlpha = item.type === "hl" ? 0.36 : 1;
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+          ctx.stroke();
+        }
+      } else if (item.type === "line" || item.type === "arrow") {
+        ctx.beginPath();
+        ctx.strokeStyle = clr;
+        ctx.lineWidth = lw;
+        ctx.lineCap = "round";
+        ctx.moveTo(item.x, item.y);
+        ctx.lineTo(item.x2, item.y2);
+        ctx.stroke();
+        if (item.type === "arrow") {
+          const ang = Math.atan2(item.y2 - item.y, item.x2 - item.x);
+          const head = Math.max(10, lw * 3.5);
+          ctx.beginPath();
+          ctx.moveTo(item.x2, item.y2);
+          ctx.lineTo(item.x2 - head * Math.cos(ang - Math.PI / 6), item.y2 - head * Math.sin(ang - Math.PI / 6));
+          ctx.lineTo(item.x2 - head * Math.cos(ang + Math.PI / 6), item.y2 - head * Math.sin(ang + Math.PI / 6));
+          ctx.closePath();
+          ctx.fillStyle = clr;
+          ctx.fill();
+        }
+      } else if (item.type === "rect") {
+        const rx = Math.min(item.x, item.x + item.w), ry = Math.min(item.y, item.y + item.h);
+        const rw = Math.abs(item.w), rh = Math.abs(item.h);
+        if (item.fill) {
+          ctx.fillStyle = clr + "33";
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+        ctx.strokeStyle = clr;
+        ctx.lineWidth = lw;
+        ctx.strokeRect(rx, ry, rw, rh);
+      } else if (item.type === "ellipse") {
+        const cx = item.x + item.w / 2, cy = item.y + item.h / 2;
+        const rx = Math.max(2, Math.abs(item.w) / 2), ry = Math.max(2, Math.abs(item.h) / 2);
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        if (item.fill) {
+          ctx.fillStyle = clr + "33";
+          ctx.fill();
+        }
+        ctx.strokeStyle = clr;
+        ctx.lineWidth = lw;
+        ctx.stroke();
+      } else if (item.type === "text") {
+        ctx.fillStyle = clr;
+        ctx.font = `600 ${item.fs || 20}px Inter, Segoe UI, sans-serif`;
+        ctx.textBaseline = "top";
+        const lines = String(item.text || "").split("\n");
+        lines.forEach((ln, idx) => ctx.fillText(ln, item.x, item.y + idx * ((item.fs || 20) * 1.25)));
+      } else if (item.type === "sticky") {
+        const w = item.w || 180, h = item.h || 120;
+        ctx.fillStyle = item.bg || "#fef08a";
+        ctx.strokeStyle = "rgba(0,0,0,0.25)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(item.x, item.y, w, h, 8);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#111827";
+        ctx.font = "600 14px Inter, Segoe UI, sans-serif";
+        ctx.textBaseline = "top";
+        const words = String(item.text || "Заметка").split(" ");
+        let line = "", yy = item.y + 12;
+        for (const word of words) {
+          const test = line ? line + " " + word : word;
+          if (ctx.measureText(test).width > w - 22 && line) {
+            ctx.fillText(line, item.x + 11, yy);
+            line = word;
+            yy += 18;
+          } else line = test;
+        }
+        if (line) ctx.fillText(line, item.x + 11, yy);
+      } else if (item.type === "img" && item.src) {
+        let img = this._imgCache.get(item.src);
+        if (!img) {
+          img = new Image();
+          img.onload = () => {
+            if (this._mounted && this._mounted.tab === "whiteboard" && this._mounted.onSync) this._mounted.onSync();
+          };
+          img.src = item.src;
+          this._imgCache.set(item.src, img);
+        }
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, item.x, item.y, item.w || 220, item.h || 150);
+        } else {
+          ctx.strokeStyle = "#5865f2";
+          ctx.strokeRect(item.x, item.y, item.w || 220, item.h || 150);
+        }
+      } else if (item.type === "tierlist") {
+        const rows = Array.isArray(item.rows) ? item.rows : TIER_DEFAULTS.map((t) => ({ ...t, entries: [] }));
+        const tw = item.w || 540, rowH = 58, lblW = 58;
+        const th = rows.length * rowH;
+        ctx.fillStyle = "#181a20";
+        ctx.strokeStyle = "#3f434e";
+        ctx.lineWidth = 2;
+        ctx.fillRect(item.x, item.y, tw, th);
+        ctx.strokeRect(item.x, item.y, tw, th);
+        rows.forEach((row, rIdx) => {
+          const ry = item.y + rIdx * rowH;
+          ctx.fillStyle = row.color || "#ff7f7f";
+          ctx.fillRect(item.x + 1, ry + 1, lblW - 2, rowH - 2);
+          ctx.fillStyle = "#111";
+          ctx.font = "800 18px Inter, Segoe UI, sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(String(row.label || "?").slice(0, 4), item.x + lblW / 2, ry + rowH / 2);
+          ctx.strokeStyle = "#2b2e38";
+          ctx.beginPath();
+          ctx.moveTo(item.x, ry + rowH);
+          ctx.lineTo(item.x + tw, ry + rowH);
+          ctx.stroke();
+
+          let ex = item.x + lblW + 8;
+          ctx.textAlign = "left";
+          for (const ent of (row.entries || [])) {
+            const ew = Math.min(120, Math.max(54, String(ent.label || "").length * 8 + 18));
+            if (ex + ew > item.x + tw - 6) break;
+            ctx.fillStyle = "#2b2f3a";
+            ctx.strokeStyle = "#4b5263";
+            ctx.beginPath();
+            ctx.roundRect(ex, ry + 8, ew, rowH - 16, 6);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = "#f2f3f5";
+            ctx.font = "600 12px Inter, Segoe UI, sans-serif";
+            ctx.fillText(String(ent.label || "Item").slice(0, 14), ex + 8, ry + rowH / 2);
+            ex += ew + 6;
+          }
+        });
+      }
+
+      if (isSelected) {
+        const b = this._getItemBounds(item);
+        if (b) {
+          ctx.strokeStyle = "#5865f2";
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([5, 4]);
+          ctx.strokeRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8);
+        }
+      }
+      ctx.restore();
+    }
+
+    _getItemBounds(item) {
+      if (!item) return null;
+      if (item.type === "pen" || item.type === "hl") {
+        const pts = item.pts || [];
+        if (!pts.length) return null;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const [px, py] of pts) {
+          if (px < x0) x0 = px; if (px > x1) x1 = px;
+          if (py < y0) y0 = py; if (py > y1) y1 = py;
+        }
+        return { x: x0 - 6, y: y0 - 6, w: Math.max(16, x1 - x0 + 12), h: Math.max(16, y1 - y0 + 12) };
+      }
+      if (item.type === "line" || item.type === "arrow") {
+        const x0 = Math.min(item.x, item.x2), y0 = Math.min(item.y, item.y2);
+        return { x: x0 - 6, y: y0 - 6, w: Math.max(16, Math.abs(item.x2 - item.x) + 12), h: Math.max(16, Math.abs(item.y2 - item.y) + 12) };
+      }
+      if (item.type === "text") {
+        const lines = String(item.text || "A").split("\n");
+        const fs = item.fs || 20;
+        const maxLen = Math.max(...lines.map((l) => l.length), 1);
+        return { x: item.x, y: item.y, w: maxLen * fs * 0.62, h: lines.length * fs * 1.3 };
+      }
+      if (item.type === "tierlist") {
+        const rows = Array.isArray(item.rows) ? item.rows : TIER_DEFAULTS;
+        return { x: item.x, y: item.y, w: item.w || 540, h: rows.length * 58 };
+      }
+      const rx = Math.min(item.x || 0, (item.x || 0) + (item.w || 160));
+      const ry = Math.min(item.y || 0, (item.y || 0) + (item.h || 100));
+      return { x: rx, y: ry, w: Math.abs(item.w || 160), h: Math.abs(item.h || 100) };
+    }
+
+    async renderWhiteboardPngBlob(chatId) {
+      const wb = this.getState(chatId).wb;
+      const items = wb.items || [];
+      let minX = 0, minY = 0, maxX = 960, maxY = 560;
+      if (items.length > 0) {
+        minX = Infinity; minY = Infinity; maxX = -Infinity; maxY = -Infinity;
+        for (const it of items) {
+          const b = this._getItemBounds(it);
+          if (!b) continue;
+          minX = Math.min(minX, b.x);
+          minY = Math.min(minY, b.y);
+          maxX = Math.max(maxX, b.x + b.w);
+          maxY = Math.max(maxY, b.y + b.h);
+        }
+        if (!isFinite(minX)) { minX = 0; minY = 0; maxX = 960; maxY = 560; }
+      }
+      const pad = 28;
+      const cw = Math.max(320, Math.min(2048, Math.ceil(maxX - minX + pad * 2)));
+      const ch = Math.max(200, Math.min(2048, Math.ceil(maxY - minY + pad * 2)));
+      const c = document.createElement("canvas");
+      c.width = cw;
+      c.height = ch;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#16181f";
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.translate(-minX + pad, -minY + pad);
+      for (const it of items) this._drawItemToCtx(ctx, it, false);
+      return await new Promise((resolve) => c.toBlob((blob) => resolve(blob), "image/png"));
+    }
+
+    _mountWhiteboard(containerEl, chatId) {
+      const s = this.getState(chatId);
+      const wb = s.wb;
+      let tool = "pen";
+      let color = "#ffffff";
+      let lw = 4;
+      let fillShape = false;
+      let panX = 0, panY = 0, zoom = 1;
+      let selectedId = null;
+      let drawing = null;
+      let panning = null;
+      let dragMove = null;
+      let spaceDown = false;
+
+      const COLORS = ["#ffffff", "#ef4444", "#f59e0b", "#22c55e", "#38bdf8", "#8b5cf6", "#ec4899"];
+      const TOOLS = [
+        ["select", "↖", "Выбрать и двигать"],
+        ["hand", "✋", "Перемещать холст"],
+        ["pen", "✏️", "Кисть"],
+        ["hl", "🖍️", "Маркер"],
+        ["line", "╱", "Линия"],
+        ["arrow", "↗", "Стрелка"],
+        ["rect", "▢", "Прямоугольник"],
+        ["ellipse", "◯", "Эллипс"],
+        ["text", "T", "Текст"],
+        ["sticky", "📝", "Стикер"],
+        ["tierlist", "🏆", "Тир-лист (S/A/B/C/D)"],
+        ["img", "🖼️", "Картинка"],
+        ["eraser", "🧹", "Ластик"]
+      ];
+
+      containerEl.innerHTML = `
+        <div class="tc-wb-wrap">
+          <div class="tc-wb-toolbar">
+            <div class="tc-wb-group">
+              ${TOOLS.map(([id, ico, tip]) => `<button type="button" class="tc-wb-btn ${tool === id ? "active" : ""}" data-wb-tool="${id}" title="${esc(tip)}">${ico}</button>`).join("")}
+            </div>
+            <div class="tc-wb-sep"></div>
+            <div class="tc-wb-group">
+              ${COLORS.map((c) => `<button type="button" class="tc-wb-swatch ${c === color ? "active" : ""}" data-wb-clr="${c}" style="background:${c}"></button>`).join("")}
+              <input id="tc-wb-clr-pick" type="color" value="${color}" title="Свой цвет" style="width:24px;height:24px;border:0;padding:0;background:none;cursor:pointer"/>
+              <input id="tc-wb-lw" type="range" min="2" max="24" value="${lw}" title="Толщина" style="width:68px"/>
+              <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--tc-text-secondary);cursor:pointer">
+                <input id="tc-wb-fill" type="checkbox"/><span>Заливка</span>
+              </label>
+            </div>
+            <div class="tc-wb-sep"></div>
+            <div class="tc-wb-group">
+              <button type="button" class="tc-wb-btn" id="tc-wb-undo" title="Отменить (Ctrl+Z)">↶</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-redo" title="Повторить (Ctrl+Y)">↷</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-del" title="Удалить выбранное">🗑️</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-clear" title="Очистить доску">Очистить</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-reset-vp" title="Сбросить масштаб">100%</button>
+            </div>
+            <div style="flex:1"></div>
+            <div class="tc-wb-group">
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-wb-save" style="height:28px;font-size:12px">💾 Сохранить</button>
+              <button type="button" class="tc-btn tc-btn-primary" id="tc-wb-send-chat" style="height:28px;font-size:12px">💬 Скинуть в чат</button>
+            </div>
+            <input id="tc-wb-img-file" type="file" accept="image/*" style="display:none"/>
+          </div>
+          <div class="tc-wb-canvas-host" id="tc-wb-host">
+            <canvas id="tc-wb-canvas"></canvas>
+            <div id="tc-wb-tier-bar" class="tc-wb-tier-bar" style="display:none"></div>
+          </div>
+        </div>
+      `;
+
+      const canvas = containerEl.querySelector("#tc-wb-canvas");
+      const host = containerEl.querySelector("#tc-wb-host");
+      const tierBar = containerEl.querySelector("#tc-wb-tier-bar");
+      const ctx = canvas.getContext("2d");
+
+      const toWorld = (clientX, clientY) => {
+        const r = canvas.getBoundingClientRect();
+        return [(clientX - r.left - panX) / zoom, (clientY - r.top - panY) / zoom];
+      };
+
+      const renderTierBar = () => {
+        const sel = selectedId && wb.items.find((it) => it.id === selectedId && it.type === "tierlist");
+        if (!sel) {
+          tierBar.style.display = "none";
+          return;
+        }
+        const rows = sel.rows || TIER_DEFAULTS;
+        tierBar.style.display = "flex";
+        tierBar.innerHTML = `
+          <span style="font-size:11px;font-weight:700;color:#fff">🏆 Тир-лист:</span>
+          <input id="tc-wb-tl-txt" class="tc-input" placeholder="Название элемента..." style="height:26px;font-size:12px;width:150px"/>
+          <select id="tc-wb-tl-row" class="tc-input" style="height:26px;font-size:12px;width:72px;padding:0 4px">
+            ${rows.map((r, i) => `<option value="${i}">${esc(r.label)}</option>`).join("")}
+          </select>
+          <button type="button" class="tc-btn tc-btn-primary" id="tc-wb-tl-add" style="height:26px;font-size:11px;padding:0 8px">+ Добавить</button>
+        `;
+        tierBar.querySelector("#tc-wb-tl-add").onclick = () => {
+          const inp = tierBar.querySelector("#tc-wb-tl-txt");
+          const rowIdx = parseInt(tierBar.querySelector("#tc-wb-tl-row").value, 10) || 0;
+          const label = String(inp.value || "").trim();
+          if (!label) return;
+          inp.value = "";
+          const copyRows = (sel.rows || []).map((r, i) => i === rowIdx
+            ? { ...r, entries: [...(r.entries || []), { id: uid(), label }] }
+            : r);
+          sel.rows = copyRows;
+          this._sendOp(chatId, "whiteboard", { a: "upd", item: sel });
+          redraw();
+        };
+      };
+
+      const redraw = () => {
+        const rc = host.getBoundingClientRect();
+        const cw = Math.max(300, Math.round(rc.width || 700));
+        const ch = Math.max(220, Math.round(rc.height || 480));
+        if (canvas.width !== cw || canvas.height !== ch) {
+          canvas.width = cw;
+          canvas.height = ch;
+        }
+        ctx.fillStyle = "#16181f";
+        ctx.fillRect(0, 0, cw, ch);
+
+        // Dot grid
+        const step = Math.max(16, 28 * zoom);
+        const ox = ((panX % step) + step) % step;
+        const oy = ((panY % step) + step) % step;
+        ctx.fillStyle = "rgba(255,255,255,0.08)";
+        for (let gx = ox; gx < cw; gx += step) {
+          for (let gy = oy; gy < ch; gy += step) {
+            ctx.fillRect(gx, gy, 1.5, 1.5);
+          }
+        }
+
+        ctx.save();
+        ctx.translate(panX, panY);
+        ctx.scale(zoom, zoom);
+        for (const it of wb.items) {
+          this._drawItemToCtx(ctx, it, it.id === selectedId);
+        }
+        if (drawing) {
+          this._drawItemToCtx(ctx, drawing, false);
+        }
+        // Collaborator cursors
+        const now = Date.now();
+        for (const [g, cur] of Object.entries(wb.cursors || {})) {
+          if (!cur || now - cur.at > 6000) continue;
+          ctx.fillStyle = cur.color || "#5865f2";
+          ctx.beginPath();
+          ctx.arc(cur.x, cur.y, 5 / zoom, 0, Math.PI * 2);
+          ctx.fill();
+          if (cur.name) {
+            ctx.font = `600 ${11 / zoom}px Inter, sans-serif`;
+            ctx.fillText(cur.name, cur.x + 8 / zoom, cur.y - 4 / zoom);
+          }
+        }
+        ctx.restore();
+      };
+
+      const insertImageSrc = async (srcOrFile) => {
+        const imgEl = await NS.Api._loadImageElement(srcOrFile).catch(() => null);
+        if (!imgEl) return;
+        const maxSide = 420;
+        const iw = imgEl.naturalWidth || imgEl.width || 240;
+        const ih = imgEl.naturalHeight || imgEl.height || 180;
+        const sc = Math.min(1, maxSide / Math.max(iw, ih));
+        const c = document.createElement("canvas");
+        c.width = Math.max(32, Math.round(iw * sc));
+        c.height = Math.max(32, Math.round(ih * sc));
+        c.getContext("2d").drawImage(imgEl, 0, 0, c.width, c.height);
+        const dataUrl = c.toDataURL("image/jpeg", 0.72);
+        const [wx, wy] = toWorld(host.getBoundingClientRect().left + 120, host.getBoundingClientRect().top + 100);
+        const item = { id: uid(), type: "img", x: wx, y: wy, w: Math.min(320, c.width), h: Math.min(240, c.height), src: dataUrl };
+        wb.undoStack.push({ t: "add", id: item.id });
+        wb.redoStack = [];
+        selectedId = item.id;
+        this._sendOp(chatId, "whiteboard", { a: "add", item });
+        redraw();
+      };
+
+      containerEl.querySelectorAll("[data-wb-tool]").forEach((b) => {
+        b.onclick = () => {
+          const id = b.dataset.wbTool;
+          if (id === "img") {
+            containerEl.querySelector("#tc-wb-img-file").click();
+            return;
+          }
+          if (id === "tierlist") {
+            const r = host.getBoundingClientRect();
+            const [wx, wy] = toWorld(r.left + 80, r.top + 80);
+            const item = {
+              id: uid(),
+              type: "tierlist",
+              x: Math.round(wx),
+              y: Math.round(wy),
+              w: 540,
+              rows: TIER_DEFAULTS.map((t) => ({ label: t.label, color: t.color, entries: [] }))
+            };
+            wb.undoStack.push({ t: "add", id: item.id });
+            wb.redoStack = [];
+            selectedId = item.id;
+            tool = "select";
+            containerEl.querySelectorAll("[data-wb-tool]").forEach((x) => x.classList.toggle("active", x.dataset.wbTool === tool));
+            this._sendOp(chatId, "whiteboard", { a: "add", item });
+            renderTierBar();
+            redraw();
+            return;
+          }
+          tool = id;
+          containerEl.querySelectorAll("[data-wb-tool]").forEach((x) => x.classList.toggle("active", x === b));
+        };
+      });
+
+      containerEl.querySelectorAll("[data-wb-clr]").forEach((b) => {
+        b.onclick = () => {
+          color = b.dataset.wbClr;
+          containerEl.querySelector("#tc-wb-clr-pick").value = color;
+          containerEl.querySelectorAll("[data-wb-clr]").forEach((x) => x.classList.toggle("active", x === b));
+        };
+      });
+      containerEl.querySelector("#tc-wb-clr-pick").oninput = (e) => { color = e.target.value; };
+      containerEl.querySelector("#tc-wb-lw").oninput = (e) => { lw = parseInt(e.target.value, 10) || 4; };
+      containerEl.querySelector("#tc-wb-fill").onchange = (e) => { fillShape = !!e.target.checked; };
+      containerEl.querySelector("#tc-wb-img-file").onchange = (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (f) insertImageSrc(f);
+        e.target.value = "";
+      };
+
+      const doUndo = () => {
+        const act = wb.undoStack.pop();
+        if (!act) return;
+        if (act.t === "add") {
+          const item = wb.items.find((x) => x.id === act.id);
+          if (item) {
+            wb.redoStack.push({ t: "add", item });
+            this._sendOp(chatId, "whiteboard", { a: "del", itemId: act.id });
+          }
+        }
+        redraw();
+      };
+      const doRedo = () => {
+        const act = wb.redoStack.pop();
+        if (!act) return;
+        if (act.t === "add" && act.item) {
+          wb.undoStack.push({ t: "add", id: act.item.id });
+          this._sendOp(chatId, "whiteboard", { a: "add", item: act.item });
+        }
+        redraw();
+      };
+      containerEl.querySelector("#tc-wb-undo").onclick = doUndo;
+      containerEl.querySelector("#tc-wb-redo").onclick = doRedo;
+      containerEl.querySelector("#tc-wb-del").onclick = () => {
+        if (!selectedId) return;
+        this._sendOp(chatId, "whiteboard", { a: "del", itemId: selectedId });
+        selectedId = null;
+        renderTierBar();
+        redraw();
+      };
+      containerEl.querySelector("#tc-wb-clear").onclick = () => {
+        this._sendOp(chatId, "whiteboard", { a: "clear" });
+        selectedId = null;
+        renderTierBar();
+        redraw();
+      };
+      containerEl.querySelector("#tc-wb-reset-vp").onclick = () => { panX = 0; panY = 0; zoom = 1; redraw(); };
+
+      containerEl.querySelector("#tc-wb-save").onclick = async () => {
+        const blob = await this.renderWhiteboardPngBlob(chatId);
+        if (!blob) return;
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `kimerra-whiteboard-${Date.now()}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        NS.UI && NS.UI.toast("Whiteboard сохранён в PNG", "success");
+      };
+
+      containerEl.querySelector("#tc-wb-send-chat").onclick = async () => {
+        const btn = containerEl.querySelector("#tc-wb-send-chat");
+        btn.disabled = true;
+        try {
+          const blob = await this.renderWhiteboardPngBlob(chatId);
+          if (!blob) throw new Error("Не удалось сформировать PNG");
+          const r = await NS.Api.sendImageToChat(chatId, blob, `whiteboard-${Date.now()}.png`);
+          if (r && r.method === "clipboard") {
+            NS.UI && NS.UI.toast("Картинка скопирована в буфер — нажмите Ctrl+V в чате", "info");
+          } else {
+            NS.UI && NS.UI.toast("Картинка отправлена в чат!", "success");
+          }
+        } catch (err) {
+          NS.UI && NS.UI.toast((err && err.message) || "Ошибка отправки", "error");
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      canvas.onmousedown = (e) => {
+        const [wx, wy] = toWorld(e.clientX, e.clientY);
+        if (e.button === 1 || tool === "hand" || spaceDown) {
+          panning = { sx: e.clientX, sy: e.clientY, ox: panX, oy: panY };
+          return;
+        }
+        if (tool === "select") {
+          const hit = wb.items.slice().reverse().find((it) => {
+            const b = this._getItemBounds(it);
+            return b && wx >= b.x && wx <= b.x + b.w && wy >= b.y && wy <= b.y + b.h;
+          });
+          selectedId = hit ? hit.id : null;
+          renderTierBar();
+          if (hit) {
+            dragMove = { item: hit, wx0: wx, wy0: wy, origX: hit.x || 0, origY: hit.y || 0, origX2: hit.x2 || 0, origY2: hit.y2 || 0, origPts: hit.pts ? hit.pts.map((p) => [...p]) : null };
+          }
+          redraw();
+          return;
+        }
+        if (tool === "eraser") {
+          const hit = wb.items.slice().reverse().find((it) => {
+            const b = this._getItemBounds(it);
+            return b && wx >= b.x && wx <= b.x + b.w && wy >= b.y && wy <= b.y + b.h;
+          });
+          if (hit) this._sendOp(chatId, "whiteboard", { a: "del", itemId: hit.id });
+          redraw();
+          return;
+        }
+        if (tool === "text" || tool === "sticky") {
+          const txt = typeof window.prompt === "function"
+            ? window.prompt(tool === "sticky" ? "Текст стикера:" : "Введите текст:", tool === "sticky" ? "Заметка" : "Текст")
+            : "Текст";
+          if (!txt) return;
+          const item = tool === "sticky"
+            ? { id: uid(), type: "sticky", x: Math.round(wx), y: Math.round(wy), w: 180, h: 120, bg: "#fef08a", text: txt }
+            : { id: uid(), type: "text", x: Math.round(wx), y: Math.round(wy), color, fs: Math.max(16, lw * 4), text: txt };
+          wb.undoStack.push({ t: "add", id: item.id });
+          wb.redoStack = [];
+          this._sendOp(chatId, "whiteboard", { a: "add", item });
+          redraw();
+          return;
+        }
+        if (tool === "pen" || tool === "hl") {
+          drawing = { id: uid(), type: tool, color, lw, pts: [[Math.round(wx), Math.round(wy)]] };
+        } else if (tool === "line" || tool === "arrow") {
+          drawing = { id: uid(), type: tool, color, lw, x: wx, y: wy, x2: wx, y2: wy };
+        } else if (tool === "rect" || tool === "ellipse") {
+          drawing = { id: uid(), type: tool, color, lw, fill: fillShape, x: wx, y: wy, w: 0, h: 0 };
+        }
+      };
+
+      const onWinMove = (e) => {
+        if (panning) {
+          panX = panning.ox + (e.clientX - panning.sx);
+          panY = panning.oy + (e.clientY - panning.sy);
+          redraw();
+          return;
+        }
+        const [wx, wy] = toWorld(e.clientX, e.clientY);
+        if (dragMove) {
+          const dx = wx - dragMove.wx0, dy = wy - dragMove.wy0;
+          const it = dragMove.item;
+          if (dragMove.origPts) {
+            it.pts = dragMove.origPts.map((p) => [Math.round(p[0] + dx), Math.round(p[1] + dy)]);
+          } else {
+            it.x = Math.round(dragMove.origX + dx);
+            it.y = Math.round(dragMove.origY + dy);
+            if (it.type === "line" || it.type === "arrow") {
+              it.x2 = Math.round(dragMove.origX2 + dx);
+              it.y2 = Math.round(dragMove.origY2 + dy);
+            }
+          }
+          redraw();
+          return;
+        }
+        if (drawing) {
+          if (drawing.pts) {
+            const last = drawing.pts[drawing.pts.length - 1];
+            if (!last || Math.hypot(wx - last[0], wy - last[1]) >= 2) drawing.pts.push([Math.round(wx), Math.round(wy)]);
+          } else if (drawing.type === "line" || drawing.type === "arrow") {
+            drawing.x2 = Math.round(wx); drawing.y2 = Math.round(wy);
+          } else {
+            drawing.w = Math.round(wx - drawing.x); drawing.h = Math.round(wy - drawing.y);
+          }
+          redraw();
+        }
+      };
+
+      const onWinUp = () => {
+        panning = null;
+        if (dragMove) {
+          const it = dragMove.item;
+          dragMove = null;
+          this._sendOp(chatId, "whiteboard", { a: "upd", item: it });
+        }
+        if (drawing) {
+          const finished = drawing;
+          drawing = null;
+          wb.undoStack.push({ t: "add", id: finished.id });
+          wb.redoStack = [];
+          this._sendOp(chatId, "whiteboard", { a: "add", item: finished });
+          redraw();
+        }
+      };
+
+      canvas.onwheel = (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.9;
+        const r = canvas.getBoundingClientRect();
+        const mx = e.clientX - r.left, my = e.clientY - r.top;
+        const nextZoom = Math.max(0.15, Math.min(4.0, zoom * factor));
+        panX = mx - (mx - panX) * (nextZoom / zoom);
+        panY = my - (my - panY) * (nextZoom / zoom);
+        zoom = nextZoom;
+        redraw();
+      };
+
+      const onPaste = (e) => {
+        const items = e.clipboardData && e.clipboardData.items;
+        if (!items) return;
+        for (const it of items) {
+          if (it.type && it.type.startsWith("image/")) {
+            const f = it.getAsFile();
+            if (f) { insertImageSrc(f); e.preventDefault(); break; }
+          }
+        }
+      };
+      const onKey = (e) => {
+        if (e.code === "Space" && document.activeElement?.tagName !== "INPUT") spaceDown = e.type === "keydown";
+        if (e.type === "keydown" && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); doUndo(); }
+        if (e.type === "keydown" && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); doRedo(); }
+      };
+
+      window.addEventListener("mousemove", onWinMove);
+      window.addEventListener("mouseup", onWinUp);
+      window.addEventListener("paste", onPaste);
+      window.addEventListener("keydown", onKey);
+      window.addEventListener("keyup", onKey);
+      const ro = new ResizeObserver(redraw);
+      ro.observe(host);
+      redraw();
+
+      this._mounted = {
+        chatId,
+        tab: "whiteboard",
+        container: containerEl,
+        onSync: () => { renderTierBar(); redraw(); },
+        cleanup: () => {
+          window.removeEventListener("mousemove", onWinMove);
+          window.removeEventListener("mouseup", onWinUp);
+          window.removeEventListener("paste", onPaste);
+          window.removeEventListener("keydown", onKey);
+          window.removeEventListener("keyup", onKey);
+          ro.disconnect();
+        }
+      };
+    }
+
+    // ==================== CINEMA + DANMAKU ====================
+    _spawnDanmaku(op) {
+      if (!this.danmakuEnabled) return;
+      const layer = document.querySelector("#tc-cin-danmaku");
+      if (!layer) return;
+      const lane = (this._danmakuLaneCursor++) % 8;
+      const el = document.createElement("div");
+      el.className = "tc-danmaku-item" + (op.gif ? " is-gif" : "");
+      el.style.top = `${6 + lane * 11}%`;
+      el.style.color = op.color || "#ffffff";
+      if (op.gif && /^https?:\/\//i.test(op.gif)) {
+        el.innerHTML = `<img src="${esc(op.gif)}" alt="" style="height:44px;border-radius:6px;vertical-align:middle"/> ${op.text ? `<span>${esc(op.text)}</span>` : ""}`;
+      } else if (op.badgeBg) {
+        el.innerHTML = `<span class="tc-danmaku-gif-badge" style="background:${esc(op.badgeBg)}">${esc(op.text)}</span>`;
+      } else {
+        el.textContent = `${op.emoji ? op.emoji + " " : ""}${op.text || ""}`;
+      }
+      layer.appendChild(el);
+      setTimeout(() => { try { el.remove(); } catch {} }, 6600);
+    }
+
+    _mountCinema(containerEl, chatId) {
+      const c = this.getState(chatId).cinema;
+      let dmColor = "#ffffff";
+      let drawerMode = null; // null | "emoji" | "gif"
+
+      const myName = () => {
+        const g = NS.Api.getMyGuid();
+        return (NS.Sync && NS.Sync.getDisplayName(chatId, g)) || "Участник";
+      };
+
+      const render = () => {
+        const m = c.media;
+        const calcPos = () => Math.max(0, (c.baseTimeSec || 0) + (c.playing && c.updatedAtMs ? ((Date.now() - c.updatedAtMs) / 1000) * (c.rate || 1) : 0));
+        containerEl.innerHTML = `
+          <div class="tc-cin-wrap">
+            <div class="tc-cin-topbar">
+              <input id="tc-cin-url" class="tc-input" placeholder="Вставьте ссылку (YouTube, Twitch, VK, Rutube, MP4)..." value="${esc(c.url || "")}" style="flex:1;height:32px;font-size:12px"/>
+              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-load" style="height:32px;font-size:12px">Открыть</button>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-qadd" style="height:32px;font-size:12px" title="Добавить в очередь">+ Очередь</button>
+              <button type="button" class="tc-pill-btn ${this.danmakuEnabled ? "active" : ""}" id="tc-cin-dm-tog" title="Вкл./выкл. летящий чат поверх видео">💬 Danmaku: ${this.danmakuEnabled ? "Вкл" : "Выкл"}</button>
+            </div>
+            <div class="tc-cin-stage" id="tc-cin-stage">
+              ${!m
+                ? `<div class="tc-cin-empty">
+                     <div style="font-size:38px">🎬</div>
+                     <div style="font-size:15px;font-weight:700;color:#fff">Кинотеатр Kimerra</div>
+                     <div style="font-size:12px;color:var(--tc-text-muted)">Вставьте ссылку на YouTube, Twitch, VK, Rutube или прямой видеофайл — все увидят и смогут управлять просмотром вместе</div>
+                   </div>`
+                : (m.kind === "video"
+                    ? `<video id="tc-cin-video" src="${esc(m.url)}" playsinline autoplay style="width:100%;height:100%;background:#000"></video>`
+                    : `<iframe id="tc-cin-frame" src="${esc(m.embedUrl)}" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen style="width:100%;height:100%;border:0;background:#000"></iframe>`)}
+              <div id="tc-cin-danmaku" class="tc-danmaku-layer" style="display:${this.danmakuEnabled ? "block" : "none"}"></div>
+            </div>
+            <div class="tc-cin-controls">
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-play" style="height:28px;font-size:12px">${c.playing ? "⏸ Пауза" : "▶ Играть"}</button>
+              <input id="tc-cin-seek" type="range" min="0" max="7200" step="1" value="${Math.round(calcPos())}" style="flex:1"/>
+              <span id="tc-cin-time" style="font-size:11px;color:var(--tc-text-muted);min-width:44px">${Math.floor(calcPos() / 60)}:${String(Math.floor(calcPos() % 60)).padStart(2, "0")}</span>
+              <select id="tc-cin-rate" class="tc-input" style="height:26px;font-size:11px;width:64px;padding:0 4px">
+                ${[0.5, 1, 1.25, 1.5, 2].map((r) => `<option value="${r}" ${Number(c.rate || 1) === r ? "selected" : ""}>${r}x</option>`).join("")}
+              </select>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-sync" style="height:28px;font-size:11px">🔄 Синхр.</button>
+              <span style="font-size:11px;color:var(--tc-text-muted)">🔊</span>
+              <input id="tc-cin-vol" type="range" min="0" max="100" value="${this.cinemaLocalVol}" style="width:70px" title="Локальная громкость"/>
+            </div>
+            <div class="tc-cin-danmaku-bar">
+              <input id="tc-cin-dm-in" class="tc-input" placeholder="Написать Danmaku поверх видео..." maxlength="80" style="flex:1;height:30px;font-size:12px"/>
+              <div style="display:flex;gap:4px">
+                ${["#ffffff", "#facc15", "#38bdf8", "#fb7185", "#4ade80"].map((clr) => `<button type="button" class="tc-wb-swatch ${dmColor === clr ? "active" : ""}" data-dm-clr="${clr}" style="background:${clr};width:18px;height:18px"></button>`).join("")}
+              </div>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-dm-emo" style="height:30px;font-size:12px">😀 Стикер</button>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-dm-gif" style="height:30px;font-size:12px">GIF</button>
+              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-dm-send" style="height:30px;font-size:12px">Пустить</button>
+            </div>
+            <div id="tc-cin-drawer" class="tc-cin-drawer" style="display:none"></div>
+          </div>
+        `;
+
+        const vid = containerEl.querySelector("#tc-cin-video");
+        const frm = containerEl.querySelector("#tc-cin-frame");
+        if (vid) {
+          vid.volume = this.cinemaLocalVol / 100;
+          const targetT = calcPos();
+          if (Math.abs((vid.currentTime || 0) - targetT) > 1.6) {
+            try { vid.currentTime = targetT; } catch {}
+          }
+          vid.playbackRate = c.rate || 1;
+          if (c.playing) vid.play().catch(() => {}); else vid.pause();
+        } else if (frm && c.media && c.media.kind === "youtube") {
+          const cmd = (f, args = []) => {
+            try { frm.contentWindow && frm.contentWindow.postMessage(JSON.stringify({ event: "command", func: f, args }), "*"); } catch {}
+          };
+          setTimeout(() => {
+            cmd(c.playing ? "playVideo" : "pauseVideo");
+            cmd("setVolume", [this.cinemaLocalVol]);
+          }, 500);
+        }
+
+        const loadUrlFn = (u) => {
+          const parsed = resolveMediaSource(u);
+          if (!parsed) return NS.UI && NS.UI.toast("Некорректная ссылка на видео/стрим", "warn");
+          this._sendOp(chatId, "cinema", { a: "load", url: u, media: parsed, title: parsed.provider, playing: true, t: 0, rate: 1, byName: myName() });
+          render();
+        };
+
+        containerEl.querySelector("#tc-cin-load").onclick = () => loadUrlFn(containerEl.querySelector("#tc-cin-url").value);
+        containerEl.querySelector("#tc-cin-qadd").onclick = () => {
+          const u = String(containerEl.querySelector("#tc-cin-url").value || "").trim();
+          if (u) this._sendOp(chatId, "cinema", { a: "qadd", qid: uid(), url: u, byName: myName() });
+        };
+        containerEl.querySelector("#tc-cin-dm-tog").onclick = () => {
+          this.setDanmakuEnabled(!this.danmakuEnabled);
+          render();
+        };
+        containerEl.querySelector("#tc-cin-play").onclick = () => {
+          const t = vid ? vid.currentTime : calcPos();
+          this._sendOp(chatId, "cinema", { a: "ctrl", playing: !c.playing, t, rate: c.rate || 1 });
+          render();
+        };
+        containerEl.querySelector("#tc-cin-seek").onchange = (e) => {
+          const t = parseInt(e.target.value, 10) || 0;
+          this._sendOp(chatId, "cinema", { a: "ctrl", t, playing: c.playing });
+          render();
+        };
+        containerEl.querySelector("#tc-cin-rate").onchange = (e) => {
+          this._sendOp(chatId, "cinema", { a: "ctrl", rate: parseFloat(e.target.value) || 1, t: calcPos() });
+          render();
+        };
+        containerEl.querySelector("#tc-cin-sync").onclick = render;
+        containerEl.querySelector("#tc-cin-vol").oninput = (e) => {
+          this.cinemaLocalVol = parseInt(e.target.value, 10) || 0;
+          try { localStorage.setItem("tc_cinema_vol", String(this.cinemaLocalVol)); } catch {}
+          if (vid) vid.volume = this.cinemaLocalVol / 100;
+        };
+
+        containerEl.querySelectorAll("[data-dm-clr]").forEach((b) => {
+          b.onclick = () => { dmColor = b.dataset.dmClr; containerEl.querySelectorAll("[data-dm-clr]").forEach((x) => x.classList.toggle("active", x === b)); };
+        });
+
+        const sendDm = (extra = {}) => {
+          const inp = containerEl.querySelector("#tc-cin-dm-in");
+          const text = String((extra.text !== undefined ? extra.text : inp.value) || "").trim().slice(0, 80);
+          if (!text && !extra.gif) return;
+          if (extra.text === undefined && inp) inp.value = "";
+          this._sendOp(chatId, "cinema", { a: "danmaku", text, color: dmColor, ...extra }, true);
+        };
+        containerEl.querySelector("#tc-cin-dm-send").onclick = () => sendDm();
+        containerEl.querySelector("#tc-cin-dm-in").onkeydown = (e) => { if (e.key === "Enter") sendDm(); };
+
+        const drawer = containerEl.querySelector("#tc-cin-drawer");
+        const toggleDrawer = (mode) => {
+          drawerMode = drawerMode === mode ? null : mode;
+          if (!drawerMode) { drawer.style.display = "none"; return; }
+          drawer.style.display = "flex";
+          if (drawerMode === "emoji") {
+            drawer.innerHTML = DANMAKU_STICKERS.map((em) => `<button type="button" class="tc-btn tc-btn-ghost" data-dm-pick="${em}" style="height:30px;padding:0 8px;font-size:17px">${em}</button>`).join("");
+            drawer.querySelectorAll("[data-dm-pick]").forEach((b) => {
+              b.onclick = () => { sendDm({ text: b.dataset.dmPick }); drawer.style.display = "none"; drawerMode = null; };
+            });
+          } else {
+            drawer.innerHTML = `
+              ${DANMAKU_GIFS.map((g) => `<button type="button" class="tc-danmaku-gif-badge" data-dm-gif-badge="${g.id}" style="background:${g.bg};border:0;cursor:pointer">${esc(g.label)}</button>`).join("")}
+              <input id="tc-cin-gif-url" class="tc-input" placeholder="Ссылка на .gif / .webp..." style="flex:1;height:28px;font-size:11px;min-width:160px"/>
+              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-gif-go" style="height:28px;font-size:11px">Отправить GIF</button>
+            `;
+            drawer.querySelectorAll("[data-dm-gif-badge]").forEach((b) => {
+              const g = DANMAKU_GIFS.find((x) => x.id === b.dataset.dmGifBadge);
+              b.onclick = () => { if (g) sendDm({ text: g.label, badgeBg: g.bg }); drawer.style.display = "none"; drawerMode = null; };
+            });
+            drawer.querySelector("#tc-cin-gif-go").onclick = () => {
+              const gu = String(drawer.querySelector("#tc-cin-gif-url").value || "").trim();
+              if (/^https?:\/\//i.test(gu)) { sendDm({ gif: gu, text: "" }); drawer.style.display = "none"; drawerMode = null; }
+            };
+          }
+        };
+        containerEl.querySelector("#tc-cin-dm-emo").onclick = () => toggleDrawer("emoji");
+        containerEl.querySelector("#tc-cin-dm-gif").onclick = () => toggleDrawer("gif");
+      };
+
+      render();
+      this._mounted = {
+        chatId,
+        tab: "cinema",
+        container: containerEl,
+        onSync: (op) => {
+          if (op && op.a === "danmaku") return;
+          render();
+        },
+        cleanup: () => {
+          const vid = containerEl.querySelector("#tc-cin-video");
+          if (vid) { try { vid.pause(); vid.src = ""; } catch {} }
+          const frm = containerEl.querySelector("#tc-cin-frame");
+          if (frm) { try { frm.src = "about:blank"; } catch {} }
+        }
+      };
+    }
+
+    // ==================== DJ DECK ====================
+    _syncDjAudioElement(chatId, d) {
+      if (this.isMuted(chatId, "dj")) {
+        this._stopDjAudio();
+        return;
+      }
+      const cur = d.queue[d.index] || null;
+      if (!cur || !cur.url) {
+        this._stopDjAudio();
+        return;
+      }
+      const volPct = Math.round(Math.max(0, Math.min(100, ((d.volume ?? 75) / 100) * this.djLocalVol)));
+      if (/youtube\.com|youtu\.be|soundcloud\.com/i.test(cur.url)) {
+        if (this._djAudio) { try { this._djAudio.pause(); this._djAudio.src = ""; } catch {} this._djAudio = null; }
+        if (!d.playing) {
+          const hostExisting = document.getElementById("tc-dj-embed-host");
+          const frExisting = hostExisting && hostExisting.querySelector("#tc-dj-embed-frame");
+          if (frExisting && /youtube\.com\/embed/i.test(frExisting.src)) {
+            try { frExisting.contentWindow && frExisting.contentWindow.postMessage(JSON.stringify({ event: "command", func: "pauseVideo", args: [] }), "*"); } catch {}
+          } else {
+            this._removeDjEmbed();
+          }
+          return;
+        }
+        let embedSrc = "";
+        const m = resolveMediaSource(cur.url);
+        if (m && m.kind === "youtube") {
+          embedSrc = m.embedUrl;
+        } else if (/soundcloud\.com/i.test(cur.url)) {
+          embedSrc = `https://w.soundcloud.com/player/?url=${encodeURIComponent(cur.url)}&auto_play=true&visual=false`;
+        }
+        if (!embedSrc) return;
+        let host = document.getElementById("tc-dj-embed-host");
+        if (!host) {
+          host = document.createElement("div");
+          host.id = "tc-dj-embed-host";
+          host.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;overflow:hidden;pointer-events:none;opacity:0";
+          host.innerHTML = `<iframe id="tc-dj-embed-frame" allow="autoplay" style="width:2px;height:2px;border:0"></iframe>`;
+          document.body.appendChild(host);
+        }
+        const fr = host.querySelector("#tc-dj-embed-frame");
+        if (fr) {
+          if (this._djEmbedUrl !== embedSrc) {
+            this._djEmbedUrl = embedSrc;
+            fr.src = embedSrc;
+          } else if (/youtube\.com\/embed/i.test(embedSrc)) {
+            try {
+              fr.contentWindow && fr.contentWindow.postMessage(JSON.stringify({ event: "command", func: "playVideo", args: [] }), "*");
+              fr.contentWindow && fr.contentWindow.postMessage(JSON.stringify({ event: "command", func: "setVolume", args: [volPct] }), "*");
+            } catch {}
+          }
+        }
+        return;
+      }
+      this._removeDjEmbed();
+      if (!this._djAudio) {
+        this._djAudio = new Audio();
+        this._djAudio.crossOrigin = "anonymous";
+      }
+      if (this._djAudio.src !== cur.url) {
+        this._djAudio.src = cur.url;
+      }
+      this._djAudio.volume = Math.max(0, Math.min(1, volPct / 100));
+      if (d.playing) {
+        this._djAudio.play().catch(() => {});
+      } else {
+        this._djAudio.pause();
+      }
+    }
+
+    _mountDj(containerEl, chatId) {
+      const d = this.getState(chatId).dj;
+      const myGuid = NS.Api.getMyGuid();
+      const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
+      const canMod = this._canControlDj(chatId, myGuid, view);
+
+      const render = () => {
+        const cur = d.queue[d.index] || null;
+        const canCtrl = this._canControlDj(chatId, NS.Api.getMyGuid(), NS.Sync ? NS.Sync.getChannelView(chatId) : null);
+        this._syncDjAudioElement(chatId, d);
+        const bars = Array.from({ length: 20 }, (_, i) => {
+          const h = d.playing ? (22 + ((i * 37) % 68)) : 12;
+          return `<div class="tc-dj-bar ${d.playing ? "anim" : ""}" style="height:${h}%;animation-delay:${(i % 6) * 90}ms"></div>`;
+        }).join("");
+
+        containerEl.innerHTML = `
+          <div class="tc-dj-wrap">
+            <div class="tc-dj-deck">
+              <div class="tc-dj-eq">${bars}</div>
+              <div class="tc-dj-now">
+                <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--tc-text-muted)">
+                  ${cur ? (d.playing ? "▶ Сейчас играет" : "⏸ На паузе") : "Очередь пуста"}
+                </div>
+                <div style="font-size:16px;font-weight:800;color:#fff" class="tc-ellipsis">${esc(cur ? cur.title : "Добавьте трек по ссылке или с диска")}</div>
+                ${cur && cur.addedByName ? `<div style="font-size:12px;color:var(--tc-text-muted)">Добавил(а): ${esc(cur.addedByName)}</div>` : ""}
+              </div>
+              <div class="tc-dj-ctrl-row">
+                <button type="button" class="tc-btn tc-btn-ghost" id="tc-dj-prev" ${!canCtrl || !cur ? "disabled" : ""}>⏮</button>
+                <button type="button" class="tc-btn tc-btn-primary" id="tc-dj-play" ${!canCtrl || !cur ? "disabled" : ""}>${d.playing ? "⏸ Пауза" : "▶ Играть"}</button>
+                <button type="button" class="tc-btn tc-btn-ghost" id="tc-dj-next" ${!canCtrl || !cur ? "disabled" : ""}>⏭</button>
+                <button type="button" class="tc-pill-btn ${d.shuffle ? "active" : ""}" id="tc-dj-shuf" ${!canCtrl ? "disabled" : ""}>🔀</button>
+                <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+                  <span style="font-size:11px;color:var(--tc-text-muted)">Дека:</span>
+                  <input id="tc-dj-vol" type="range" min="0" max="100" value="${d.volume ?? 75}" ${!canCtrl ? "disabled" : ""} style="width:86px"/>
+                  <span style="font-size:11px;color:var(--tc-text-muted)">Мой звук:</span>
+                  <input id="tc-dj-lvol" type="range" min="0" max="100" value="${this.djLocalVol}" style="width:76px"/>
+                </div>
+              </div>
+              ${!canCtrl ? `<div style="font-size:11px;color:#fcd34d">Управление декой доступно только админу и модераторам (треки в очередь может добавлять каждый)</div>` : ""}
+            </div>
+
+            <div class="tc-dj-addbar">
+              <input id="tc-dj-url" class="tc-input" placeholder="Ссылка на трек (.mp3/.ogg/стрим или YouTube)..." style="flex:1;height:32px;font-size:12px"/>
+              <input id="tc-dj-title" class="tc-input" placeholder="Название (необязательно)" style="width:170px;height:32px;font-size:12px"/>
+              <button type="button" class="tc-btn tc-btn-primary" id="tc-dj-add" style="height:32px;font-size:12px">+ Добавить</button>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-dj-file-btn" style="height:32px;font-size:12px">📁 Файл</button>
+              <input id="tc-dj-file" type="file" accept="audio/*" style="display:none"/>
+            </div>
+
+            <div class="tc-dj-queue tc-scroll">
+              ${d.queue.length === 0
+                ? `<div style="padding:18px;text-align:center;color:var(--tc-text-muted);font-size:12px">Очередь треков пуста</div>`
+                : d.queue.map((t, i) => `
+                    <div class="tc-dj-qrow ${i === d.index ? "active" : ""}">
+                      <span style="font-size:12px;color:var(--tc-text-muted);width:22px">${i === d.index ? "🔊" : i + 1}</span>
+                      <div style="flex:1;min-width:0">
+                        <div style="font-size:13px;font-weight:600;color:#fff" class="tc-ellipsis">${esc(t.title || t.url)}</div>
+                        <div style="font-size:11px;color:var(--tc-text-muted)">${esc(t.addedByName || "")}</div>
+                      </div>
+                      ${canCtrl ? `<button type="button" class="tc-icon-btn" data-dj-go="${i}" title="Включить">▶</button>` : ""}
+                      ${canCtrl ? `<button type="button" class="tc-icon-btn" data-dj-del="${esc(t.id)}" title="Удалить">✕</button>` : ""}
+                    </div>
+                  `).join("")}
+            </div>
+          </div>
+        `;
+
+        const addTrack = (url, title) => {
+          const clean = String(url || "").trim();
+          if (!clean) return;
+          const myN = (NS.Sync && NS.Sync.getDisplayName(chatId, NS.Api.getMyGuid())) || "Участник";
+          const guessTitle = String(title || "").trim() || clean.split("/").pop().split("?")[0].slice(0, 48) || "Трек";
+          this._sendOp(chatId, "dj", {
+            a: "add",
+            track: { id: uid(), title: guessTitle, url: clean, addedByGuid: NS.Api.getMyGuid(), addedByName: myN }
+          });
+          render();
+        };
+
+        containerEl.querySelector("#tc-dj-add").onclick = () => {
+          addTrack(containerEl.querySelector("#tc-dj-url").value, containerEl.querySelector("#tc-dj-title").value);
+        };
+        containerEl.querySelector("#tc-dj-file-btn").onclick = () => containerEl.querySelector("#tc-dj-file").click();
+        containerEl.querySelector("#tc-dj-file").onchange = (e) => {
+          const f = e.target.files && e.target.files[0];
+          if (!f) return;
+          if (f.size <= 300 * 1024) {
+            const fr = new FileReader();
+            fr.onload = () => addTrack(fr.result, f.name);
+            fr.readAsDataURL(f);
+          } else {
+            const blobUrl = URL.createObjectURL(f);
+            addTrack(blobUrl, f.name + " (лок.)");
+          }
+          e.target.value = "";
+        };
+
+        containerEl.querySelector("#tc-dj-play").onclick = () => {
+          this._sendOp(chatId, "dj", { a: "ctrl", playing: !d.playing });
+          render();
+        };
+        containerEl.querySelector("#tc-dj-prev").onclick = () => {
+          if (!d.queue.length) return;
+          const nextIdx = (d.index - 1 + d.queue.length) % d.queue.length;
+          this._sendOp(chatId, "dj", { a: "ctrl", index: nextIdx, playing: true, t: 0 });
+          render();
+        };
+        containerEl.querySelector("#tc-dj-next").onclick = () => {
+          if (!d.queue.length) return;
+          const nextIdx = d.shuffle ? Math.floor(Math.random() * d.queue.length) : ((d.index + 1) % d.queue.length);
+          this._sendOp(chatId, "dj", { a: "ctrl", index: nextIdx, playing: true, t: 0 });
+          render();
+        };
+        containerEl.querySelector("#tc-dj-shuf").onclick = () => {
+          this._sendOp(chatId, "dj", { a: "ctrl", shuffle: !d.shuffle });
+          render();
+        };
+        containerEl.querySelector("#tc-dj-vol").onchange = (e) => {
+          this._sendOp(chatId, "dj", { a: "ctrl", volume: parseInt(e.target.value, 10) || 0 });
+          this._syncDjAudioElement(chatId, d);
+        };
+        containerEl.querySelector("#tc-dj-lvol").oninput = (e) => {
+          this.djLocalVol = parseInt(e.target.value, 10) || 0;
+          try { localStorage.setItem("tc_dj_local_vol", String(this.djLocalVol)); } catch {}
+          this._syncDjAudioElement(chatId, d);
+        };
+        containerEl.querySelectorAll("[data-dj-go]").forEach((b) => {
+          b.onclick = () => { this._sendOp(chatId, "dj", { a: "ctrl", index: parseInt(b.dataset.djGo, 10) || 0, playing: true, t: 0 }); render(); };
+        });
+        containerEl.querySelectorAll("[data-dj-del]").forEach((b) => {
+          b.onclick = () => { this._sendOp(chatId, "dj", { a: "del", tid: b.dataset.djDel }); render(); };
+        });
+      };
+
+      render();
+      this._mounted = {
+        chatId,
+        tab: "dj",
+        container: containerEl,
+        onSync: () => render(),
+        cleanup: () => {}
+      };
+    }
+  }
+
+  NS.Activities = new ActivitiesEngine();
+})();

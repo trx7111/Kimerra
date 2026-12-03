@@ -500,6 +500,86 @@
       return "offline";
     }
 
+    isConsoleChat(chat) {
+      if (!chat) return false;
+      if (typeof chat.description === "string" && chat.description.includes("⟪TC:CONSOLE:")) return true;
+      if (NS.Sync && NS.Sync._knownConsoleChatIds && chat.chat_id && NS.Sync._knownConsoleChatIds.has(chat.chat_id)) return true;
+      return false;
+    }
+
+    async sendImageToChat(chatId, blob, fileName = "whiteboard.png") {
+      if (!blob || !chatId) return { ok: false, reason: "invalid_args" };
+      this.navigateToChat(chatId);
+      await new Promise((r) => setTimeout(r, 180));
+      const mainEl = document.querySelector(".yamb-Main") || document;
+      let sent = false;
+      let method = "none";
+
+      // 1. Try native msgClient upload/image helper if exposed
+      try {
+        if (this.msgClient && typeof this.msgClient.sendImage === "function") {
+          await this.msgClient.sendImage(chatId, blob);
+          return { ok: true, method: "msgClient" };
+        }
+      } catch {}
+
+      const file = new File([blob], fileName, { type: blob.type || "image/png" });
+
+      const clickSendInConfirm = async () => {
+        for (let i = 0; i < 12; i++) {
+          await new Promise((r) => setTimeout(r, 80));
+          const btn = document.querySelector(
+            "[data-test-tag='send-media-button'], [data-test-tag='upload-send'], [class*='MediaModal' i] button[type='submit'], [class*='ImagePreview' i] button[type='submit'], [role='dialog'] button[type='submit'], .yamb-compose [data-test-tag*='send']"
+          );
+          if (btn && !btn.disabled) {
+            btn.click();
+            return true;
+          }
+        }
+        return false;
+      };
+
+      // 2. Try hidden <input type="file"> inside Yandex Messenger pane
+      try {
+        const fileInp = mainEl.querySelector("input[type='file']");
+        if (fileInp && typeof DataTransfer === "function") {
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          fileInp.files = dt.files;
+          fileInp.dispatchEvent(new Event("change", { bubbles: true }));
+          method = "file_input";
+          sent = await clickSendInConfirm();
+          if (sent) return { ok: true, method };
+          return { ok: true, method: "file_input_attached" };
+        }
+      } catch {}
+
+      // 3. Try paste event on compose input
+      try {
+        const box = mainEl.querySelector("[contenteditable='true'], textarea");
+        if (box && typeof DataTransfer === "function" && typeof ClipboardEvent === "function") {
+          box.focus();
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
+          box.dispatchEvent(ev);
+          method = "paste";
+          sent = await clickSendInConfirm();
+          if (sent) return { ok: true, method };
+        }
+      } catch {}
+
+      // 4. Fallback: copy PNG image into system clipboard so user can Ctrl+V immediately
+      try {
+        if (navigator.clipboard && typeof ClipboardItem === "function") {
+          await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
+          return { ok: true, method: "clipboard" };
+        }
+      } catch {}
+
+      return { ok: sent, method };
+    }
+
     getGroupChats() {
       const st = this.getState();
       const map = new Map();

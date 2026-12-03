@@ -2,8 +2,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#include <shellapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <cwctype>
 #include <mutex>
 #include <string>
@@ -18,6 +22,8 @@ struct DetectedGame {
     std::string id;
     std::string name;
     std::string exe;
+    std::string icon;
+    std::wstring fullPathW;
 };
 
 class GameDetector {
@@ -203,6 +209,9 @@ public:
         }
 
         DetectedGame found = scanWindowsNow();
+        if (found.active && !found.fullPathW.empty()) {
+            found.icon = getOrExtractIcon(found.fullPathW);
+        }
         {
             std::lock_guard<std::mutex> lk(mtx_);
             cached_ = found;
@@ -212,7 +221,151 @@ public:
         }
     }
 
+    static std::string extractExeIconDataUrl(const std::wstring& exePath, int iconSize = 24) {
+        if (exePath.empty()) return "";
+        ensureGdipStarted();
+
+        SHFILEINFOW sfi{};
+        HICON hIcon = nullptr;
+        if (SHGetFileInfoW(exePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) {
+            hIcon = sfi.hIcon;
+        }
+        if (!hIcon) {
+            ExtractIconExW(exePath.c_str(), 0, &hIcon, nullptr, 1);
+        }
+        if (!hIcon) return "";
+
+        const int sz = (std::max)(16, (std::min)(48, iconSize));
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = sz;
+        bmi.bmiHeader.biHeight = -sz;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        void* maskBits = nullptr;
+        HDC scr = GetDC(nullptr);
+        HDC memDc = CreateCompatibleDC(scr);
+        HDC maskDc = CreateCompatibleDC(scr);
+        HBITMAP dib = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HBITMAP maskDib = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &maskBits, nullptr, 0);
+        std::string result;
+
+        if (dib && bits && maskDib && maskBits) {
+            HGDIOBJ old1 = SelectObject(memDc, dib);
+            std::memset(bits, 0, static_cast<size_t>(sz) * sz * 4);
+            DrawIconEx(memDc, 0, 0, hIcon, sz, sz, 0, nullptr, DI_NORMAL);
+            GdiFlush();
+            SelectObject(memDc, old1);
+
+            uint8_t* px = static_cast<uint8_t*>(bits);
+            const size_t totalPx = static_cast<size_t>(sz) * sz;
+            bool hasAlpha = false;
+            for (size_t i = 0; i < totalPx; ++i) {
+                if (px[i * 4 + 3] != 0) { hasAlpha = true; break; }
+            }
+            if (!hasAlpha) {
+                HGDIOBJ old2 = SelectObject(maskDc, maskDib);
+                std::memset(maskBits, 0xFF, totalPx * 4);
+                DrawIconEx(maskDc, 0, 0, hIcon, sz, sz, 0, nullptr, DI_MASK);
+                GdiFlush();
+                SelectObject(maskDc, old2);
+                const uint8_t* mp = static_cast<const uint8_t*>(maskBits);
+                for (size_t i = 0; i < totalPx; ++i) {
+                    px[i * 4 + 3] = (mp[i * 4] == 0) ? 255 : 0;
+                }
+            }
+
+            Gdiplus::Bitmap bmp(sz, sz, sz * 4, PixelFormat32bppARGB, px);
+            CLSID pngClsid{};
+            if (getPngEncoderClsid(&pngClsid)) {
+                IStream* pStream = nullptr;
+                if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &pStream)) && pStream) {
+                    if (bmp.Save(pStream, &pngClsid, nullptr) == Gdiplus::Ok) {
+                        HGLOBAL hMem = nullptr;
+                        if (SUCCEEDED(GetHGlobalFromStream(pStream, &hMem)) && hMem) {
+                            SIZE_T rawLen = GlobalSize(hMem);
+                            void* rawPtr = GlobalLock(hMem);
+                            if (rawPtr && rawLen > 0) {
+                                result = "data:image/png;base64," + base64Encode(static_cast<const uint8_t*>(rawPtr), rawLen);
+                            }
+                            if (rawPtr) GlobalUnlock(hMem);
+                        }
+                    }
+                    pStream->Release();
+                }
+            }
+        }
+
+        if (dib) DeleteObject(dib);
+        if (maskDib) DeleteObject(maskDib);
+        DeleteDC(memDc);
+        DeleteDC(maskDc);
+        ReleaseDC(nullptr, scr);
+        DestroyIcon(hIcon);
+        return result;
+    }
+
 private:
+    static void ensureGdipStarted() {
+        static std::once_flag once;
+        std::call_once(once, []() {
+            ULONG_PTR tok = 0;
+            Gdiplus::GdiplusStartupInput in;
+            Gdiplus::GdiplusStartup(&tok, &in, nullptr);
+        });
+    }
+
+    static bool getPngEncoderClsid(CLSID* outClsid) {
+        UINT num = 0, size = 0;
+        Gdiplus::GetImageEncodersSize(&num, &size);
+        if (size == 0 || num == 0) return false;
+        std::vector<uint8_t> buf(size);
+        auto* info = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+        if (Gdiplus::GetImageEncoders(num, size, info) != Gdiplus::Ok) return false;
+        for (UINT i = 0; i < num; ++i) {
+            if (info[i].MimeType && std::wcscmp(info[i].MimeType, L"image/png") == 0) {
+                *outClsid = info[i].Clsid;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static std::string base64Encode(const uint8_t* data, size_t len) {
+        static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((len + 2) / 3) * 4);
+        for (size_t i = 0; i < len; i += 3) {
+            uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+            if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+            if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+            out.push_back(kTbl[(v >> 18) & 0x3F]);
+            out.push_back(kTbl[(v >> 12) & 0x3F]);
+            out.push_back(i + 1 < len ? kTbl[(v >> 6) & 0x3F] : '=');
+            out.push_back(i + 2 < len ? kTbl[v & 0x3F] : '=');
+        }
+        return out;
+    }
+
+    std::string getOrExtractIcon(const std::wstring& exePathW) {
+        std::string key = toLowerAscii(wideToUtf8(exePathW));
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = iconCache_.find(key);
+            if (it != iconCache_.end()) return it->second;
+        }
+        std::string b64 = extractExeIconDataUrl(exePathW, 24);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (iconCache_.size() >= 64) iconCache_.clear();
+            iconCache_[key] = b64;
+        }
+        return b64;
+    }
+
     struct ScanCtx {
         DWORD selfPid = 0;
         DetectedGame match;
@@ -238,7 +391,8 @@ private:
             CloseHandle(hProc);
             if (!gotPath || pathLen == 0) return TRUE;
 
-            std::string fullPath = wideToUtf8(std::wstring(pathBuf, pathLen));
+            std::wstring fullPathW(pathBuf, pathLen);
+            std::string fullPath = wideToUtf8(fullPathW);
             size_t sl = fullPath.find_last_of("\\/");
             std::string exeName = (sl != std::string::npos) ? fullPath.substr(sl + 1) : fullPath;
 
@@ -248,6 +402,7 @@ private:
 
             DetectedGame g = matchGameProcess(exeName, fullPath, winTitle);
             if (g.active) {
+                g.fullPathW = std::move(fullPathW);
                 sc->match = std::move(g);
                 return FALSE;
             }
@@ -258,15 +413,21 @@ private:
 
     static std::string formatJson(const DetectedGame& g) {
         if (!g.active) return R"({"ok":true,"active":false})";
-        return std::string("{\"ok\":true,\"active\":true,\"id\":") + tc::jsonEscape(g.id) +
-               ",\"name\":" + tc::jsonEscape(g.name) +
-               ",\"exe\":" + tc::jsonEscape(g.exe) + "}";
+        std::string out = std::string("{\"ok\":true,\"active\":true,\"id\":") + tc::jsonEscape(g.id) +
+                          ",\"name\":" + tc::jsonEscape(g.name) +
+                          ",\"exe\":" + tc::jsonEscape(g.exe);
+        if (!g.icon.empty()) {
+            out += ",\"icon\":" + tc::jsonEscape(g.icon);
+        }
+        out += "}";
+        return out;
     }
 
     std::mutex mtx_;
     DetectedGame cached_{};
     bool hasCache_ = false;
     DWORD lastTick_ = 0;
+    std::unordered_map<std::string, std::string> iconCache_;
 };
 
 } // namespace tc
