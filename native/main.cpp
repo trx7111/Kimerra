@@ -20,6 +20,8 @@
 #include "overlay.h"
 #include "stream_preview.h"
 #include "hd_stream.h"
+#include "game_detect.h"
+#include "remote_input.h"
 #include "updater.h"
 #ifdef YT_PORTABLE
 #include "portable.h"
@@ -468,6 +470,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     tc::CdpInjector cdp;
     tc::HotkeyManager hotkeys;
+    tc::GameDetector gameDetector;
+    tc::RemoteInputInjector remoteInput;
     hotkeys.start(
         [&](const std::string& action, bool isDown) {
             if (isDown && action == "toggle_window") {
@@ -537,6 +541,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             cfg.cropBottom = tc::extractJsonInt(body, "cropBottom", 0);
             cfg.dpr = tc::extractJsonDouble(body, "dpr", 1.0);
             if (cfg.dpr < 0.75 || cfg.dpr > 4.0) cfg.dpr = 1.0;
+            cfg.dragging = tc::extractJsonBool(body, "dragging", false);
             callMgr.setDockConfig(cfg);
             return R"({"ok":true})";
         }
@@ -584,6 +589,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             return hdStream.startCapture(hcfg, cdp.getCdpPort(), cdp.getActiveWsUrl());
         }
         if (path == "/api/hdstream/stop") {
+            remoteInput.disableAndRelease();
             return hdStream.stopCapture();
         }
         if (path == "/api/hdstream/keyframe") {
@@ -621,6 +627,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (path == "/api/auth/ready") {
             callMgr.setAuthReady(true);
+            return R"({"ok":true})";
+        }
+        if (path == "/api/activity/current") {
+            return gameDetector.detectCurrentJson();
+        }
+        if (path == "/api/interactive/state") {
+            remoteInput.setConfigFromJson(body);
+            return std::string("{\"ok\":true,\"active\":") + (remoteInput.isActive() ? "true" : "false") + "}";
+        }
+        if (path == "/api/interactive/input") {
+            return remoteInput.injectJson(body);
+        }
+        if (path == "/api/interactive/release-all") {
+            remoteInput.releaseAll();
             return R"({"ok":true})";
         }
         if (path == "/api/clipboard/get") {
@@ -749,6 +769,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
             overlay.stop();
             streamPreview.stop();
+            remoteInput.disableAndRelease();
             hdStream.stop();
             callMgr.restoreAndPause();
             hotkeys.stop();
@@ -791,6 +812,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     deafener.setDeafened(false);
     overlay.stop();
     streamPreview.stop();
+    remoteInput.disableAndRelease();
     hdStream.stop();
     hotkeys.stop();
     cdp.stop();

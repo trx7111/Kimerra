@@ -205,12 +205,14 @@
       this._dismissedHdIds = new Set();
       this._rtcChunks = new Map();
       this._joinLeaveBusy = false;
+      this.showGameActivity = localStorage.getItem("tc_show_game_activity") !== "0";
+      this.currentGame = null;
       this.updaterState = {
         checking: false,
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.6",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.7",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -434,6 +436,10 @@
       }, HEARTBEAT_MS);
 
       this._startLiveSyncLoop();
+      this.refreshGameActivity(false).catch(() => {});
+      this._gamePollTimer = setInterval(() => {
+        this.refreshGameActivity(false).catch(() => {});
+      }, 5000);
 
       this._statusPollTimer = setInterval(async () => {
         const vCh = this.voiceChannelId || this.activeChannelId;
@@ -1474,12 +1480,16 @@
       const serverNow = NS.Api.getServerNowMs();
       const telecordPresence = new Map();
       const presenceByRoom = new Map();
+      const gameByGuid = new Map();
 
       for (const [guid, entry] of presByGuid.entries()) {
         const p = entry.data;
         const msgServerMs = getMsgServerMs(entry.msg);
         const presFreshMs = (typeof p.sts === "number" && p.sts > 1e11) ? p.sts : Math.max(msgServerMs, p.ts || 0);
         const ageMs = presFreshMs > 0 ? Math.max(0, serverNow - presFreshMs) : Math.max(0, Date.now() - (p.ts || 0));
+        const presGame = (p.game && typeof p.game === "object" && p.game.n && ageMs <= PRESENCE_TTL_MS)
+          ? { id: String(p.game.id || "game"), n: String(p.game.n).slice(0, 48) }
+          : null;
 
         const presRec = {
           guid,
@@ -1494,12 +1504,14 @@
           voiceProfile: p.voiceProfile || "standard",
           stream: !!p.stream || !!(p.hdStream && p.hdStream.id),
           hdStream: (p.hdStream && p.hdStream.id) ? p.hdStream : null,
+          game: presGame,
           speaking: !!p.speaking && !p.muted && !p.deafened && !serverMuted[guid] && (guid === myGuid ? this.selfSpeaking : ageMs <= SPEAKING_REMOTE_TTL_MS),
           msgServerMs: presFreshMs,
           ts: p.ts || 0
         };
 
         telecordPresence.set(guid, presRec);
+        if (presGame && presRec.online) gameByGuid.set(guid, presGame);
         const prevGlobal = this._latestPresenceByGuid.get(guid);
         if (!prevGlobal || presFreshMs >= (prevGlobal.msgServerMs || 0)) {
           this._latestPresenceByGuid.set(guid, presRec);
@@ -1510,6 +1522,11 @@
         if (!rooms.some((r) => r.id === presRec.roomId)) continue;
         if (!presenceByRoom.has(presRec.roomId)) presenceByRoom.set(presRec.roomId, []);
         presenceByRoom.get(presRec.roomId).push(presRec);
+      }
+      if (myGuid && this.showGameActivity && this.currentGame && this.currentGame.name) {
+        gameByGuid.set(myGuid, { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name).slice(0, 48) });
+      } else if (myGuid && !this.showGameActivity) {
+        gameByGuid.delete(myGuid);
       }
 
       // Ensure local user always shows in activeRoomId immediately even before server echo arrives
@@ -1529,6 +1546,9 @@
           voiceProfile: (this.audioPrefs && this.audioPrefs.voiceProfile) || "standard",
           stream: this.selfStreaming || !!this.selfHdStream,
           hdStream: (this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
+          game: (this.showGameActivity && this.currentGame && this.currentGame.name)
+            ? { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name).slice(0, 48) }
+            : null,
           speaking: this.selfSpeaking && !this.selfMuted && !this.selfDeafened && !serverMuted[myGuid],
           msgServerMs: serverNow,
           ts: Date.now()
@@ -1588,6 +1608,7 @@
         members,
         telecordPresence,
         presenceByRoom,
+        gameByGuid,
         cmd: rawState.cmd || null,
         cmds: cmdList
       };
@@ -1746,6 +1767,59 @@
       return NS.Api.getAvatarUrl(NS.Api.getUser(guid));
     }
 
+    getMemberGame(chatId, guid) {
+      if (!guid) return null;
+      if (guid === NS.Api.getMyGuid()) {
+        if (!this.showGameActivity || !this.currentGame || !this.currentGame.name) return null;
+        return { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name) };
+      }
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      if (view && view.gameByGuid && view.gameByGuid.has(guid)) {
+        return view.gameByGuid.get(guid);
+      }
+      const prev = this._latestPresenceByGuid.get(guid);
+      return (prev && prev.online && prev.game && prev.game.n) ? prev.game : null;
+    }
+
+    async refreshGameActivity(forcePublish = false) {
+      if (!this.showGameActivity) {
+        const had = !!this.currentGame;
+        this.currentGame = null;
+        if (had || forcePublish) {
+          const ch = this.voiceChannelId || this.activeChannelId;
+          if (ch) this.publishPresence(ch, !this.activeRoomId, false).catch(() => {});
+          this.emit();
+        }
+        return null;
+      }
+      const res = await NS.Api.nativeGameActivity().catch(() => null);
+      const next = (res && res.ok && res.active && res.name)
+        ? { id: String(res.id || "game"), name: String(res.name).slice(0, 48), exe: String(res.exe || "") }
+        : null;
+      const prevKey = this.currentGame ? `${this.currentGame.id}:${this.currentGame.name}` : "";
+      const nextKey = next ? `${next.id}:${next.name}` : "";
+      this.currentGame = next;
+      if (prevKey !== nextKey || forcePublish) {
+        const ch = this.voiceChannelId || this.activeChannelId;
+        if (ch) this.publishPresence(ch, !this.activeRoomId, false).catch(() => {});
+        this.emit();
+      }
+      return next;
+    }
+
+    async setShowGameActivity(flag) {
+      this.showGameActivity = !!flag;
+      localStorage.setItem("tc_show_game_activity", this.showGameActivity ? "1" : "0");
+      if (!this.showGameActivity) {
+        this.currentGame = null;
+        const ch = this.voiceChannelId || this.activeChannelId;
+        if (ch) await this.publishPresence(ch, !this.activeRoomId, false).catch(() => {});
+        this.emit();
+      } else {
+        await this.refreshGameActivity(true);
+      }
+    }
+
     getChannelAvatarUrl(chatId) {
       if (!chatId) return null;
       const st = NS.Api.getState();
@@ -1894,7 +1968,7 @@
       });
     }
 
-    async _sendEphemeralMessage(chatId, text, ttlMs = 22000) {
+    async _sendEphemeralMessage(chatId, text, ttlMs = 10000) {
       const res = await NS.Api.sendSilentMessage(chatId, text);
       if (res && res.timestamp) {
         setTimeout(() => {
@@ -2344,6 +2418,9 @@
         voiceProfile: isInRoom ? ((this.audioPrefs && this.audioPrefs.voiceProfile) || "standard") : "standard",
         stream: isInRoom ? (this.selfStreaming || !!this.selfHdStream) : false,
         hdStream: (isInRoom && this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
+        game: (this.showGameActivity && !goingOffline && this.currentGame && this.currentGame.name)
+          ? { id: String(this.currentGame.id || "game"), n: String(this.currentGame.name).slice(0, 48) }
+          : null,
         speaking: isInRoom && !effMuted && !this.selfDeafened && !!this.selfSpeaking,
         sts: serverNowMs,
         ts: Date.now()
@@ -2351,20 +2428,8 @@
       const text = PRES_PREFIX + JSON.stringify(payload);
       const myGuid = NS.Api.getMyGuid();
 
-      // Only edit existing presence message if it's still near the tail (within 25 newest msgs and < 10 min old)
-      let canEdit = false;
-      if (view.myPresMsg && view.myPresMsg.timestamp) {
-        const createdMs = view.myPresMsg.timestamp > 1e14 ? Math.floor(view.myPresMsg.timestamp / 1000) : view.myPresMsg.timestamp;
-        if (serverNowMs - createdMs < 600000) {
-          const map = this.fetchedMessagesByChat.get(chatId);
-          if (!map || map.size < 25) {
-            canEdit = true;
-          } else {
-            const recentTs = Array.from(map.keys()).sort((a, b) => b - a).slice(0, 25);
-            canEdit = recentTs.includes(view.myPresMsg.timestamp);
-          }
-        }
-      }
+      // Always reuse & edit existing presence message so chat history never accumulates status spam
+      let canEdit = !!(view.myPresMsg && view.myPresMsg.timestamp);
 
       try {
         let res = null;

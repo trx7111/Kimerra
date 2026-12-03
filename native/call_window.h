@@ -25,6 +25,7 @@ struct DockConfig {
     double vh = 0;
     int cropBottom = 0;
     double dpr = 1.0;
+    bool dragging = false;
 };
 
 struct CallStatus {
@@ -96,6 +97,9 @@ private:
     std::atomic<bool> authReady_{false};
     std::atomic<bool> appClosing_{false};
     std::atomic<bool> paused_{false};
+    std::atomic<bool> dockDirty_{false};
+    HWND cachedWebChild_ = nullptr;
+    DWORD lastWebChildTick_ = 0;
     HWINEVENTHOOK winEventHook_ = nullptr;
     std::atomic<bool> isScreenSharing_{false};
     std::atomic<int> micToggleOn_{-1};

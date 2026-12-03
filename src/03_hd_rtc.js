@@ -4,13 +4,13 @@
   const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
 
   const DEFAULT_PREFS = {
-    streamMode: "vdo",     // vdo | hd | telemost
+    streamMode: "hd",      // hd | interactive | telemost
     sourceId: "",          // last chosen monitor/window
     preset: "qhd60",       // hd60 | fhd60 | qhd60 | native60
     fps: 60,               // 30 | 60
     bitrate: 15000,        // kbps (4000..35000)
-    codec: "auto",         // auto | H264 | VP9 | AV1 (DXGI)
-    vdoCodec: "h264",      // h264 | vp9 | av1 (VDO.Ninja)
+    codec: "H264",         // auto | H264 | VP9 | AV1 (DXGI / VDO)
+    vdoCodec: "h264",      // h264 | vp9 | av1 (VDO Meshcast)
     meshcast: false,       // VDO.Ninja Meshcast SFU mode for 3+ viewers
     contentHint: "motion", // motion (игры 60 FPS) | detail (текст)
     audio: true,
@@ -22,9 +22,21 @@
     saturation: 0,         // -100..+100 (viewer enhancer)
     streamVolume: 100,     // 0..200 (%)
     showStats: true,
+    interactiveAccess: "request",     // request | open | view_only
+    interactiveQuality: "balanced",   // best | balanced | low_latency
+    interactiveKeyboard: true,
+    interactiveBlockDangerous: true,
+    interactiveShowCursor: true,
+    interactiveClipboard: false,
     customTurnUrl: "",
     customTurnUser: "",
     customTurnPass: ""
+  };
+
+  const INTERACTIVE_QUALITY = {
+    best:        { preset: "qhd60", fps: 60, bitrate: 18000, contentHint: "detail" },
+    balanced:    { preset: "fhd60", fps: 60, bitrate: 10000, contentHint: "motion" },
+    low_latency: { preset: "hd60",  fps: 60, bitrate: 6000,  contentHint: "motion" }
   };
 
   const PRESETS = {
@@ -218,6 +230,19 @@
       this._viewerJoinRetryTimer = null;
       this._viewerPendingIce = [];
       this._peerIceQueues = new Map();
+
+      // Interactive Remote Control state
+      this.ctrlChannels = new Map();       // streamer: viewerGuid -> RTCDataChannel
+      this.grantedControllers = new Set(); // streamer: allowed viewerGuids
+      this.pendingCtrlRequests = new Set();
+      this.remoteCursors = new Map();      // streamer: viewerGuid -> { nx, ny, down, at }
+      this.viewerCtrlDc = null;
+      this.viewerCtrlGranted = false;
+      this.viewerCtrlActive = false;
+      this.viewerCtrlAccessMode = "view_only";
+      this.viewerCtrlAllowKb = false;
+      this.viewerCtrlAllowClip = false;
+      this.viewerCtrlRequested = false;
 
       // Live stats HUD
       this.stats = { width: 0, height: 0, fps: 0, mbps: 0, rttMs: 0, codec: "", mode: "" };
@@ -431,7 +456,15 @@
 
     async startCapture(chatId, myGuid, opts = {}) {
       await this.stopAll();
+      const isInt = !!(opts && (opts.interactive || opts.engine === "interactive"));
       const merged = { ...this.prefs, ...(opts || {}) };
+      if (isInt) {
+        const qMeta = INTERACTIVE_QUALITY[merged.interactiveQuality] || INTERACTIVE_QUALITY.balanced;
+        merged.preset = opts.preset || qMeta.preset;
+        merged.fps = typeof opts.fps === "number" ? opts.fps : qMeta.fps;
+        merged.bitrate = typeof opts.bitrate === "number" ? opts.bitrate : qMeta.bitrate;
+        merged.contentHint = opts.contentHint || qMeta.contentHint;
+      }
       this.updatePrefs(opts || {});
 
       const p = PRESETS[merged.preset] || PRESETS.fhd60;
@@ -439,7 +472,7 @@
       const h = typeof opts.h === "number" ? opts.h : p.h;
       const fps = Number(merged.fps) === 30 ? 30 : 60;
       const bitrate = Math.max(4000, Math.min(35000, parseInt(merged.bitrate, 10) || 15000));
-      const streamId = "tc" + Math.random().toString(36).slice(2, 9);
+      const streamId = (isInt ? "ki" : "tc") + Math.random().toString(36).slice(2, 9);
 
       if (typeof MediaStreamTrackGenerator !== "function" || typeof VideoDecoder !== "function") {
         throw new Error("Встроенный WebCodecs недоступен в этой версии клиента");
@@ -456,6 +489,15 @@
         tracks.push(this.audioGen);
       }
 
+      const intMeta = isInt ? {
+        accessMode: (merged.interactiveAccess === "open" || merged.interactiveAccess === "view_only") ? merged.interactiveAccess : "request",
+        quality: merged.interactiveQuality || "balanced",
+        allowKeyboard: merged.interactiveKeyboard !== false,
+        blockDangerousKeys: merged.interactiveBlockDangerous !== false,
+        showRemoteCursor: merged.interactiveShowCursor !== false,
+        allowClipboard: !!merged.interactiveClipboard
+      } : null;
+
       this.localStream = new MediaStream(tracks);
       this.chatId = chatId;
       this.streaming = true;
@@ -466,18 +508,19 @@
       this.curH = 0;
       this.streamInfo = {
         id: streamId,
-        engine: "dxgi",
-        label: `${p.label} • ${fps} FPS`,
+        engine: isInt ? "interactive" : "dxgi",
+        label: isInt ? `Interactive ${p.label} • ${fps} FPS` : `${p.label} • ${fps} FPS`,
         w,
         h,
         fps,
         bitrate,
-        codec: merged.codec || "auto",
-        audio: !!merged.audio
+        codec: merged.codec || "H264",
+        audio: !!merged.audio,
+        interactive: intMeta
       };
 
       const res = await NS.Api.nativeHdStreamStart({
-        sourceId: opts.sourceId || "mon:0",
+        sourceId: opts.sourceId || merged.sourceId || "mon:0",
         width: w,
         height: h,
         fps,
@@ -489,6 +532,17 @@
       if (!res || !res.ok) {
         await this.stopAll();
         throw new Error("Не удалось запустить нативный захват экрана");
+      }
+      if (isInt && intMeta) {
+        await NS.Api.nativeInteractiveState({
+          enabled: true,
+          sourceId: opts.sourceId || merged.sourceId || "mon:0",
+          allowKeyboard: intMeta.allowKeyboard,
+          blockDangerous: intMeta.blockDangerousKeys,
+          allowClipboard: intMeta.allowClipboard
+        }).catch(() => {});
+      } else {
+        await NS.Api.nativeInteractiveState({ enabled: false }).catch(() => {});
       }
       if (res.wsPort > 0) {
         this._connectBinaryWs(res.wsPort);
@@ -629,6 +683,16 @@
         try { this.viewingPeer.close(); } catch {}
         this.viewingPeer = null;
       }
+      if (this.viewerCtrlDc) {
+        try { this.viewerCtrlDc.close(); } catch {}
+        this.viewerCtrlDc = null;
+      }
+      this.viewerCtrlGranted = false;
+      this.viewerCtrlActive = false;
+      this.viewerCtrlAccessMode = "view_only";
+      this.viewerCtrlAllowKb = false;
+      this.viewerCtrlAllowClip = false;
+      this.viewerCtrlRequested = false;
       this._viewerPendingIce = [];
       const pc = new RTCPeerConnection(this._getIceConfig());
       this.viewingPeer = pc;
@@ -656,6 +720,11 @@
         this._attachStreamIfMounted();
         this._setupViewerAudioGain();
         this.emit();
+      };
+      pc.ondatachannel = (ev) => {
+        if (ev && ev.channel && ev.channel.label === "kimerra-ctrl") {
+          this._bindViewerCtrlDc(ev.channel);
+        }
       };
       pc.oniceconnectionstatechange = () => {
         const st = pc.iceConnectionState;
@@ -713,6 +782,16 @@
         try { this.viewingPeer.close(); } catch {}
         this.viewingPeer = null;
       }
+      if (this.viewerCtrlDc) {
+        try { this.viewerCtrlDc.close(); } catch {}
+        this.viewerCtrlDc = null;
+      }
+      this.viewerCtrlGranted = false;
+      this.viewerCtrlActive = false;
+      this.viewerCtrlAccessMode = "view_only";
+      this.viewerCtrlAllowKb = false;
+      this.viewerCtrlAllowClip = false;
+      this.viewerCtrlRequested = false;
       if (this.remoteStream) {
         this.remoteStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
         this.remoteStream = null;
@@ -728,8 +807,19 @@
     async stopAll() {
       const wasStreaming = this.streaming;
       const wasVdo = !!(this.streamInfo && this.streamInfo.engine === "vdo");
+      const wasInt = !!(this.streamInfo && this.streamInfo.engine === "interactive");
       this.streaming = false;
       this.streamInfo = null;
+      for (const dc of this.ctrlChannels.values()) {
+        try { dc.close(); } catch {}
+      }
+      this.ctrlChannels.clear();
+      this.grantedControllers.clear();
+      this.pendingCtrlRequests.clear();
+      this.remoteCursors.clear();
+      if (wasInt) {
+        await NS.Api.nativeInteractiveState({ enabled: false }).catch(() => {});
+      }
       if (this._binWs) {
         try { this._binWs.close(); } catch {}
         this._binWs = null;
@@ -796,7 +886,14 @@
         const pc = this.viewerPeers.get(fromGuid);
         this.viewerPeers.delete(fromGuid);
         this._peerIceQueues.delete(fromGuid);
+        const dc = this.ctrlChannels.get(fromGuid);
+        if (dc) { try { dc.close(); } catch {} this.ctrlChannels.delete(fromGuid); }
+        const wasCtrl = this.grantedControllers.delete(fromGuid);
+        this.pendingCtrlRequests.delete(fromGuid);
+        this.remoteCursors.delete(fromGuid);
+        if (wasCtrl) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
         try { pc && pc.close(); } catch {}
+        if (wasCtrl) this.emit();
       } else if (payload.t === "offer" && this.viewing && this.viewingInfo && payload.id === this.viewingInfo.id) {
         if (this._viewerJoinRetryTimer) { clearInterval(this._viewerJoinRetryTimer); this._viewerJoinRetryTimer = null; }
         const pc = this.viewingPeer;
@@ -853,6 +950,12 @@
           pc.addTrack(trk, this.localStream);
         }
       }
+      if (this.streamInfo && this.streamInfo.engine === "interactive") {
+        try {
+          const dc = pc.createDataChannel("kimerra-ctrl", { ordered: true });
+          this._bindHostCtrlDc(viewerGuid, dc);
+        } catch {}
+      }
 
       this._applyCodecPreference(pc);
       this._tuneSenders(pc);
@@ -864,7 +967,14 @@
         } else if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
           this.viewerPeers.delete(viewerGuid);
           this._peerIceQueues.delete(viewerGuid);
+          const dc = this.ctrlChannels.get(viewerGuid);
+          if (dc) { try { dc.close(); } catch {} this.ctrlChannels.delete(viewerGuid); }
+          const wasCtrl = this.grantedControllers.delete(viewerGuid);
+          this.pendingCtrlRequests.delete(viewerGuid);
+          this.remoteCursors.delete(viewerGuid);
+          if (wasCtrl) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
           try { pc.close(); } catch {}
+          if (wasCtrl) this.emit();
         }
       };
 
@@ -1123,6 +1233,227 @@
 
     compactSdp(sdp, audioKbps = 256, videoKbps = 15000) {
       return compactSdp(sdp, audioKbps, videoKbps);
+    }
+
+    // ---------- Interactive Remote Control (RustDesk-style DataChannel) ----------
+    _pushAclToViewer(viewerGuid) {
+      const dc = this.ctrlChannels.get(viewerGuid);
+      const im = (this.streamInfo && this.streamInfo.interactive) || {};
+      if (!dc || dc.readyState !== "open") return;
+      try {
+        dc.send(JSON.stringify({
+          t: "acl",
+          accessMode: im.accessMode || "request",
+          granted: this.grantedControllers.has(viewerGuid),
+          allowKeyboard: im.allowKeyboard !== false,
+          allowClipboard: !!im.allowClipboard
+        }));
+      } catch {}
+    }
+
+    _bindHostCtrlDc(viewerGuid, dc) {
+      const old = this.ctrlChannels.get(viewerGuid);
+      if (old && old !== dc) { try { old.close(); } catch {} }
+      this.ctrlChannels.set(viewerGuid, dc);
+
+      dc.onopen = () => {
+        const im = (this.streamInfo && this.streamInfo.interactive) || {};
+        if (im.accessMode === "open") {
+          this.grantedControllers.add(viewerGuid);
+          this.pendingCtrlRequests.delete(viewerGuid);
+        }
+        this._pushAclToViewer(viewerGuid);
+        this.emit();
+      };
+
+      dc.onmessage = (ev) => {
+        let msg = null;
+        try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
+        if (!msg || !msg.t || !this.streaming || !this.streamInfo || this.streamInfo.engine !== "interactive") return;
+        const im = this.streamInfo.interactive || {};
+        if (msg.t === "ctrl-req") {
+          if (im.accessMode === "open") {
+            this.grantedControllers.add(viewerGuid);
+            this._pushAclToViewer(viewerGuid);
+          } else if (im.accessMode === "request") {
+            this.pendingCtrlRequests.add(viewerGuid);
+          } else {
+            this._pushAclToViewer(viewerGuid);
+          }
+          this.emit();
+          return;
+        }
+        if (msg.t === "input" && msg.evt) {
+          if (!this.grantedControllers.has(viewerGuid)) return;
+          const e = msg.evt;
+          if (typeof e.nx === "number" && typeof e.ny === "number" && im.showRemoteCursor !== false) {
+            this.remoteCursors.set(viewerGuid, {
+              nx: Math.max(0, Math.min(1, e.nx)),
+              ny: Math.max(0, Math.min(1, e.ny)),
+              clickAt: e.t === "down" ? Date.now() : ((this.remoteCursors.get(viewerGuid) || {}).clickAt || 0),
+              at: Date.now()
+            });
+            this.emit();
+          }
+          if ((e.t === "keydown" || e.t === "keyup") && im.allowKeyboard === false) return;
+          if (e.t === "clip" && !im.allowClipboard) return;
+          NS.Api.nativeInteractiveInput(e).catch(() => {});
+        }
+      };
+
+      dc.onclose = () => {
+        if (this.ctrlChannels.get(viewerGuid) === dc) this.ctrlChannels.delete(viewerGuid);
+        const was = this.grantedControllers.delete(viewerGuid);
+        this.pendingCtrlRequests.delete(viewerGuid);
+        this.remoteCursors.delete(viewerGuid);
+        if (was) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+        this.emit();
+      };
+    }
+
+    _bindViewerCtrlDc(dc) {
+      if (this.viewerCtrlDc && this.viewerCtrlDc !== dc) {
+        try { this.viewerCtrlDc.close(); } catch {}
+      }
+      this.viewerCtrlDc = dc;
+      this.viewerCtrlAccessMode = (this.viewingInfo && this.viewingInfo.interactive && this.viewingInfo.interactive.accessMode) || "request";
+
+      dc.onmessage = (ev) => {
+        let msg = null;
+        try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
+        if (!msg || msg.t !== "acl") return;
+        this.viewerCtrlAccessMode = msg.accessMode || "request";
+        const wasGranted = this.viewerCtrlGranted;
+        this.viewerCtrlGranted = !!msg.granted;
+        this.viewerCtrlAllowKb = !!msg.allowKeyboard;
+        this.viewerCtrlAllowClip = !!msg.allowClipboard;
+        if (!this.viewerCtrlGranted) {
+          this.viewerCtrlActive = false;
+        } else {
+          this.viewerCtrlRequested = false;
+          if (!wasGranted) this.viewerCtrlActive = true;
+        }
+        this.emit();
+      };
+
+      dc.onclose = () => {
+        if (this.viewerCtrlDc === dc) this.viewerCtrlDc = null;
+        this.viewerCtrlGranted = false;
+        this.viewerCtrlActive = false;
+        this.emit();
+      };
+    }
+
+    requestControl() {
+      if (!this.viewing || !this.viewerCtrlDc || this.viewerCtrlDc.readyState !== "open") return false;
+      this.viewerCtrlRequested = true;
+      try {
+        this.viewerCtrlDc.send(JSON.stringify({ t: "ctrl-req" }));
+      } catch {
+        return false;
+      }
+      this.emit();
+      return true;
+    }
+
+    toggleViewerControlActive(force) {
+      if (!this.viewerCtrlGranted) return false;
+      this.viewerCtrlActive = (typeof force === "boolean") ? force : !this.viewerCtrlActive;
+      this.emit();
+      return this.viewerCtrlActive;
+    }
+
+    sendInteractiveInput(evt) {
+      if (!this.viewing || !this.viewerCtrlGranted || !this.viewerCtrlActive) return false;
+      if (!this.viewerCtrlDc || this.viewerCtrlDc.readyState !== "open") return false;
+      try {
+        this.viewerCtrlDc.send(JSON.stringify({ t: "input", evt }));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    grantController(viewerGuid) {
+      if (!viewerGuid) return;
+      this.pendingCtrlRequests.delete(viewerGuid);
+      this.grantedControllers.add(viewerGuid);
+      this._pushAclToViewer(viewerGuid);
+      this.emit();
+    }
+
+    denyController(viewerGuid) {
+      if (!viewerGuid) return;
+      this.pendingCtrlRequests.delete(viewerGuid);
+      this.grantedControllers.delete(viewerGuid);
+      this._pushAclToViewer(viewerGuid);
+      this.emit();
+    }
+
+    revokeController(viewerGuid) {
+      if (!viewerGuid) return;
+      this.pendingCtrlRequests.delete(viewerGuid);
+      this.grantedControllers.delete(viewerGuid);
+      this.remoteCursors.delete(viewerGuid);
+      this._pushAclToViewer(viewerGuid);
+      NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+      this.emit();
+    }
+
+    revokeAllControllers() {
+      this.pendingCtrlRequests.clear();
+      const guids = Array.from(this.grantedControllers);
+      this.grantedControllers.clear();
+      this.remoteCursors.clear();
+      for (const g of guids) this._pushAclToViewer(g);
+      for (const g of this.ctrlChannels.keys()) this._pushAclToViewer(g);
+      NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+      this.emit();
+    }
+
+    mapVideoClientToNorm(videoEl, clientX, clientY) {
+      if (!videoEl) return null;
+      const r = videoEl.getBoundingClientRect();
+      if (!r || r.width <= 1 || r.height <= 1) return null;
+      const vw = videoEl.videoWidth || r.width;
+      const vh = videoEl.videoHeight || r.height;
+      const elemAspect = r.width / r.height;
+      const vidAspect = vw / vh;
+      let dispW = r.width, dispH = r.height, offX = 0, offY = 0;
+      if (vidAspect > elemAspect) {
+        dispW = r.width;
+        dispH = r.width / vidAspect;
+        offY = (r.height - dispH) / 2;
+      } else {
+        dispH = r.height;
+        dispW = r.height * vidAspect;
+        offX = (r.width - dispW) / 2;
+      }
+      const nx = (clientX - (r.left + offX)) / Math.max(1, dispW);
+      const ny = (clientY - (r.top + offY)) / Math.max(1, dispH);
+      return {
+        nx: Math.max(0, Math.min(1, nx)),
+        ny: Math.max(0, Math.min(1, ny))
+      };
+    }
+
+    setInteractiveAccessMode(mode) {
+      if (!this.streamInfo || this.streamInfo.engine !== "interactive" || !this.streamInfo.interactive) return;
+      const norm = (mode === "open" || mode === "view_only") ? mode : "request";
+      this.streamInfo.interactive.accessMode = norm;
+      this.updatePrefs({ interactiveAccess: norm });
+      if (norm === "view_only") {
+        this.revokeAllControllers();
+      } else if (norm === "open") {
+        this.pendingCtrlRequests.clear();
+        for (const g of this.ctrlChannels.keys()) {
+          this.grantedControllers.add(g);
+          this._pushAclToViewer(g);
+        }
+      } else {
+        for (const g of this.ctrlChannels.keys()) this._pushAclToViewer(g);
+      }
+      this.emit();
     }
   }
 

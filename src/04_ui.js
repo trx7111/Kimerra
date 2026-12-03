@@ -113,6 +113,43 @@
     return Array.from(raw)[0] ? Array.from(raw)[0].slice(0, 16) : "";
   }
 
+  const GAME_ICON_META = {
+    cs2: { g: "🎯", c: "#f59e0b" },
+    dota2: { g: "⚔️", c: "#ef4444" },
+    valorant: { g: "⚡", c: "#ff4655" },
+    lol: { g: "🏆", c: "#eab308" },
+    gtav: { g: "🚘", c: "#22c55e" },
+    rdr2: { g: "🤠", c: "#dc2626" },
+    cyberpunk: { g: "🦾", c: "#facc15" },
+    rust: { g: "🛢️", c: "#ea580c" },
+    tarkov: { g: "🪖", c: "#a3a3a3" },
+    pubg: { g: "🪂", c: "#f59e0b" },
+    apex: { g: "🔺", c: "#ef4444" },
+    fortnite: { g: "⛏️", c: "#38bdf8" },
+    wot: { g: "🛡️", c: "#f97316" },
+    warthunder: { g: "✈️", c: "#94a3b8" },
+    eldenring: { g: "💍", c: "#fbbf24" },
+    bg3: { g: "🐉", c: "#a855f7" },
+    minecraft: { g: "🟩", c: "#4ade80" },
+    roblox: { g: "🧱", c: "#e2e8f0" },
+    genshin: { g: "✨", c: "#60a5fa" },
+    hsr: { g: "🚄", c: "#818cf8" },
+    deadlock: { g: "🔮", c: "#c084fc" },
+    overwatch: { g: "🛡️", c: "#fb923c" },
+    rl: { g: "⚽", c: "#3b82f6" }
+  };
+
+  function gameBadgeHtml(game, compact = true) {
+    if (!game || (!game.n && !game.name)) return "";
+    const gName = game.n || game.name;
+    const gId = String(game.id || "game").toLowerCase();
+    const meta = GAME_ICON_META[gId] || { g: "🎮", c: "#60a5fa" };
+    if (compact) {
+      return `<span class="tc-game-badge" style="--tc-game-clr:${meta.c}" title="Играет в ${esc(gName)}"><span class="tc-game-glyph">${meta.g}</span></span>`;
+    }
+    return `<span class="tc-game-badge tc-game-badge-full" style="--tc-game-clr:${meta.c}" title="Играет в ${esc(gName)}"><span class="tc-game-glyph">${meta.g}</span><span>${esc(gName)}</span></span>`;
+  }
+
   function statusLabel(st) {
     if (st === "online") return "В сети";
     if (st === "away") return "Отошёл";
@@ -144,6 +181,7 @@
       this.accent = localStorage.getItem("tc_accent") || "#5865f2";
       this.sidebarWidth = Math.max(190, Math.min(440, parseInt(localStorage.getItem("tc_sidebar_width") || "244", 10) || 244));
       this.chatWidth = Math.max(240, Math.min(620, parseInt(localStorage.getItem("tc_chat_width") || "356", 10) || 356));
+      this.uiScale = Math.max(80, Math.min(130, parseInt(localStorage.getItem("tc_ui_scale") || "100", 10) || 100));
       this._suppressRailClickUntil = 0;
       this.sysPrefs = { gpuAccel: true, autoStart: false };
       this.gpuRestartNeeded = false;
@@ -162,8 +200,11 @@
       this.audioPopoverMode = "mic";
       this._micLevelUnsub = null;
       this.hdEnhancerOpen = false;
+      this.hdVolOpen = false;
       this.els = {};
       this._dockTimer = null;
+      this._dockRaf = null;
+      this._isResizing = false;
       this._chatObserver = null;
       this._scanChatDom = null;
       this._lastDockKey = "";
@@ -419,10 +460,16 @@
       this.setupChatObserver();
       this.setupPopupObserver();
       if (NS.HdRtc && typeof NS.HdRtc.onChange === "function") {
-        NS.HdRtc.onChange(() => this.updateHdHud());
+        NS.HdRtc.onChange(() => {
+          this.updateHdHud();
+          this.updateInteractiveHud();
+        });
       }
 
-      window.addEventListener("resize", () => this.scheduleDockSync());
+      window.addEventListener("resize", () => {
+        this._positionSettingsPanel();
+        this.scheduleDockSync();
+      });
       document.addEventListener("fullscreenchange", () => {
         if (!document.fullscreenElement && this.stageMode === "fullscreen") {
           this.setStageMode("embedded");
@@ -467,17 +514,20 @@
         e.preventDefault();
         const startX = e.clientX;
         const startW = this.sidebarWidth || 244;
+        const scale = (this.uiScale || 100) / 100;
+        this._isResizing = true;
         document.body.classList.add("tc-resizing-sidebar");
         const shield = document.createElement("div");
         shield.className = "tc-drag-shield";
         document.body.appendChild(shield);
 
         const onMove = (ev) => {
-          const dx = ev.clientX - startX;
+          const dx = (ev.clientX - startX) / scale;
           const next = Math.max(190, Math.min(440, Math.round(startW + dx)));
           if (next === this.sidebarWidth) return;
           this.sidebarWidth = next;
-          this.applyThemePrefs();
+          document.documentElement.style.setProperty("--tc-sidebar-width", `${next}px`);
+          if (typeof this._positionSettingsPanel === "function") this._positionSettingsPanel();
           const swVal = document.getElementById("tc-sidebar-w-val");
           if (swVal) swVal.textContent = String(next);
           const swRng = document.getElementById("tc-sidebar-w-range");
@@ -485,6 +535,7 @@
           this.scheduleDockSync();
         };
         const onUp = () => {
+          this._isResizing = false;
           document.body.classList.remove("tc-resizing-sidebar");
           shield.remove();
           window.removeEventListener("mousemove", onMove, true);
@@ -515,17 +566,19 @@
         e.preventDefault();
         const startX = e.clientX;
         const startW = this.chatWidth || 356;
+        const scale = (this.uiScale || 100) / 100;
+        this._isResizing = true;
         document.body.classList.add("tc-resizing");
         const shield = document.createElement("div");
         shield.className = "tc-drag-shield";
         document.body.appendChild(shield);
 
         const onMove = (ev) => {
-          const dx = startX - ev.clientX;
+          const dx = (startX - ev.clientX) / scale;
           const next = Math.max(240, Math.min(620, Math.round(startW + dx)));
           if (next === this.chatWidth) return;
           this.chatWidth = next;
-          this.applyThemePrefs();
+          document.documentElement.style.setProperty("--tc-chat-width", `${next}px`);
           const cwVal = document.getElementById("tc-chat-w-val");
           if (cwVal) cwVal.textContent = String(next);
           const cwRng = document.getElementById("tc-chat-w-range");
@@ -533,6 +586,7 @@
           this.scheduleDockSync();
         };
         const onUp = () => {
+          this._isResizing = false;
           document.body.classList.remove("tc-resizing");
           shield.remove();
           window.removeEventListener("mousemove", onMove, true);
@@ -582,6 +636,27 @@
       document.documentElement.style.setProperty("--tc-blurple-hover", darkenHex(this.accent, 18));
       document.documentElement.style.setProperty("--tc-sidebar-width", `${this.sidebarWidth}px`);
       document.documentElement.style.setProperty("--tc-chat-width", `${this.chatWidth}px`);
+      document.documentElement.style.setProperty("--tc-ui-scale", String((this.uiScale || 100) / 100));
+      this._positionSettingsPanel();
+    }
+
+    _positionSettingsPanel() {
+      const z = (this.uiScale || 100) / 100;
+      const sbEl = document.getElementById("tc-channel-sidebar") || this.els?.sidebar;
+      let rightPx = 0;
+      if (sbEl) {
+        try {
+          rightPx = sbEl.getBoundingClientRect().right;
+        } catch {}
+      }
+      if (!rightPx || rightPx < 100) {
+        rightPx = (68 + (this.sidebarWidth || 244)) * z;
+      }
+      const leftCss = Math.max(0, Math.round(rightPx / z));
+      const hasUpd = document.body.classList.contains("tc-has-upd-banner");
+      const topCss = hasUpd ? Math.round(38 / z) : 0;
+      document.documentElement.style.setProperty("--tc-settings-left", `${leftCss}px`);
+      document.documentElement.style.setProperty("--tc-settings-top", `${topCss}px`);
     }
 
     applyShellClasses() {
@@ -655,7 +730,7 @@
       }
       if (!NS.Api.blockYandexNotifications) return;
       document.querySelectorAll(".ui-popup, [role='dialog'], [class*='onboarding' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='promo' i]").forEach((el) => {
-        if (!el || (el.id && el.id.startsWith("tc-")) || el.closest("#tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) return;
+        if (!el || (el.id && el.id.startsWith("tc-")) || el.closest(".yamb-Main, #tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) return;
         const txt = el.textContent || "";
         const cls = String(el.className || "");
         if (/Ширину колонок можно менять|Потяните границу списка чатов|А что ещё\?/i.test(txt) ||
@@ -768,6 +843,10 @@
     }
 
     forceSyncDockNow() {
+      if (this._dockRaf) {
+        cancelAnimationFrame(this._dockRaf);
+        this._dockRaf = null;
+      }
       if (this._dockTimer) {
         clearTimeout(this._dockTimer);
         this._dockTimer = null;
@@ -776,11 +855,19 @@
     }
 
     scheduleDockSync() {
-      if (this._dockTimer) clearTimeout(this._dockTimer);
-      this._dockTimer = setTimeout(() => {
-        this._dockTimer = null;
-        this._syncDockNow();
-      }, 45);
+      if (this._dockRaf) return;
+      if (typeof requestAnimationFrame === "function") {
+        this._dockRaf = requestAnimationFrame(() => {
+          this._dockRaf = null;
+          this._syncDockNow();
+        });
+      } else {
+        if (this._dockTimer) clearTimeout(this._dockTimer);
+        this._dockTimer = setTimeout(() => {
+          this._dockTimer = null;
+          this._syncDockNow();
+        }, 16);
+      }
     }
 
     _syncDockNow() {
@@ -858,9 +945,10 @@
         vw: window.innerWidth || 0,
         vh: window.innerHeight || 0,
         cropBottom,
-        dpr
+        dpr,
+        dragging: !!this._isResizing
       };
-      const key = `${payload.occluded ? 1 : 0}:${payload.x}:${payload.y}:${payload.w}:${payload.h}:${payload.vw}x${payload.vh}:${payload.cropBottom}`;
+      const key = `${payload.occluded ? 1 : 0}:${payload.dragging ? 1 : 0}:${payload.x}:${payload.y}:${payload.w}:${payload.h}:${payload.vw}x${payload.vh}:${payload.cropBottom}`;
       if (key !== this._lastDockKey) {
         this._lastDockKey = key;
         NS.Api.nativeDock(payload);
@@ -897,152 +985,117 @@
       const mainEl = document.querySelector(".yamb-Main");
       if (!mainEl || this._chatObserver) return;
 
+      const msgRowSel = "article.message, [data-test-tag='message-item'], .yamb-message-row";
+      const hasTcMarker = (txt) =>
+        !!txt && (
+          txt.includes("⟪TC:") ||
+          txt.includes(NS.PROTOCOL.STATE_PREFIX) ||
+          txt.includes(NS.PROTOCOL.PRES_PREFIX) ||
+          txt.includes(NS.PROTOCOL.CMD_PREFIX) ||
+          txt.includes(NS.PROTOCOL.AVATAR_PREFIX) ||
+          txt.includes(NS.PROTOCOL.MOD_PREFIX) ||
+          txt.includes(NS.PROTOCOL.TIP_PREFIX) ||
+          txt.includes(NS.PROTOCOL.RTC_PREFIX)
+        );
+
+      const isSafeStripToHide = (el) => {
+        if (!el || el === mainEl || el.nodeType !== 1) return false;
+        if (el.matches && el.matches(".yamb-chat, .yamb-conversation, .yamb-timeline, .yamb-messages, .yamb-chat-header, .yamb-compose, [data-test-tag='chat-window'], [data-test-tag*='message-list'], [data-test-tag='chat-messages'], [class*='conversation' i], [class*='timeline' i]")) {
+          return false;
+        }
+        if (el.querySelector && el.querySelector(msgRowSel + ", textarea, [contenteditable='true'], input, .yamb-conversation, .yamb-timeline")) {
+          return false;
+        }
+        try {
+          const rc = el.getBoundingClientRect();
+          if (rc && rc.height > 92) return false;
+        } catch {}
+        return true;
+      };
+
       const scan = () => {
-        const chId = !NS.Sync.homeMode ? NS.Sync.activeChannelId : null;
-        const view = chId ? NS.Sync.channelCache.get(chId) : null;
         const isChanMode = !NS.Sync.homeMode && !this.classicMode;
 
-        const hasTcMarker = (txt) =>
-          !!txt && (
-            txt.includes("⟪TC:") ||
-            txt.includes(NS.PROTOCOL.STATE_PREFIX) ||
-            txt.includes(NS.PROTOCOL.PRES_PREFIX) ||
-            txt.includes(NS.PROTOCOL.CMD_PREFIX) ||
-            txt.includes(NS.PROTOCOL.AVATAR_PREFIX) ||
-            txt.includes(NS.PROTOCOL.MOD_PREFIX) ||
-            txt.includes(NS.PROTOCOL.TIP_PREFIX) ||
-            txt.includes(NS.PROTOCOL.RTC_PREFIX)
-          );
-
-        const isProtectedContainer = (el) => {
-          if (!el || el === mainEl) return true;
-          if (el.matches && el.matches("article.message, [data-test-tag='message-item'], .yamb-message-row, textarea, [contenteditable='true']")) {
-            return false;
-          }
-          if (el.matches && el.matches(".yamb-conversation, .yamb-timeline, .yamb-messages, [data-test-tag='chat-window'], [data-test-tag*='message-list'], [data-test-tag='chat-messages'], [class*='conversation' i], [class*='timeline' i]")) {
-            return true;
-          }
-          if (el.querySelector && el.querySelector("article.message, [data-test-tag='message-item'], .yamb-message-row, textarea, [contenteditable='true'], .yamb-conversation")) {
-            return true;
-          }
-          try {
-            const rc = el.getBoundingClientRect();
-            if (rc && rc.height > 180) return true;
-          } catch {}
-          return false;
-        };
-
-        mainEl.querySelectorAll("[data-tc-hidden='1']").forEach((el) => {
-          el.removeAttribute("data-tc-hidden");
-        });
-
-        // Walk text nodes so protocol markers are hidden on individual messages/small pin headers (never message list containers!)
-        try {
-          const walker = document.createTreeWalker(mainEl, NodeFilter.SHOW_TEXT);
-          let tn;
-          while ((tn = walker.nextNode())) {
-            const val = tn.nodeValue || "";
-            if (!hasTcMarker(val)) continue;
-            const parentEl = tn.parentElement;
-            if (!parentEl) continue;
-            const msgRow = parentEl.closest("article.message, [data-test-tag='message-item'], .yamb-message-row");
-            if (msgRow) {
-              msgRow.setAttribute("data-tc-hidden", "1");
-              continue;
-            }
-            const pinBox = parentEl.closest("[data-test-tag*='pin'], [class*='pinned' i], [class*='pin-panel' i]");
-            if (pinBox && !isProtectedContainer(pinBox)) {
-              pinBox.setAttribute("data-tc-hidden", "1");
-            }
-          }
-        } catch {}
-
-        const articles = mainEl.querySelectorAll("article.message, [data-test-tag='message-item'], .yamb-message-row");
-        articles.forEach((art) => {
+        // 1. Only hide leaf message rows that contain protocol markers (or channel-mode call system noise)
+        mainEl.querySelectorAll(msgRowSel).forEach((art) => {
+          if (art.querySelector && art.querySelector(msgRowSel)) return;
           const txt = art.textContent || "";
-          const hideGroupCallSys = isChanMode && (txt.includes("начал(а) групповой звонок") || txt.includes("Групповой звонок завершился"));
-          if (hasTcMarker(txt) || hideGroupCallSys) {
-            art.setAttribute("data-tc-hidden", "1");
-          }
-        });
-
-        const pins = mainEl.querySelectorAll("[data-test-tag='pinned-message'], [data-test-tag*='pinned'], [class*='pinned' i], .yamb-pinned-message");
-        pins.forEach((p) => {
-          if (isProtectedContainer(p)) return;
-          const txt = p.textContent || "";
           if (hasTcMarker(txt)) {
-            p.setAttribute("data-tc-hidden", "1");
-            const wrap = p.closest("[class*='pinned-message-container'], [class*='pinned' i]");
-            if (wrap && !isProtectedContainer(wrap)) wrap.setAttribute("data-tc-hidden", "1");
+            if (art.getAttribute("data-tc-hidden") !== "1") {
+              art.setAttribute("data-tc-hidden", "1");
+            }
+            if (art.hasAttribute("data-tc-hidden-mode")) art.removeAttribute("data-tc-hidden-mode");
+            return;
+          }
+          const isGroupCallSys = txt.includes("начал(а) групповой звонок") || txt.includes("Групповой звонок завершился");
+          if (isChanMode && isGroupCallSys) {
+            art.setAttribute("data-tc-hidden", "1");
+            art.setAttribute("data-tc-hidden-mode", "chan");
+          } else if (art.getAttribute("data-tc-hidden-mode") === "chan") {
+            art.removeAttribute("data-tc-hidden");
+            art.removeAttribute("data-tc-hidden-mode");
           }
         });
 
-        // Hide right-chat header call icon and "Идёт групповой звонок" / pinned ⟪TC: bars in channel mode
+        // 2. Hide compact pinned-message strips containing ⟪TC: markers (never containers)
+        mainEl.querySelectorAll("[data-test-tag='pinned-message'], [data-test-tag*='pin'], [class*='pinned' i], .yamb-pinned-message").forEach((el) => {
+          if (!isSafeStripToHide(el)) return;
+          const txt = el.textContent || "";
+          if (hasTcMarker(txt)) {
+            el.setAttribute("data-tc-hidden", "1");
+          }
+        });
+
+        // 3. Hide right-chat header group-call button and "Идёт групповой звонок" bar strictly in channel mode
         const hdr = mainEl.querySelector(".yamb-chat-header");
         if (hdr) {
           hdr.querySelectorAll(".ui-icon-button:not([data-test-tag])").forEach((b) => {
-            if (isChanMode) b.setAttribute("data-tc-hidden", "1");
+            if (isChanMode) {
+              b.setAttribute("data-tc-hidden", "1");
+              b.setAttribute("data-tc-hidden-mode", "chan");
+            } else if (b.getAttribute("data-tc-hidden-mode") === "chan") {
+              b.removeAttribute("data-tc-hidden");
+              b.removeAttribute("data-tc-hidden-mode");
+            }
           });
         }
         const chatWin = mainEl.querySelector("[data-test-tag='chat-window']");
         if (chatWin) {
           Array.from(chatWin.children).forEach((el) => {
-            if (isProtectedContainer(el) || el.classList.contains("yamb-chat-header")) return;
+            if (el.classList.contains("yamb-chat-header") || !isSafeStripToHide(el)) return;
             const txt = el.textContent || "";
-            if (hasTcMarker(txt) || txt.includes("Идёт групповой звонок") || (txt.includes("Присоединиться") && txt.includes("участник"))) {
-              if (isChanMode || hasTcMarker(txt)) el.setAttribute("data-tc-hidden", "1");
-            }
-          });
-        }
-
-        if (view && (view.nicks || view.customAvatars)) {
-          const st = NS.Api.getState();
-          const nameToGuid = new Map();
-          for (const u of [...Object.values((st && st.users) || {}), ...NS.Api.extraUsers.values()]) {
-            if (!u || !u.guid) continue;
-            const nm = u.display_name || u.public_name || u.nickname;
-            if (nm) nameToGuid.set(nm.trim(), u.guid);
-          }
-          const authors = mainEl.querySelectorAll(
-            "[class*='author'], [class*='sender'], [data-test-tag='message-author-name']"
-          );
-          authors.forEach((el) => {
-            if (!el.dataset.tcOrigName) {
-              el.dataset.tcOrigName = (el.textContent || "").trim();
-            }
-            const orig = el.dataset.tcOrigName;
-            const guid = nameToGuid.get(orig);
-            if (!guid) return;
-            const custom = view.nicks && view.nicks[guid];
-            const isAdm = view.adminGuid === guid;
-            const wantText = custom || orig;
-            if (el.firstChild && el.firstChild.nodeType === Node.TEXT_NODE) {
-              if (el.firstChild.nodeValue !== wantText) el.firstChild.nodeValue = wantText;
-            } else if (!el.querySelector(".tc-chat-crown")) {
-              el.textContent = wantText;
-            }
-            if (isAdm && !el.querySelector(".tc-chat-crown")) {
-              const cr = document.createElement("span");
-              cr.className = "tc-chat-crown";
-              cr.title = "Администратор канала";
-              cr.innerHTML = ICONS.crown(12);
-              el.appendChild(cr);
-            }
-            const custAv = view.customAvatars && view.customAvatars[guid];
-            if (custAv) {
-              const row = el.closest("article, .yamb-message-row, [class*='message']");
-              const avImg = row && row.querySelector("img[class*='avatar'], .yamb-avatar img, [data-test-tag*='avatar'] img");
-              if (avImg && avImg.getAttribute("src") !== custAv) {
-                avImg.setAttribute("src", custAv);
-              }
+            const isGroupCallBanner = txt.includes("Идёт групповой звонок") || (txt.includes("Присоединиться") && txt.includes("участник"));
+            if (hasTcMarker(txt)) {
+              el.setAttribute("data-tc-hidden", "1");
+            } else if (isChanMode && isGroupCallBanner) {
+              el.setAttribute("data-tc-hidden", "1");
+              el.setAttribute("data-tc-hidden-mode", "chan");
+            } else if (el.getAttribute("data-tc-hidden-mode") === "chan") {
+              el.removeAttribute("data-tc-hidden");
+              el.removeAttribute("data-tc-hidden-mode");
             }
           });
         }
       };
 
       this._scanChatDom = scan;
-      this._chatObserver = new MutationObserver(() => scan());
-      this._chatObserver.observe(mainEl, { childList: true, subtree: true, characterData: true });
+      let scanRaf = 0;
+      const scheduleScan = () => {
+        if (scanRaf) return;
+        if (typeof requestAnimationFrame === "function") {
+          scanRaf = requestAnimationFrame(() => {
+            scanRaf = 0;
+            try { scan(); } catch {}
+          });
+        } else {
+          scanRaf = setTimeout(() => {
+            scanRaf = 0;
+            try { scan(); } catch {}
+          }, 16);
+        }
+      };
+      this._chatObserver = new MutationObserver(() => scheduleScan());
+      this._chatObserver.observe(mainEl, { childList: true, subtree: true });
       scan();
     }
 
@@ -1183,6 +1236,7 @@
         btn.onclick = () => {
           if (Date.now() < this._suppressRailClickUntil) return;
           if (tipEl) tipEl.style.display = "none";
+          if (this.settingsOpen) this.closeSettings();
           if (this.stageMode === "fullscreen") this.setStageMode("embedded");
           NS.Sync.setActiveChannel(btn.dataset.chatId);
         };
@@ -1254,13 +1308,20 @@
       const homeBtn = rail.querySelector("[data-act='home']");
       if (homeBtn) homeBtn.onclick = () => {
         if (tipEl) tipEl.style.display = "none";
+        if (this.settingsOpen) this.closeSettings();
         if (this.stageMode === "fullscreen") this.setStageMode("embedded");
         NS.Sync.setHomeMode();
       };
       rail.querySelector("[data-act='create-join']").onclick = () => this.openCreateOrJoinModal();
       const clsBtn = rail.querySelector("[data-act='classic-mode']");
-      if (clsBtn) clsBtn.onclick = () => this.setClassicMode(true);
-      rail.querySelector("[data-act='settings']").onclick = () => this.openSettings("account");
+      if (clsBtn) clsBtn.onclick = () => {
+        if (this.settingsOpen) this.closeSettings();
+        this.setClassicMode(true);
+      };
+      rail.querySelector("[data-act='settings']").onclick = () => {
+        if (this.settingsOpen) this.closeSettings();
+        else this.openSettings("account");
+      };
     }
 
     renderSidebar() {
@@ -1383,6 +1444,7 @@
                         ${avUrl ? `<img src="${esc(avUrl)}" alt="" onerror="this.parentNode.textContent='${esc(initials(dName))}'"/>` : esc(initials(dName))}
                       </div>
                       <span class="tc-voice-user-name">${esc(dName)}</span>
+                      ${gameBadgeHtml(occ.game || NS.Sync.getMemberGame(chId, occ.guid), true)}
                       ${isOccAdmin ? `<span class="tc-admin-crown" title="Админ">${ICONS.crown(11)}</span>` : ""}
                     </div>
                     <div class="tc-voice-flags">
@@ -1425,6 +1487,8 @@
               const subTxt = roleLabel ? `${roleLabel} • ${statusLabel(dotCls)}` : statusLabel(dotCls);
               const isLocMuted = guid !== myGuid && NS.Sync.isUserLocallyMuted(guid);
               const avUrl = NS.Sync.getMemberAvatarUrl(chId, guid);
+              const mGame = dotCls !== "offline" ? NS.Sync.getMemberGame(chId, guid) : null;
+              const subDisplay = mGame ? `🎮 ${mGame.n || mGame.name}` : subTxt;
               bodyHtml += `
                 <div class="tc-member-row ${dotCls === "offline" ? "offline" : ""}" data-tc-ctx="member" data-tc-popout="1" data-guid="${esc(guid)}">
                   <div class="tc-member-left">
@@ -1435,9 +1499,10 @@
                     <div class="tc-member-info">
                       <div class="tc-member-name">
                         <span>${esc(dName)}</span>
+                        ${gameBadgeHtml(mGame, true)}
                         ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(12)}</span>` : (role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
                       </div>
-                      <div class="tc-member-sub">${esc(subTxt)}</div>
+                      <div class="tc-member-sub ${mGame ? "playing" : ""}">${esc(subDisplay)}</div>
                     </div>
                   </div>
                   ${isLocMuted ? `<span class="tc-flag-muted" title="Заглушён локально">${ICONS.volumeOff(13)}</span>` : ""}
@@ -1671,7 +1736,10 @@
       if (micMenuBtn) micMenuBtn.onclick = (e) => { e.stopPropagation(); this.openAudioPopover("mic", micMenuBtn); };
       const audioMenuBtn = sb.querySelector("[data-act='audio-menu']");
       if (audioMenuBtn) audioMenuBtn.onclick = (e) => { e.stopPropagation(); this.openAudioPopover("out", audioMenuBtn); };
-      sb.querySelector("[data-act='settings']").onclick = () => this.openSettings("account");
+      sb.querySelector("[data-act='settings']").onclick = () => {
+        if (this.settingsOpen) this.closeSettings();
+        else this.openSettings("account");
+      };
     }
 
     renderStageHeader() {
@@ -1886,6 +1954,7 @@
         const isSelfHd = !!NS.Sync.selfHdStream;
         const activeHdObj = isSelfHd ? NS.Sync.selfHdStream : (isWatchingPeerHd ? NS.Sync.watchingHdStream : null);
         const isVdoStream = !!(activeHdObj && activeHdObj.engine === "vdo");
+        const isInteractiveStream = !!(activeHdObj && activeHdObj.engine === "interactive");
         const vdoUrl = isVdoStream
           ? (isSelfHd
               ? (activeHdObj.pushUrl || (NS.HdRtc && NS.HdRtc.buildVdoPushUrl(activeHdObj.id, activeHdObj)) || "")
@@ -1893,18 +1962,31 @@
           : "";
         const hdOverlayActive = !!(NS.Sync.watchingHdStream || (isSelfHd && NS.Sync.showSelfHdInStage));
         const hdStreamKey = isSelfHd
-          ? ((isVdoStream ? "vdo:" : "self:") + (NS.Sync.selfHdStream?.id || ""))
-          : ((isVdoStream ? "vdoview:" : "view:") + (NS.Sync.watchingHdStream?.id || ""));
+          ? ((isVdoStream ? "vdo:" : isInteractiveStream ? "int:" : "self:") + (NS.Sync.selfHdStream?.id || ""))
+          : ((isVdoStream ? "vdoview:" : isInteractiveStream ? "intview:" : "view:") + (NS.Sync.watchingHdStream?.id || ""));
 
         let hdBannerHtml = "";
         if (isSelfHd) {
+          const intMeta = isInteractiveStream ? (NS.Sync.selfHdStream.interactive || {}) : null;
+          const reqGuids = isInteractiveStream && NS.HdRtc ? Array.from(NS.HdRtc.pendingCtrlRequests || []) : [];
+          const grantGuids = isInteractiveStream && NS.HdRtc ? Array.from(NS.HdRtc.grantedControllers || []) : [];
           hdBannerHtml = `
             <div class="tc-hd-banner">
-              <div class="tc-hd-banner-left">
-                <span class="tc-live-pill vdo">LIVE</span>
+              <div class="tc-hd-banner-left" style="flex-wrap:wrap;gap:8px">
+                <span class="tc-live-pill vdo">${isInteractiveStream ? "INTERACTIVE" : "LIVE"}</span>
                 <span>Вы ведёте стрим (${esc(NS.Sync.selfHdStream.label || "2K 60 FPS")})</span>
+                ${isInteractiveStream ? `
+                  <select id="tc-int-host-mode" class="tc-input" style="height:24px;font-size:11px;padding:0 6px;width:auto" title="Режим доступа к управлению">
+                    <option value="request" ${(intMeta.accessMode || "request") === "request" ? "selected" : ""}>Доступ: По запросу</option>
+                    <option value="open" ${intMeta.accessMode === "open" ? "selected" : ""}>Доступ: Сразу с управлением</option>
+                    <option value="view_only" ${intMeta.accessMode === "view_only" ? "selected" : ""}>Доступ: Только просмотр</option>
+                  </select>
+                ` : ""}
+                ${reqGuids.map((g) => `<span class="tc-int-req-chip">🖱️ ${esc(NS.Sync.getDisplayName(chId, g))} просит доступ <button class="tc-btn tc-btn-success" style="height:20px;padding:0 6px;font-size:10px" data-act="int-grant" data-guid="${esc(g)}">Дать</button><button class="tc-btn tc-btn-danger" style="height:20px;padding:0 6px;font-size:10px" data-act="int-deny" data-guid="${esc(g)}">Нет</button></span>`).join("")}
+                ${grantGuids.length ? `<span class="tc-int-req-chip" style="border-color:rgba(88,101,242,0.5);background:rgba(88,101,242,0.2);color:#c7d2fe">Управляет: ${grantGuids.map((g) => esc(NS.Sync.getDisplayName(chId, g))).join(", ")}</span>` : ""}
               </div>
               <div class="tc-hd-banner-acts">
+                ${isInteractiveStream && (grantGuids.length || reqGuids.length) ? `<button class="tc-btn tc-btn-danger" style="height:26px;padding:0 9px;font-size:11px" data-act="int-revoke-all">Отозвать доступ</button>` : ""}
                 ${isVdoStream && vdoUrl ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="open-vdo-ext">В браузере</button>` : ""}
                 <button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="toggle-self-hd">
                   ${NS.Sync.showSelfHdInStage ? "Скрыть своё окно" : "Показать своё окно"}
@@ -1915,13 +1997,24 @@
           `;
         } else if (peerHdStreamer) {
           const pName = NS.Sync.getDisplayName(chId, peerHdStreamer.guid);
+          const peerIsInt = peerHdStreamer.hdStream.engine === "interactive";
+          const ctrlGranted = !!(isWatchingPeerHd && NS.HdRtc && NS.HdRtc.viewerCtrlGranted);
+          const ctrlActive = !!(ctrlGranted && NS.HdRtc && NS.HdRtc.viewerCtrlActive);
+          const ctrlMode = (NS.HdRtc && NS.HdRtc.viewerCtrlAccessMode) || (peerHdStreamer.hdStream.interactive && peerHdStreamer.hdStream.interactive.accessMode) || "request";
           hdBannerHtml = `
             <div class="tc-hd-banner">
               <div class="tc-hd-banner-left">
-                <span class="tc-live-pill vdo">LIVE</span>
+                <span class="tc-live-pill vdo">${peerIsInt ? "INTERACTIVE" : "LIVE"}</span>
                 <span>${esc(pName)} ведёт трансляцию (${esc(peerHdStreamer.hdStream.label || "HD")})</span>
               </div>
               <div class="tc-hd-banner-acts">
+                ${isWatchingPeerHd && peerIsInt ? (
+                  ctrlGranted
+                    ? `<button class="tc-btn ${ctrlActive ? "tc-btn-primary" : "tc-btn-ghost"}" style="height:26px;padding:0 10px;font-size:12px" data-act="int-toggle-ctrl">${ctrlActive ? "🖱️ Управление: ВКЛ" : "⏸️ Управление: ПАУЗА"}</button>`
+                    : ctrlMode === "view_only"
+                    ? `<span style="font-size:11px;color:var(--tc-text-muted)">Только просмотр</span>`
+                    : `<button class="tc-btn tc-btn-primary" style="height:26px;padding:0 10px;font-size:12px" data-act="int-req-ctrl" ${NS.HdRtc && NS.HdRtc.viewerCtrlRequested ? "disabled" : ""}>${NS.HdRtc && NS.HdRtc.viewerCtrlRequested ? "⏳ Запрос отправлен" : "🖱️ Запросить управление"}</button>`
+                ) : ""}
                 ${isWatchingPeerHd && isVdoStream && vdoUrl ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="open-vdo-ext">В браузере</button>` : ""}
                 ${isWatchingPeerHd
                   ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="unwatch-hd">Свернуть</button>`
@@ -1989,16 +2082,13 @@
           } else if (bnEl) {
             bnEl.remove();
           }
-          const rebindAct = (sel, fn) => {
-            const btn = stg.querySelector(sel);
-            if (btn) btn.onclick = fn;
+          const rebindActAll = (sel, fn) => {
+            stg.querySelectorAll(sel).forEach((btn) => { btn.onclick = fn; });
           };
-          rebindAct("[data-act='unwatch-hd']", async () => { await NS.Sync.stopWatchingHdStream(true); this.toast("HD-просмотр свёрнут", "info"); });
-          rebindAct("[data-act='toggle-self-hd']", () => { NS.Sync.showSelfHdInStage = !NS.Sync.showSelfHdInStage; this.renderStage(); this.forceSyncDockNow(); });
-          rebindAct("[data-act='stop-hd']", async () => { await NS.Sync.stopStream(); this.toast("Стрим остановлен", "info"); });
-          stg.querySelectorAll("[data-act='open-vdo-ext']").forEach((btn) => {
-            btn.onclick = () => { if (vdoUrl) NS.Api.nativeOpenExternalUrl(vdoUrl); };
-          });
+          rebindActAll("[data-act='unwatch-hd']", async () => { await NS.Sync.stopWatchingHdStream(true); this.toast("HD-просмотр свёрнут", "info"); });
+          rebindActAll("[data-act='toggle-self-hd']", () => { NS.Sync.showSelfHdInStage = !NS.Sync.showSelfHdInStage; this.renderStage(); this.forceSyncDockNow(); });
+          rebindActAll("[data-act='stop-hd']", async () => { await NS.Sync.stopStream(); this.toast("Стрим остановлен", "info"); });
+          rebindActAll("[data-act='open-vdo-ext']", () => { if (vdoUrl) NS.Api.nativeOpenExternalUrl(vdoUrl); });
 
           const mBtn = stg.querySelector("[data-act='toggle-mute']");
           if (mBtn) {
@@ -2022,8 +2112,9 @@
           if (popBtn) popBtn.classList.toggle("active", this.stageMode === "popout");
           const fsBtnEl = stg.querySelector(".tc-dockbar-right [data-act='fs-btn']");
           if (fsBtnEl) fsBtnEl.classList.toggle("active", this.stageMode === "fullscreen");
-          const hmBtn = stg.querySelector("[data-act='hd-mute']");
-          if (hmBtn && NS.HdRtc) hmBtn.innerHTML = NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15);
+          stg.querySelectorAll("[data-act='hd-mute']").forEach((hmBtn) => {
+            if (NS.HdRtc) hmBtn.innerHTML = NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15);
+          });
 
           const curVid = stg.querySelector("#tc-hd-video");
           if (curVid && NS.HdRtc) {
@@ -2034,11 +2125,14 @@
             this.applyHdVisualFilters();
             this.updateHdHud();
           }
+          this._bindInteractivePlayerEvents(stg, chId);
+          this.updateInteractiveHud();
           return;
         }
 
+        const ctrlActiveCls = (isWatchingPeerHd && isInteractiveStream && NS.HdRtc && NS.HdRtc.viewerCtrlGranted && NS.HdRtc.viewerCtrlActive) ? "ctrl-active" : "";
         const hdPlayerHtml = `
-          <div id="tc-hd-player" class="tc-hd-player" data-hd-stream-key="${esc(hdStreamKey)}">
+          <div id="tc-hd-player" class="tc-hd-player ${ctrlActiveCls}" data-hd-stream-key="${esc(hdStreamKey)}" tabindex="0">
             <svg width="0" height="0" style="position:absolute">
               <defs>
                 <filter id="tc-hd-sharpen">
@@ -2049,9 +2143,20 @@
             ${isVdoStream && vdoUrl
               ? `<iframe id="tc-vdo-frame" src="${esc(vdoUrl)}" allow="autoplay; camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write" allowfullscreen style="width:100%;height:100%;border:0;background:#000"></iframe>`
               : `<video id="tc-hd-video" autoplay playsinline muted></video>`}
+            <div id="tc-remote-cursors"></div>
             <div class="tc-hd-overlay-top" style="${hdP.showStats ? "" : "display:none"}">
-              <span class="tc-live-pill vdo">${isVdoStream ? "VDO PRO" : "LIVE"}</span>
+              <span class="tc-live-pill vdo">${isVdoStream ? "SFU PRO" : (isInteractiveStream ? "INTERACTIVE" : "LIVE")}</span>
               <span id="tc-hd-stats" class="tc-hd-stats-pill">Запуск потока...</span>
+            </div>
+            <div class="tc-hd-vol-pop ${this.hdVolOpen ? "open" : ""}" id="tc-hd-vol-pop">
+              <div style="display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#fff;font-size:12px">
+                <span>Громкость стрима</span>
+                <span id="tc-hd-vol-pop-val">${stVolPct}%</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px">
+                <button class="tc-mini-ctl-btn" data-act="hd-mute" title="Выкл./вкл. звук стрима">${NS.HdRtc && NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
+                <input id="tc-hd-vol-pop-rng" type="range" min="0" max="200" step="5" value="${stVolPct}" style="flex:1" title="Громкость стрима (0–200%)"/>
+              </div>
             </div>
             <div class="tc-hd-enh-pop ${this.hdEnhancerOpen ? "open" : ""}" id="tc-hd-enh-pop">
               <div style="font-weight:700;color:#fff;font-size:12px">Улучшайзер и громкость стрима</div>
@@ -2077,16 +2182,17 @@
               </div>
               <button id="tc-enh-reset" class="tc-btn tc-btn-ghost" style="height:26px;font-size:11px">Сбросить фильтры</button>
             </div>
-            <div class="tc-hd-overlay-bot ${this.hdEnhancerOpen ? "pinned" : ""}">
+            <div class="tc-hd-overlay-bot ${(this.hdEnhancerOpen || this.hdVolOpen) ? "pinned" : ""}">
               <div style="display:flex;align-items:center;gap:8px">
                 ${isWatchingPeerHd ? `
                   <button class="tc-mini-ctl-btn" data-act="hd-mute" title="Звук стрима">${NS.HdRtc && NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
                   <input id="tc-hd-pvol" type="range" min="0" max="200" step="5" value="${stVolPct}" style="width:92px" title="Громкость стрима (0–200%)"/>
                   <span id="tc-hd-pvol-lbl" style="font-size:11px;color:#d1d5db;min-width:34px">${stVolPct}%</span>
-                ` : `<span style="font-size:11px;color:#b5bac1">${isVdoStream ? "VDO.Ninja Pro без лимита битрейта" : "Локальное превью без эха"}</span>`}
+                ` : `<span style="font-size:11px;color:#b5bac1">${isVdoStream ? "Meshcast SFU 60 FPS" : "Локальное превью без эха"}</span>`}
               </div>
               <div style="display:flex;align-items:center;gap:6px">
                 ${isVdoStream && vdoUrl ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 9px;font-size:11px" data-act="open-vdo-ext" title="Открыть стрим в отдельном браузере">В браузере</button>` : ""}
+                <button class="tc-mini-ctl-btn ${this.hdVolOpen ? "active" : ""}" data-act="hd-vol-btn" title="Громкость стрима (0–200%)">${NS.HdRtc && NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
                 <button class="tc-mini-ctl-btn ${this.hdEnhancerOpen ? "active" : ""}" data-act="hd-enh-btn" title="Улучшайзер (резкость, яркость, контраст, цвет, громкость)">${ICONS.sparkles(15)}</button>
                 <button class="tc-mini-ctl-btn" data-act="fs-btn" title="На весь экран">${ICONS.fullscreen(15)}</button>
                 <button class="tc-btn tc-btn-danger" style="height:26px;padding:0 10px;font-size:11px" data-act="${isSelfHd ? "stop-hd" : "unwatch-hd"}">${isSelfHd ? "Стоп" : "Закрыть"}</button>
@@ -2274,28 +2380,25 @@
           }
         };
       }
-      const unwatchHdBtn = stg.querySelector("[data-act='unwatch-hd']");
-      if (unwatchHdBtn) {
-        unwatchHdBtn.onclick = async () => {
+      stg.querySelectorAll("[data-act='unwatch-hd']").forEach((btn) => {
+        btn.onclick = async () => {
           await NS.Sync.stopWatchingHdStream(true);
           this.toast("HD-просмотр свёрнут", "info");
         };
-      }
-      const togSelfHdBtn = stg.querySelector("[data-act='toggle-self-hd']");
-      if (togSelfHdBtn) {
-        togSelfHdBtn.onclick = () => {
+      });
+      stg.querySelectorAll("[data-act='toggle-self-hd']").forEach((btn) => {
+        btn.onclick = () => {
           NS.Sync.showSelfHdInStage = !NS.Sync.showSelfHdInStage;
           this.renderStage();
           this.forceSyncDockNow();
         };
-      }
-      const stopHdBtn = stg.querySelector("[data-act='stop-hd']");
-      if (stopHdBtn) {
-        stopHdBtn.onclick = async () => {
+      });
+      stg.querySelectorAll("[data-act='stop-hd']").forEach((btn) => {
+        btn.onclick = async () => {
           await NS.Sync.stopStream();
           this.toast("Стрим остановлен", "info");
         };
-      }
+      });
       stg.querySelectorAll("[data-act='open-vdo-ext']").forEach((btn) => {
         btn.onclick = () => {
           const curObj = NS.Sync.selfHdStream || NS.Sync.watchingHdStream;
@@ -2307,22 +2410,46 @@
       const hdVid = stg.querySelector("#tc-hd-video");
       if (hdVid && NS.HdRtc) {
         NS.HdRtc.attachVideoElement(hdVid);
-        hdVid.ondblclick = () => this.setStageMode(this.stageMode === "fullscreen" ? "embedded" : "fullscreen");
+        hdVid.ondblclick = () => {
+          if (NS.HdRtc.viewing && NS.HdRtc.viewingInfo?.engine === "interactive" && NS.HdRtc.viewerCtrlGranted && NS.HdRtc.viewerCtrlActive) return;
+          this.setStageMode(this.stageMode === "fullscreen" ? "embedded" : "fullscreen");
+        };
         this.applyHdVisualFilters();
         this.updateHdHud();
       } else if (stg.querySelector("#tc-vdo-frame")) {
         this.applyHdVisualFilters();
         this.updateHdHud();
       }
+      this._bindInteractivePlayerEvents(stg, chId);
+      this.updateInteractiveHud();
       const enhBtn = stg.querySelector("[data-act='hd-enh-btn']");
+      const volBtn = stg.querySelector("[data-act='hd-vol-btn']");
+      if (volBtn) {
+        volBtn.onclick = () => {
+          this.hdVolOpen = !this.hdVolOpen;
+          if (this.hdVolOpen) this.hdEnhancerOpen = false;
+          const vpop = stg.querySelector("#tc-hd-vol-pop");
+          const epop = stg.querySelector("#tc-hd-enh-pop");
+          const bar = stg.querySelector(".tc-hd-overlay-bot");
+          if (vpop) vpop.classList.toggle("open", this.hdVolOpen);
+          if (epop) epop.classList.toggle("open", this.hdEnhancerOpen);
+          if (bar) bar.classList.toggle("pinned", this.hdVolOpen || this.hdEnhancerOpen);
+          volBtn.classList.toggle("active", this.hdVolOpen);
+          if (enhBtn) enhBtn.classList.toggle("active", this.hdEnhancerOpen);
+        };
+      }
       if (enhBtn) {
         enhBtn.onclick = () => {
           this.hdEnhancerOpen = !this.hdEnhancerOpen;
+          if (this.hdEnhancerOpen) this.hdVolOpen = false;
           const pop = stg.querySelector("#tc-hd-enh-pop");
+          const vpop = stg.querySelector("#tc-hd-vol-pop");
           const bar = stg.querySelector(".tc-hd-overlay-bot");
           if (pop) pop.classList.toggle("open", this.hdEnhancerOpen);
-          if (bar) bar.classList.toggle("pinned", this.hdEnhancerOpen);
+          if (vpop) vpop.classList.toggle("open", this.hdVolOpen);
+          if (bar) bar.classList.toggle("pinned", this.hdEnhancerOpen || this.hdVolOpen);
           enhBtn.classList.toggle("active", this.hdEnhancerOpen);
+          if (volBtn) volBtn.classList.toggle("active", this.hdVolOpen);
         };
       }
       const enhS = stg.querySelector("#tc-enh-s");
@@ -2347,16 +2474,23 @@
 
       const hdPvol = stg.querySelector("#tc-hd-pvol");
       const hdPvolLbl = stg.querySelector("#tc-hd-pvol-lbl");
+      const volPopRng = stg.querySelector("#tc-hd-vol-pop-rng");
+      const volPopVal = stg.querySelector("#tc-hd-vol-pop-val");
       const syncStreamVolUi = (v) => {
         if (enhVol) enhVol.value = v;
         const lVol = stg.querySelector("#tc-enh-v-val");
         if (lVol) lVol.textContent = v + "%";
         if (hdPvol) hdPvol.value = v;
         if (hdPvolLbl) hdPvolLbl.textContent = v + "%";
+        if (volPopRng) volPopRng.value = v;
+        if (volPopVal) volPopVal.textContent = v + "%";
         if (NS.HdRtc) {
           NS.HdRtc.viewerMuted = (v === 0);
           NS.HdRtc.setViewerMasterVolume(v / 100);
         }
+        stg.querySelectorAll("[data-act='hd-mute'], [data-act='hd-vol-btn']").forEach((b) => {
+          if (NS.HdRtc) b.innerHTML = NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15);
+        });
       };
       if (enhVol) {
         enhVol.oninput = () => syncStreamVolUi(parseInt(enhVol.value, 10) || 0);
@@ -2365,6 +2499,10 @@
       if (hdPvol) {
         hdPvol.oninput = () => syncStreamVolUi(parseInt(hdPvol.value, 10) || 0);
         hdPvol.ondblclick = () => syncStreamVolUi(100);
+      }
+      if (volPopRng) {
+        volPopRng.oninput = () => syncStreamVolUi(parseInt(volPopRng.value, 10) || 0);
+        volPopRng.ondblclick = () => syncStreamVolUi(100);
       }
 
       const enhRst = stg.querySelector("#tc-enh-reset");
@@ -2382,15 +2520,15 @@
           this.applyHdVisualFilters();
         };
       }
-      const hdMuteBtn = stg.querySelector("[data-act='hd-mute']");
-      if (hdMuteBtn && NS.HdRtc) {
+      stg.querySelectorAll("[data-act='hd-mute']").forEach((hdMuteBtn) => {
+        if (!NS.HdRtc) return;
         hdMuteBtn.onclick = () => {
           const nextMuted = !NS.HdRtc.viewerMuted;
           NS.HdRtc.viewerMuted = nextMuted;
           NS.HdRtc.setViewerMasterVolume(nextMuted ? 0 : (Number(NS.HdRtc.prefs.streamVolume ?? 100) / 100));
           this.renderStage();
         };
-      }
+      });
     }
 
     applyHdVisualFilters() {
@@ -2432,6 +2570,140 @@
       if (s.codec) parts.push(s.codec);
       if (s.mode) parts.push(s.mode);
       el.textContent = parts.length ? parts.join(" • ") : "Подключение P2P...";
+    }
+
+    _bindInteractivePlayerEvents(stg, chId) {
+      if (!stg || !NS.HdRtc) return;
+      const hostModeSel = stg.querySelector("#tc-int-host-mode");
+      if (hostModeSel) {
+        hostModeSel.onchange = () => NS.HdRtc.setInteractiveAccessMode(hostModeSel.value);
+      }
+      stg.querySelectorAll("[data-act='int-grant']").forEach((b) => {
+        b.onclick = () => {
+          NS.HdRtc.grantController(b.dataset.guid);
+          this.renderStage();
+        };
+      });
+      stg.querySelectorAll("[data-act='int-deny']").forEach((b) => {
+        b.onclick = () => {
+          NS.HdRtc.denyController(b.dataset.guid);
+          this.renderStage();
+        };
+      });
+      stg.querySelectorAll("[data-act='int-revoke-all']").forEach((b) => {
+        b.onclick = () => {
+          NS.HdRtc.revokeAllControllers();
+          this.toast("Удалённый доступ отозван", "info");
+          this.renderStage();
+        };
+      });
+      stg.querySelectorAll("[data-act='int-req-ctrl']").forEach((b) => {
+        b.onclick = () => {
+          if (NS.HdRtc.requestControl()) {
+            this.toast("Запрос на управление отправлен стримеру", "info");
+            this.renderStage();
+          } else {
+            this.toast("Канал управления ещё подключается...", "warn");
+          }
+        };
+      });
+      stg.querySelectorAll("[data-act='int-toggle-ctrl']").forEach((b) => {
+        b.onclick = () => {
+          const active = NS.HdRtc.toggleViewerControlActive();
+          this.toast(active ? "Управление экраном включено (Shift+Esc — пауза)" : "Управление на паузе", "info");
+          this.renderStage();
+        };
+      });
+
+      const playerEl = stg.querySelector("#tc-hd-player");
+      const vidEl = stg.querySelector("#tc-hd-video");
+      if (!playerEl || !vidEl || playerEl._intBound) return;
+      playerEl._intBound = true;
+
+      let lastMoveAt = 0;
+      const isCtrlReady = () => !!(
+        NS.HdRtc &&
+        NS.HdRtc.viewing &&
+        NS.HdRtc.viewingInfo &&
+        NS.HdRtc.viewingInfo.engine === "interactive" &&
+        NS.HdRtc.viewerCtrlGranted &&
+        NS.HdRtc.viewerCtrlActive
+      );
+
+      vidEl.addEventListener("pointermove", (e) => {
+        if (!isCtrlReady()) return;
+        const now = Date.now();
+        if (now - lastMoveAt < 16) return;
+        lastMoveAt = now;
+        const pt = NS.HdRtc.mapVideoClientToNorm(vidEl, e.clientX, e.clientY);
+        if (pt) NS.HdRtc.sendInteractiveInput({ t: "move", nx: pt.nx, ny: pt.ny });
+      });
+
+      vidEl.addEventListener("pointerdown", (e) => {
+        if (!isCtrlReady()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { playerEl.focus(); } catch {}
+        const pt = NS.HdRtc.mapVideoClientToNorm(vidEl, e.clientX, e.clientY);
+        if (pt) NS.HdRtc.sendInteractiveInput({ t: "down", nx: pt.nx, ny: pt.ny, btn: e.button });
+      });
+
+      vidEl.addEventListener("pointerup", (e) => {
+        if (!isCtrlReady()) return;
+        e.preventDefault();
+        const pt = NS.HdRtc.mapVideoClientToNorm(vidEl, e.clientX, e.clientY);
+        if (pt) NS.HdRtc.sendInteractiveInput({ t: "up", nx: pt.nx, ny: pt.ny, btn: e.button });
+      });
+
+      vidEl.addEventListener("contextmenu", (e) => {
+        if (isCtrlReady()) e.preventDefault();
+      });
+
+      vidEl.addEventListener("wheel", (e) => {
+        if (!isCtrlReady()) return;
+        e.preventDefault();
+        const pt = NS.HdRtc.mapVideoClientToNorm(vidEl, e.clientX, e.clientY);
+        if (pt) NS.HdRtc.sendInteractiveInput({ t: "wheel", nx: pt.nx, ny: pt.ny, dy: Math.round(e.deltaY || 0) });
+      }, { passive: false });
+
+      playerEl.addEventListener("keydown", (e) => {
+        if (!isCtrlReady() || !NS.HdRtc.viewerCtrlAllowKb) return;
+        if (e.key === "Escape" && e.shiftKey) {
+          e.preventDefault();
+          NS.HdRtc.toggleViewerControlActive(false);
+          this.renderStage();
+          return;
+        }
+        e.preventDefault();
+        NS.HdRtc.sendInteractiveInput({ t: "keydown", vk: e.keyCode || 0 });
+      });
+
+      playerEl.addEventListener("keyup", (e) => {
+        if (!isCtrlReady() || !NS.HdRtc.viewerCtrlAllowKb) return;
+        e.preventDefault();
+        NS.HdRtc.sendInteractiveInput({ t: "keyup", vk: e.keyCode || 0 });
+      });
+    }
+
+    updateInteractiveHud() {
+      const playerEl = document.getElementById("tc-hd-player");
+      if (!playerEl || !NS.HdRtc) return;
+      const isViewerInt = !!(NS.HdRtc.viewing && NS.HdRtc.viewingInfo && NS.HdRtc.viewingInfo.engine === "interactive");
+      playerEl.classList.toggle("ctrl-active", !!(isViewerInt && NS.HdRtc.viewerCtrlGranted && NS.HdRtc.viewerCtrlActive));
+
+      const curBox = document.getElementById("tc-remote-cursors");
+      if (curBox && NS.HdRtc.streaming && NS.HdRtc.streamInfo && NS.HdRtc.streamInfo.engine === "interactive") {
+        const vid = document.getElementById("tc-hd-video");
+        const now = Date.now();
+        let html = "";
+        for (const [g, c] of NS.HdRtc.remoteCursors.entries()) {
+          if (!c || now - c.at > 4000) continue;
+          const leftPct = (c.nx * 100).toFixed(2);
+          const topPct = (c.ny * 100).toFixed(2);
+          html += `<div class="tc-remote-cursor" style="left:${leftPct}%;top:${topPct}%" data-rc-guid="${esc(g)}"></div>`;
+        }
+        if (vid && curBox.innerHTML !== html) curBox.innerHTML = html;
+      }
     }
 
     async openDmByGuid(guid) {
@@ -2490,6 +2762,10 @@
           <div class="tc-popout-sub">
             ${u && u.nickname ? "@" + esc(u.nickname) + " • " : ""}${esc(statusLabel(dot))}
           </div>
+          ${(() => {
+            const pGame = dot !== "offline" ? NS.Sync.getMemberGame(chatId, targetGuid) : null;
+            return pGame ? `<div class="tc-popout-game">${gameBadgeHtml(pGame, false)}</div>` : "";
+          })()}
           <div class="tc-popout-actions">
             ${targetGuid !== myGuid ? `
               <div style="display:flex;gap:6px">
@@ -3579,9 +3855,10 @@
 
     async openStreamPickerModal() {
       const prefs = (NS.HdRtc && NS.HdRtc.prefs) || {
-        streamMode: "vdo", sourceId: "", preset: "qhd60", fps: 60, bitrate: 15000, codec: "auto", vdoCodec: "h264", meshcast: false, contentHint: "motion", audio: true, showCursor: true
+        streamMode: "hd", sourceId: "", preset: "qhd60", fps: 60, bitrate: 15000, codec: "H264", meshcast: false, contentHint: "motion", audio: true, showCursor: true,
+        interactiveAccess: "request", interactiveQuality: "balanced", interactiveKeyboard: true, interactiveBlockDangerous: true, interactiveShowCursor: true, interactiveClipboard: false
       };
-      let activeMode = prefs.streamMode === "telemost" ? "telemost" : (prefs.streamMode === "hd" ? "hd" : "vdo");
+      let activeMode = prefs.streamMode === "telemost" ? "telemost" : (prefs.streamMode === "interactive" ? "interactive" : "hd");
       let sources = [];
       try {
         const res = await NS.Api.nativeHdSources();
@@ -3595,24 +3872,39 @@
         if (NS.HdRtc) NS.HdRtc.updatePrefs(patch);
       };
 
-      const vdoCodecCur = String(prefs.vdoCodec || "h264").toLowerCase();
+      const codecCur = (prefs.codec && prefs.codec !== "auto") ? prefs.codec : "H264";
       const defBr = Math.max(4000, Math.min(35000, parseInt(prefs.bitrate, 10) || 15000));
+      const intAcc = prefs.interactiveAccess || "request";
+      const intQual = prefs.interactiveQuality || "balanced";
+
+      const renderSrcGrid = (gridId) => `
+        <div id="${gridId}" class="tc-src-grid-3 tc-scroll">
+          ${sources.length === 0
+            ? `<div style="grid-column:1/-1;font-size:12px;color:var(--tc-text-muted)">Основной экран будет выбран автоматически</div>`
+            : sources.slice(0, 9).map((s) => `
+                <button type="button" class="tc-src-card ${s.id === selectedSourceId ? "selected" : ""}" data-src-id="${esc(s.id)}">
+                  ${s.thumb ? `<img class="tc-src-thumb" src="${esc(s.thumb)}" alt=""/>` : `<div class="tc-src-thumb"></div>`}
+                  <div class="tc-src-name">${s.kind === "monitor" ? "🖥️" : "🗔"} ${esc(s.name)}</div>
+                </button>
+              `).join("")}
+        </div>
+      `;
 
       const body = `
         <div class="tc-stream-mode-tabs">
-          <button type="button" class="tc-stream-mode-tab ${activeMode === "vdo" ? "active" : ""}" data-st-mode="vdo">
-            <span style="display:flex;align-items:center;gap:7px">
-              <span>VDO.Ninja Pro (2K 60 FPS)</span>
-              <span class="tc-live-pill vdo">PRO</span>
-            </span>
-            <span class="tc-help-tip" title="Разблокированный P2P/Meshcast стрим до 2K 60 FPS и 15+ Мбит/с со стерео Pro Audio прямо внутри Kimerra (или в браузере).">?</span>
-          </button>
           <button type="button" class="tc-stream-mode-tab ${activeMode === "hd" ? "active" : ""}" data-st-mode="hd">
             <span style="display:flex;align-items:center;gap:7px">
-              <span>Kimerra DXGI</span>
-              <span class="tc-live-pill vdo">CBR</span>
+              <span>Kimerra HD / 2K 60 FPS</span>
+              <span class="tc-live-pill vdo">PRO</span>
             </span>
-            <span class="tc-help-tip" title="Прямой захват экрана (DXGI + Media Foundation CBR H.264) без стороннего браузера и без розовой рамки.">?</span>
+            <span class="tc-help-tip" title="Высокобитрейтный захват экрана (DXGI CBR / Meshcast SFU) до 2K 60 FPS с Pro Audio Stereo прямо внутри окна Kimerra.">?</span>
+          </button>
+          <button type="button" class="tc-stream-mode-tab ${activeMode === "interactive" ? "active" : ""}" data-st-mode="interactive">
+            <span style="display:flex;align-items:center;gap:7px">
+              <span>Kimerra Interactive</span>
+              <span class="tc-live-pill vdo">CTRL</span>
+            </span>
+            <span class="tc-help-tip" title="Интерактивный стрим на базе архитектуры RustDesk: зрители могут кликать и управлять экраном прямо внутри трансляции (по запросу или сразу).">?</span>
           </button>
           <button type="button" class="tc-stream-mode-tab ${activeMode === "telemost" ? "active" : ""}" data-st-mode="telemost">
             <span style="display:flex;align-items:center;gap:7px">
@@ -3623,77 +3915,13 @@
           </button>
         </div>
 
-        <div id="tc-st-vdo-pane" style="display:${activeMode === "vdo" ? "flex" : "none"};flex-direction:column;gap:10px">
-          <div style="font-size:12px;color:var(--tc-text-secondary);background:rgba(88,101,242,0.1);border:1px solid rgba(88,101,242,0.28);border-radius:8px;padding:8px 10px">
-            Форсируются параметры <code>quality=0&amp;contenthint=motion&amp;proaudio&amp;stereo=1</code> и высокий битрейт для кристально чёткой картинки без мыла.
-          </div>
-
-          <div style="display:grid;grid-template-columns:1.2fr 0.7fr 0.9fr 1.1fr;gap:8px">
-            <div>
-              <label class="tc-field-label">Разрешение</label>
-              <select id="tc-vdo-preset" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
-                <option value="hd60" ${prefs.preset === "hd60" ? "selected" : ""}>HD 720p</option>
-                <option value="fhd60" ${prefs.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
-                <option value="qhd60" ${prefs.preset === "qhd60" || !prefs.preset ? "selected" : ""}>2K 1440p</option>
-                <option value="native60" ${prefs.preset === "native60" ? "selected" : ""}>Нативное</option>
-              </select>
-            </div>
-            <div>
-              <label class="tc-field-label">FPS</label>
-              <select id="tc-vdo-fps" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
-                <option value="60" ${Number(prefs.fps) !== 30 ? "selected" : ""}>60</option>
-                <option value="30" ${Number(prefs.fps) === 30 ? "selected" : ""}>30</option>
-              </select>
-            </div>
-            <div>
-              <label class="tc-field-label">Кодек</label>
-              <select id="tc-vdo-codec" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
-                <option value="h264" ${vdoCodecCur === "h264" ? "selected" : ""}>H.264</option>
-                <option value="vp9" ${vdoCodecCur === "vp9" ? "selected" : ""}>VP9</option>
-                <option value="av1" ${vdoCodecCur === "av1" ? "selected" : ""}>AV1</option>
-              </select>
-            </div>
-            <div>
-              <label class="tc-field-label">Режим</label>
-              <select id="tc-vdo-hint" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
-                <option value="motion" ${prefs.contentHint !== "detail" ? "selected" : ""}>Плавность (Игры)</option>
-                <option value="detail" ${prefs.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст)</option>
-              </select>
-            </div>
-          </div>
-
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding-top:2px">
-            <div style="flex:1;min-width:200px">
-              <label class="tc-field-label" style="margin-bottom:3px">Битрейт: <span id="tc-vdo-br-lbl">${Math.round(defBr / 1000)}</span> Мбит/с</label>
-              <input id="tc-vdo-br" type="range" min="4000" max="35000" step="1000" value="${defBr}" style="width:100%"/>
-            </div>
-            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap">
-              <input id="tc-vdo-audio" type="checkbox" ${prefs.audio !== false ? "checked" : ""}/>
-              <span>Pro Audio Stereo</span>
-            </label>
-            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap" title="Отправляет поток на SFU-сервер Meshcast один раз — снижает нагрузку на ЦП и отдачу при 3+ зрителях">
-              <input id="tc-vdo-meshcast" type="checkbox" ${prefs.meshcast ? "checked" : ""}/>
-              <span>Meshcast SFU (3+ зрит.)</span>
-            </label>
-          </div>
-        </div>
-
         <div id="tc-st-hd-pane" style="display:${activeMode === "hd" ? "flex" : "none"};flex-direction:column;gap:10px">
           <div>
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
               <label class="tc-field-label" style="margin:0">Выберите экран или окно</label>
               <span class="tc-help-tip" title="Выберите монитор или конкретное окно приложения для трансляции">?</span>
             </div>
-            <div id="tc-st-src-grid" class="tc-src-grid-3 tc-scroll">
-              ${sources.length === 0
-                ? `<div style="grid-column:1/-1;font-size:12px;color:var(--tc-text-muted)">Основной экран будет выбран автоматически</div>`
-                : sources.slice(0, 9).map((s) => `
-                    <button type="button" class="tc-src-card ${s.id === selectedSourceId ? "selected" : ""}" data-src-id="${esc(s.id)}">
-                      ${s.thumb ? `<img class="tc-src-thumb" src="${esc(s.thumb)}" alt=""/>` : `<div class="tc-src-thumb"></div>`}
-                      <div class="tc-src-name">${s.kind === "monitor" ? "🖥️" : "🗔"} ${esc(s.name)}</div>
-                    </button>
-                  `).join("")}
-            </div>
+            ${renderSrcGrid("tc-st-src-grid")}
           </div>
 
           <div style="display:grid;grid-template-columns:1.2fr 0.7fr 0.9fr 1.1fr;gap:8px">
@@ -3716,10 +3944,10 @@
             <div>
               <label class="tc-field-label">Кодек</label>
               <select id="tc-st-codec" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
+                <option value="H264" ${codecCur === "H264" ? "selected" : ""}>H.264</option>
+                <option value="VP9" ${codecCur === "VP9" ? "selected" : ""}>VP9</option>
+                <option value="AV1" ${codecCur === "AV1" ? "selected" : ""}>AV1</option>
                 <option value="auto" ${prefs.codec === "auto" ? "selected" : ""}>Авто</option>
-                <option value="H264" ${prefs.codec === "H264" ? "selected" : ""}>H.264</option>
-                <option value="VP9" ${prefs.codec === "VP9" ? "selected" : ""}>VP9</option>
-                <option value="AV1" ${prefs.codec === "AV1" ? "selected" : ""}>AV1</option>
               </select>
             </div>
             <div>
@@ -3732,17 +3960,71 @@
           </div>
 
           <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding-top:2px">
-            <div style="flex:1;min-width:200px">
-              <label class="tc-field-label" style="margin-bottom:3px">Битрейт CBR: <span id="tc-st-br-lbl">${Math.round(defBr / 1000)}</span> Мбит/с</label>
+            <div style="flex:1;min-width:190px">
+              <label class="tc-field-label" style="margin-bottom:3px">Битрейт: <span id="tc-st-br-lbl">${Math.round(defBr / 1000)}</span> Мбит/с</label>
               <input id="tc-st-br" type="range" min="4000" max="35000" step="1000" value="${defBr}" style="width:100%"/>
             </div>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap">
               <input id="tc-st-audio" type="checkbox" ${prefs.audio !== false ? "checked" : ""}/>
-              <span>Звук системы</span>
+              <span>Звук (Pro Stereo)</span>
             </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap">
               <input id="tc-st-cursor" type="checkbox" ${prefs.showCursor !== false ? "checked" : ""}/>
               <span>Курсор</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap" title="Отправляет поток через SFU-узел Meshcast — снижает нагрузку на ЦП и канал при 3+ зрителях">
+              <input id="tc-st-meshcast" type="checkbox" ${prefs.meshcast ? "checked" : ""}/>
+              <span>Meshcast SFU</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="tc-st-int-pane" style="display:${activeMode === "interactive" ? "flex" : "none"};flex-direction:column;gap:10px">
+          <div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
+              <label class="tc-field-label" style="margin:0">Выберите экран или окно для управления</label>
+              <span class="tc-help-tip" title="Зритель сможет нажимать и взаимодействовать в границах выбранного экрана или окна">?</span>
+            </div>
+            ${renderSrcGrid("tc-int-src-grid")}
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <div>
+              <label class="tc-field-label">Режим доступа при старте</label>
+              <select id="tc-int-access" class="tc-input" style="height:34px;font-size:12px;padding:0 8px">
+                <option value="request" ${intAcc === "request" ? "selected" : ""}>По запросу (рекомендуется)</option>
+                <option value="open" ${intAcc === "open" ? "selected" : ""}>Сразу с управлением</option>
+                <option value="view_only" ${intAcc === "view_only" ? "selected" : ""}>Только просмотр</option>
+              </select>
+            </div>
+            <div>
+              <label class="tc-field-label">Качество и задержка</label>
+              <select id="tc-int-quality" class="tc-input" style="height:34px;font-size:12px;padding:0 8px">
+                <option value="best" ${intQual === "best" ? "selected" : ""}>Лучшее (2K • 18 Мбит/с • Чёткость)</option>
+                <option value="balanced" ${intQual === "balanced" ? "selected" : ""}>Баланс (FullHD • 10 Мбит/с • 60 FPS)</option>
+                <option value="low_latency" ${intQual === "low_latency" ? "selected" : ""}>Минимальная задержка (720p • 60 FPS)</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:2px">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+              <input id="tc-int-kb" type="checkbox" ${prefs.interactiveKeyboard !== false ? "checked" : ""}/>
+              <span>Разрешить ввод с клавиатуры</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+              <input id="tc-int-safekeys" type="checkbox" ${prefs.interactiveBlockDangerous !== false ? "checked" : ""}/>
+              <span>Блок опасных (Alt+F4 / Win+R)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+              <input id="tc-int-rcursor" type="checkbox" ${prefs.interactiveShowCursor !== false ? "checked" : ""}/>
+              <span>Показывать курсор зрителя</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+              <input id="tc-int-clip" type="checkbox" ${prefs.interactiveClipboard ? "checked" : ""}/>
+              <span>Общий буфер обмена</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+              <input id="tc-int-audio" type="checkbox" ${prefs.audio !== false ? "checked" : ""}/>
+              <span>Звук системы</span>
             </label>
           </div>
         </div>
@@ -3762,18 +4044,9 @@
       `;
       this.openModal("Демонстрация экрана", body, foot, (root) => {
         const launchBtn = root.querySelector("#tc-st-launch");
-        const vdoPane = root.querySelector("#tc-st-vdo-pane");
         const hdPane = root.querySelector("#tc-st-hd-pane");
+        const intPane = root.querySelector("#tc-st-int-pane");
         const tmPane = root.querySelector("#tc-st-tm-pane");
-
-        const vPresetIn = root.querySelector("#tc-vdo-preset");
-        const vFpsIn = root.querySelector("#tc-vdo-fps");
-        const vCodecIn = root.querySelector("#tc-vdo-codec");
-        const vHintIn = root.querySelector("#tc-vdo-hint");
-        const vBrIn = root.querySelector("#tc-vdo-br");
-        const vBrLbl = root.querySelector("#tc-vdo-br-lbl");
-        const vAudioIn = root.querySelector("#tc-vdo-audio");
-        const vMeshIn = root.querySelector("#tc-vdo-meshcast");
 
         const presetIn = root.querySelector("#tc-st-preset");
         const fpsIn = root.querySelector("#tc-st-fps");
@@ -3783,13 +4056,22 @@
         const brLbl = root.querySelector("#tc-st-br-lbl");
         const audioIn = root.querySelector("#tc-st-audio");
         const cursorIn = root.querySelector("#tc-st-cursor");
+        const meshIn = root.querySelector("#tc-st-meshcast");
+
+        const intAccIn = root.querySelector("#tc-int-access");
+        const intQualIn = root.querySelector("#tc-int-quality");
+        const intKbIn = root.querySelector("#tc-int-kb");
+        const intSafeIn = root.querySelector("#tc-int-safekeys");
+        const intRCursIn = root.querySelector("#tc-int-rcursor");
+        const intClipIn = root.querySelector("#tc-int-clip");
+        const intAudIn = root.querySelector("#tc-int-audio");
 
         root.querySelectorAll("[data-st-mode]").forEach((tab) => {
           tab.onclick = () => {
-            activeMode = tab.dataset.stMode === "telemost" ? "telemost" : (tab.dataset.stMode === "hd" ? "hd" : "vdo");
+            activeMode = tab.dataset.stMode === "telemost" ? "telemost" : (tab.dataset.stMode === "interactive" ? "interactive" : "hd");
             root.querySelectorAll("[data-st-mode]").forEach((t) => t.classList.toggle("active", t === tab));
-            vdoPane.style.display = activeMode === "vdo" ? "flex" : "none";
             hdPane.style.display = activeMode === "hd" ? "flex" : "none";
+            intPane.style.display = activeMode === "interactive" ? "flex" : "none";
             tmPane.style.display = activeMode === "telemost" ? "flex" : "none";
             saveLive({ streamMode: activeMode });
           };
@@ -3798,39 +4080,31 @@
         root.querySelectorAll("[data-src-id]").forEach((card) => {
           card.onclick = () => {
             selectedSourceId = card.dataset.srcId;
-            root.querySelectorAll("[data-src-id]").forEach((c) => c.classList.remove("selected"));
-            card.classList.add("selected");
+            root.querySelectorAll("[data-src-id]").forEach((c) => c.classList.toggle("selected", c.dataset.srcId === selectedSourceId));
             saveLive({ sourceId: selectedSourceId });
           };
         });
 
-        vPresetIn.onchange = () => { presetIn.value = vPresetIn.value; saveLive({ preset: vPresetIn.value }); };
-        vFpsIn.onchange = () => { fpsIn.value = vFpsIn.value; saveLive({ fps: parseInt(vFpsIn.value, 10) || 60 }); };
-        vCodecIn.onchange = () => saveLive({ vdoCodec: vCodecIn.value });
-        vHintIn.onchange = () => { hintIn.value = vHintIn.value; saveLive({ contentHint: vHintIn.value }); };
-        vAudioIn.onchange = () => { audioIn.checked = vAudioIn.checked; saveLive({ audio: !!vAudioIn.checked }); };
-        vMeshIn.onchange = () => saveLive({ meshcast: !!vMeshIn.checked });
-        vBrIn.oninput = () => {
-          const v = parseInt(vBrIn.value, 10) || 15000;
-          if (vBrLbl) vBrLbl.textContent = String(Math.round(v / 1000));
-          brIn.value = v;
+        presetIn.onchange = () => saveLive({ preset: presetIn.value });
+        fpsIn.onchange = () => saveLive({ fps: parseInt(fpsIn.value, 10) || 60 });
+        codecIn.onchange = () => saveLive({ codec: codecIn.value, vdoCodec: String(codecIn.value || "h264").toLowerCase() });
+        hintIn.onchange = () => saveLive({ contentHint: hintIn.value });
+        audioIn.onchange = () => saveLive({ audio: !!audioIn.checked });
+        cursorIn.onchange = () => saveLive({ showCursor: !!cursorIn.checked });
+        meshIn.onchange = () => saveLive({ meshcast: !!meshIn.checked });
+        brIn.oninput = () => {
+          const v = parseInt(brIn.value, 10) || 15000;
           if (brLbl) brLbl.textContent = String(Math.round(v / 1000));
           saveLive({ bitrate: v });
         };
 
-        presetIn.onchange = () => { vPresetIn.value = presetIn.value; saveLive({ preset: presetIn.value }); };
-        fpsIn.onchange = () => { vFpsIn.value = fpsIn.value; saveLive({ fps: parseInt(fpsIn.value, 10) || 60 }); };
-        codecIn.onchange = () => saveLive({ codec: codecIn.value });
-        hintIn.onchange = () => { vHintIn.value = hintIn.value; saveLive({ contentHint: hintIn.value }); };
-        audioIn.onchange = () => { vAudioIn.checked = audioIn.checked; saveLive({ audio: !!audioIn.checked }); };
-        cursorIn.onchange = () => saveLive({ showCursor: !!cursorIn.checked });
-        brIn.oninput = () => {
-          const v = parseInt(brIn.value, 10) || 15000;
-          if (brLbl) brLbl.textContent = String(Math.round(v / 1000));
-          vBrIn.value = v;
-          if (vBrLbl) vBrLbl.textContent = String(Math.round(v / 1000));
-          saveLive({ bitrate: v });
-        };
+        intAccIn.onchange = () => saveLive({ interactiveAccess: intAccIn.value });
+        intQualIn.onchange = () => saveLive({ interactiveQuality: intQualIn.value });
+        intKbIn.onchange = () => saveLive({ interactiveKeyboard: !!intKbIn.checked });
+        intSafeIn.onchange = () => saveLive({ interactiveBlockDangerous: !!intSafeIn.checked });
+        intRCursIn.onchange = () => saveLive({ interactiveShowCursor: !!intRCursIn.checked });
+        intClipIn.onchange = () => saveLive({ interactiveClipboard: !!intClipIn.checked });
+        intAudIn.onchange = () => saveLive({ audio: !!intAudIn.checked });
 
         launchBtn.onclick = async () => {
           if (activeMode === "telemost") {
@@ -3847,43 +4121,49 @@
             }
             return;
           }
-          if (activeMode === "vdo") {
+          if (activeMode === "interactive") {
             const payload = {
-              streamMode: "vdo",
-              engine: "vdo",
-              preset: vPresetIn.value,
-              fps: parseInt(vFpsIn.value, 10) || 60,
-              vdoCodec: vCodecIn.value,
-              bitrate: parseInt(vBrIn.value, 10) || 15000,
-              contentHint: vHintIn.value,
-              audio: !!vAudioIn.checked,
-              meshcast: !!vMeshIn.checked
+              streamMode: "interactive",
+              engine: "interactive",
+              interactive: true,
+              sourceId: selectedSourceId,
+              interactiveAccess: intAccIn.value,
+              interactiveQuality: intQualIn.value,
+              interactiveKeyboard: !!intKbIn.checked,
+              interactiveBlockDangerous: !!intSafeIn.checked,
+              interactiveShowCursor: !!intRCursIn.checked,
+              interactiveClipboard: !!intClipIn.checked,
+              audio: !!intAudIn.checked,
+              showCursor: true
             };
             saveLive(payload);
             launchBtn.disabled = true;
-            launchBtn.textContent = "Запуск VDO Pro...";
+            launchBtn.textContent = "Запуск Interactive...";
             try {
               await NS.Sync.startHdStream(payload);
               this.closeModal();
-              this.toast(`VDO.Ninja Pro (${payload.fps} FPS) запущен!`, "success");
+              this.toast("Kimerra Interactive запущен!", "success");
             } catch (err) {
               launchBtn.disabled = false;
               launchBtn.textContent = "Запустить стрим";
-              this.toast((err && err.message) || "Ошибка запуска VDO.Ninja", "error");
+              this.toast((err && err.message) || "Ошибка запуска Interactive", "error");
             }
             return;
           }
+          const useMesh = !!(meshIn && meshIn.checked);
           const payload = {
             streamMode: "hd",
-            engine: "dxgi",
+            engine: useMesh ? "vdo" : "dxgi",
             sourceId: selectedSourceId,
             preset: presetIn.value,
             fps: parseInt(fpsIn.value, 10) || 60,
             codec: codecIn.value,
+            vdoCodec: String(codecIn.value === "auto" ? "h264" : (codecIn.value || "h264")).toLowerCase(),
             bitrate: parseInt(brIn.value, 10) || 15000,
             contentHint: hintIn.value,
             audio: !!audioIn.checked,
-            showCursor: !!cursorIn.checked
+            showCursor: !!cursorIn.checked,
+            meshcast: useMesh
           };
           saveLive(payload);
           launchBtn.disabled = true;
@@ -4306,10 +4586,11 @@
       });
     }
 
-    // ---------- Full-Screen 6-Tab Discord Settings ----------
+    // ---------- TeamSpeak-Style Side-Docked Settings Panel ----------
     openSettings(tab = "account") {
       this.settingsTab = tab;
       this.settingsOpen = true;
+      this._positionSettingsPanel();
       this.els.settingsRoot.classList.add("open");
       this.scheduleDockSync();
       this.renderSettings();
@@ -4397,7 +4678,8 @@
         NS.Sync.syncOverlayState(true);
       }
 
-      let navHtml = `<div class="tc-settings-nav tc-scroll"><div class="tc-settings-nav-inner">`;
+      let navHtml = `<div class="tc-settings-nav tc-scroll"><div class="tc-settings-nav-inner">
+        <div class="tc-settings-nav-head">${ICONS.settings(16)}<span>Настройки</span></div>`;
       for (const it of navItems) {
         if (it.header) {
           navHtml += `<div class="tc-settings-nav-title">${esc(it.header)}</div>`;
@@ -4411,6 +4693,8 @@
       let paneHtml = `<div class="tc-settings-content tc-scroll"><div class="tc-settings-pane">`;
 
       if (this.settingsTab === "account") {
+        const gAct = NS.Sync.showGameActivity !== false;
+        const curG = NS.Sync.currentGame;
         paneHtml += `
           <h2>Мой аккаунт и статус</h2>
           <div class="tc-settings-card">
@@ -4428,6 +4712,15 @@
               <button class="tc-btn ${myStatus === "online" ? "tc-btn-success" : "tc-btn-ghost"}" data-set-st="online">${ICONS.statusOnline(13)} <span>В сети</span></button>
               <button class="tc-btn ${myStatus === "away" ? "tc-btn-primary" : "tc-btn-ghost"}" data-set-st="away">${ICONS.statusAway(13)} <span>Отошёл</span></button>
               <button class="tc-btn ${myStatus === "dnd" ? "tc-btn-danger" : "tc-btn-ghost"}" data-set-st="dnd">${ICONS.statusDnd(13)} <span>Не беспокоить</span></button>
+            </div>
+            <div style="border-top:1px solid var(--tc-border);padding-top:12px" class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Показывать текущую игру рядом с ником</div>
+                <div class="tc-setting-row-desc">${gAct
+                  ? (curG && curG.name ? `Сейчас в игре: 🎮 ${esc(curG.name)}` : "Автоопределение запущенной игры включено (сейчас игра не запущена)")
+                  : "Скрыто — другие участники не видят, во что вы играете"}</div>
+              </div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-show-game-activity" type="checkbox" ${gAct ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
             </div>
           </div>
         `;
@@ -4791,6 +5084,16 @@
           <div class="tc-settings-card">
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Масштаб интерфейса (<span id="tc-ui-scale-val">${this.uiScale}%</span>)</div>
+                <div class="tc-setting-row-desc">Уменьшает или увеличивает элементы и шрифты Kimerra (двойной клик — сброс на 100%)</div>
+              </div>
+              <input id="tc-ui-scale-range" type="range" min="80" max="130" step="5" value="${this.uiScale}"/>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${[85, 100, 115, 125].map((sc) => `<button type="button" class="tc-btn ${this.uiScale === sc ? "tc-btn-primary" : "tc-btn-ghost"}" style="height:28px;padding:0 10px;font-size:12px" data-scale-pick="${sc}">${sc}%</button>`).join("")}
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
                 <div class="tc-setting-row-title">Ширина панели комнат (<span id="tc-sidebar-w-val">${this.sidebarWidth}</span> px)</div>
                 <div class="tc-setting-row-desc">Тяните границу левой панели мышью или настройте ползунком (190–440 px)</div>
               </div>
@@ -4816,22 +5119,22 @@
         const hp = (NS.HdRtc && NS.HdRtc.prefs) || {};
         const vdc = String(hp.vdoCodec || "h264").toLowerCase();
         paneHtml += `
-          <h2>Настройки HD-стрима и VDO.Ninja Pro</h2>
+          <h2>Настройки HD-стрима</h2>
           <div class="tc-settings-card">
             <div style="font-size:13px;color:var(--tc-text-secondary);line-height:1.45">
-              VDO.Ninja Pro передаёт 2K 60 FPS с высоким битрейтом и Pro Audio Stereo прямо в окне Kimerra (или в браузере). Режим DXGI работает локально через Media Foundation CBR H.264 без розовой рамки.
+              Захват экрана до 2K 60 FPS с CBR-битрейтом и Pro Audio Stereo прямо внутри Kimerra (или через Meshcast SFU при 3+ зрителях).
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <div>
                 <label class="tc-field-label">Режим стрима по умолчанию</label>
                 <select id="tc-hdset-mode" class="tc-input">
-                  <option value="vdo" ${hp.streamMode === "vdo" || !hp.streamMode ? "selected" : ""}>VDO.Ninja Pro (2K 60 FPS)</option>
-                  <option value="hd" ${hp.streamMode === "hd" ? "selected" : ""}>Kimerra DXGI (CBR)</option>
+                  <option value="hd" ${hp.streamMode !== "telemost" && hp.streamMode !== "interactive" ? "selected" : ""}>Kimerra HD / 2K 60 FPS</option>
+                  <option value="interactive" ${hp.streamMode === "interactive" ? "selected" : ""}>Kimerra Interactive (Удалённый доступ)</option>
                   <option value="telemost" ${hp.streamMode === "telemost" ? "selected" : ""}>Телемост (Стандарт)</option>
                 </select>
               </div>
               <div>
-                <label class="tc-field-label">Кодек VDO.Ninja Pro</label>
+                <label class="tc-field-label">Кодек стрима</label>
                 <select id="tc-hdset-vdocodec" class="tc-input">
                   <option value="h264" ${vdc === "h264" ? "selected" : ""}>H.264 (GPU / Низкая задержка)</option>
                   <option value="vp9" ${vdc === "vp9" ? "selected" : ""}>VP9 (Высокая чёткость)</option>
@@ -4841,8 +5144,8 @@
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
-                <div class="tc-setting-row-title">Meshcast SFU по умолчанию (3+ зрителей в VDO.Ninja)</div>
-                <div class="tc-setting-row-desc">Разгружает ваш канал и ЦП: видео отправляется на SFU-узел один раз вместо N копий каждому зрителю</div>
+                <div class="tc-setting-row-title">Meshcast SFU по умолчанию (3+ зрителей)</div>
+                <div class="tc-setting-row-desc">Отправляет поток на SFU-узел один раз вместо нескольких копий — экономит ЦП и исходящий канал</div>
               </div>
               <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-meshcast" type="checkbox" ${hp.meshcast ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
             </div>
@@ -5070,7 +5373,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.6")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.7")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -5195,7 +5498,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.6")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.7")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -5260,6 +5563,14 @@
           } catch { this.toast("Не удалось сменить статус", "warn"); }
         };
       });
+
+      const gameActChk = root.querySelector("#tc-show-game-activity");
+      if (gameActChk) {
+        gameActChk.onchange = async () => {
+          await NS.Sync.setShowGameActivity(gameActChk.checked);
+          this.renderSettings();
+        };
+      }
 
       const selMic = root.querySelector("#tc-sel-mic");
       if (selMic) {
@@ -5571,6 +5882,29 @@
           this.applyThemePrefs();
           this.renderSettings();
         };
+      });
+
+      const scaleRng = root.querySelector("#tc-ui-scale-range");
+      const applyUiScale = (val) => {
+        this.uiScale = Math.max(80, Math.min(130, parseInt(val, 10) || 100));
+        localStorage.setItem("tc_ui_scale", String(this.uiScale));
+        if (scaleRng) scaleRng.value = String(this.uiScale);
+        const sVal = root.querySelector("#tc-ui-scale-val");
+        if (sVal) sVal.textContent = `${this.uiScale}%`;
+        root.querySelectorAll("[data-scale-pick]").forEach((btn) => {
+          const active = parseInt(btn.dataset.scalePick, 10) === this.uiScale;
+          btn.classList.toggle("tc-btn-primary", active);
+          btn.classList.toggle("tc-btn-ghost", !active);
+        });
+        this.applyThemePrefs();
+        this.scheduleDockSync();
+      };
+      if (scaleRng) {
+        scaleRng.oninput = (e) => applyUiScale(e.target.value);
+        scaleRng.ondblclick = () => applyUiScale(100);
+      }
+      root.querySelectorAll("[data-scale-pick]").forEach((btn) => {
+        btn.onclick = () => applyUiScale(btn.dataset.scalePick);
       });
 
       const sw = root.querySelector("#tc-sidebar-w-range");

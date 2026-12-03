@@ -564,6 +564,11 @@
 
     navigateToChat(chatId) {
       if (!chatId) return;
+      const hashStr = String((typeof location !== "undefined" && location.hash) || "");
+      if (this._lastNavChatId === chatId && (hashStr.includes(chatId) || hashStr.includes(encodeURIComponent(chatId)))) {
+        return;
+      }
+      this._lastNavChatId = chatId;
       if (typeof this.navFn === "function") {
         try {
           this.navFn({ chatId, logParams: { source: "telecord_sidebar" } });
@@ -1386,6 +1391,10 @@
     nativeSetDefaultAudioDevice(deviceId) { return this.nativeCall("/api/audio/set-default-device", "POST", { deviceId }); }
     nativeFetchImage(url) { return this.nativeCall("/api/fetch-image", "POST", { url }, 8000); }
     nativeAuthReady() { return this.nativeCall("/api/auth/ready", "POST", {}); }
+    nativeGameActivity() { return this.nativeCall("/api/activity/current", "GET"); }
+    nativeInteractiveState(cfg) { return this.nativeCall("/api/interactive/state", "POST", cfg || {}); }
+    nativeInteractiveInput(evt) { return this.nativeCall("/api/interactive/input", "POST", evt || {}, 800); }
+    nativeInteractiveReleaseAll() { return this.nativeCall("/api/interactive/release-all", "POST", {}); }
     async nativeClipboardGet() {
       const res = await this.nativeCall("/api/clipboard/get", "GET");
       if (res && res.ok && typeof res.text === "string") return res.text;

@@ -53,8 +53,15 @@ void CallWindowManager::stop() {
 }
 
 void CallWindowManager::setDockConfig(const DockConfig& cfg) {
-    std::lock_guard<std::mutex> lk(dockMtx_);
-    dockCfg_ = cfg;
+    {
+        std::lock_guard<std::mutex> lk(dockMtx_);
+        dockCfg_ = cfg;
+    }
+    dockDirty_.store(true);
+    {
+        std::lock_guard<std::mutex> rlk(reqMtx_);
+    }
+    reqCv_.notify_all();
 }
 
 std::string CallWindowManager::performAction(const std::string& action) {
@@ -656,38 +663,48 @@ void CallWindowManager::syncDockGeometry() {
     if (cfg.vw > 100.0 && cfg.vh > 100.0 && cfg.cssW > 10.0 && cfg.cssH > 10.0) {
         RECT mhCli{};
         GetClientRect(mh, &mhCli);
-        struct WebFindCtx {
-            HWND mh;
-            HWND ch;
-            LONG bestArea;
-            RECT bestRect;
-            bool found;
-        } wctx{mh, ch, 0, mhCli, false};
-        EnumChildWindows(mh, [](HWND child, LPARAM lp) -> BOOL {
-            auto* p = reinterpret_cast<WebFindCtx*>(lp);
-            if (child == p->ch || !IsWindowVisible(child)) return TRUE;
-            RECT r{};
-            if (!GetWindowRect(child, &r)) return TRUE;
-            LONG area = (r.right - r.left) * (r.bottom - r.top);
-            if (area > p->bestArea) {
-                POINT tl{r.left, r.top};
-                POINT br{r.right, r.bottom};
-                ScreenToClient(p->mh, &tl);
-                ScreenToClient(p->mh, &br);
-                p->bestArea = area;
-                p->bestRect = {tl.x, tl.y, br.x, br.y};
-                p->found = true;
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&wctx));
-
         int mhW = (std::max)(1L, mhCli.right - mhCli.left);
         int mhH = (std::max)(1L, mhCli.bottom - mhCli.top);
         RECT webRc = mhCli;
-        if (wctx.found &&
-            (wctx.bestRect.right - wctx.bestRect.left) >= (mhW * 7) / 10 &&
-            (wctx.bestRect.bottom - wctx.bestRect.top) >= (mhH * 7) / 10) {
-            webRc = wctx.bestRect;
+        DWORD nowTick = GetTickCount();
+        bool needSearch = !cachedWebChild_ || !IsWindow(cachedWebChild_) || !IsWindowVisible(cachedWebChild_) || (nowTick - lastWebChildTick_ >= 500);
+        if (needSearch) {
+            struct WebFindCtx {
+                HWND mh;
+                HWND ch;
+                LONG bestArea;
+                HWND bestHwnd;
+                bool found;
+            } wctx{mh, ch, 0, nullptr, false};
+            EnumChildWindows(mh, [](HWND child, LPARAM lp) -> BOOL {
+                auto* p = reinterpret_cast<WebFindCtx*>(lp);
+                if (child == p->ch || !IsWindowVisible(child)) return TRUE;
+                RECT r{};
+                if (!GetWindowRect(child, &r)) return TRUE;
+                LONG area = (r.right - r.left) * (r.bottom - r.top);
+                if (area > p->bestArea) {
+                    p->bestArea = area;
+                    p->bestHwnd = child;
+                    p->found = true;
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&wctx));
+            cachedWebChild_ = wctx.found ? wctx.bestHwnd : nullptr;
+            lastWebChildTick_ = nowTick;
+        }
+        if (cachedWebChild_ && IsWindow(cachedWebChild_) && IsWindowVisible(cachedWebChild_)) {
+            RECT r{};
+            if (GetWindowRect(cachedWebChild_, &r)) {
+                POINT tl{r.left, r.top};
+                POINT br{r.right, r.bottom};
+                ScreenToClient(mh, &tl);
+                ScreenToClient(mh, &br);
+                RECT candidate{tl.x, tl.y, br.x, br.y};
+                if ((candidate.right - candidate.left) >= (mhW * 7) / 10 &&
+                    (candidate.bottom - candidate.top) >= (mhH * 7) / 10) {
+                    webRc = candidate;
+                }
+            }
         }
         double webW = static_cast<double>((std::max)(1L, webRc.right - webRc.left));
         double webH = static_cast<double>((std::max)(1L, webRc.bottom - webRc.top));
@@ -725,8 +742,9 @@ void CallWindowManager::syncDockGeometry() {
     int desiredX = targetX - ncL - shiftX;
     int desiredY = targetY - ncT;
 
+    UINT posFlags = SWP_NOACTIVATE | (cfg.dragging ? SWP_NOCOPYBITS : 0);
     if (justDocked) {
-        SetWindowPos(ch, HWND_TOP, desiredX, desiredY, desiredWinW, targetWinH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SetWindowPos(ch, HWND_TOP, desiredX, desiredY, desiredWinW, targetWinH, posFlags | SWP_FRAMECHANGED);
     }
 
     RECT actual{};
@@ -737,12 +755,29 @@ void CallWindowManager::syncDockGeometry() {
     int actualW = actual.right - actual.left;
     int actualH = actual.bottom - actual.top;
 
+    // Predict pre-shrink region so shrinking never overdraws adjacent panels even for 1 frame
+    int preShiftX = (actualW > (targetW + ncL + ncR + cropRight)) ? (actualW - (targetW + ncL + ncR) - cropRight) / 2 : 0;
+    if (preShiftX < 0) preShiftX = 0;
+    int preRgnLeft = preShiftX + ncL;
+    int preVisibleW = (std::min)(targetW, (std::max)(120, (std::max)(actualW, desiredWinW) - preRgnLeft - ncR - cropRight));
+    int preRgnH = (std::min)(targetHVis, (std::max)(80, (std::max)(actualH, targetWinH) - ncT - ncB - effectiveCrop));
+    if (rgnApplied_ && (preVisibleW < lastRgnW_ || preRgnH < lastRgnH_)) {
+        HRGN shrinkRgn = CreateRectRgn(preRgnLeft, ncT, preRgnLeft + preVisibleW, ncT + preRgnH);
+        if (shrinkRgn && SetWindowRgn(ch, shrinkRgn, TRUE) != 0) {
+            lastRgnX_ = preRgnLeft;
+            lastRgnW_ = preVisibleW;
+            lastRgnH_ = preRgnH;
+        } else if (shrinkRgn) {
+            DeleteObject(shrinkRgn);
+        }
+    }
+
     if (curClient.x != desiredX || curClient.y != desiredY || actualW != desiredWinW || actualH != targetWinH) {
-        SetWindowPos(ch, nullptr, desiredX, desiredY, desiredWinW, targetWinH, SWP_NOACTIVATE | SWP_NOZORDER);
+        SetWindowPos(ch, nullptr, desiredX, desiredY, desiredWinW, targetWinH, posFlags | SWP_NOZORDER);
         GetWindowRect(ch, &actual);
         actualW = actual.right - actual.left;
         actualH = actual.bottom - actual.top;
-        if (!justDocked && actualW > desiredWinW + 4) {
+        if (!justDocked && !cfg.dragging && actualW > desiredWinW + 4) {
             int clampedMin = (std::min)(1400, actualW);
             if (clampedMin > measuredMinCallW_.load()) {
                 measuredMinCallW_.store(clampedMin);
@@ -757,7 +792,7 @@ void CallWindowManager::syncDockGeometry() {
     POINT realizedClient{actual.left, actual.top};
     ScreenToClient(mh, &realizedClient);
     if (realizedClient.x != finalX || realizedClient.y != desiredY) {
-        SetWindowPos(ch, nullptr, finalX, desiredY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+        SetWindowPos(ch, nullptr, finalX, desiredY, 0, 0, SWP_NOSIZE | posFlags | SWP_NOZORDER);
     }
 
     int rgnLeft = shiftX + ncL;
@@ -793,6 +828,7 @@ void CallWindowManager::workerLoop() {
         WINEVENT_OUTOFCONTEXT
     );
 
+    DWORD lastRefreshTick = 0;
     while (running_.load()) {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -800,13 +836,28 @@ void CallWindowManager::workerLoop() {
             DispatchMessageW(&msg);
         }
 
+        bool dirtyNow = dockDirty_.exchange(false);
+        bool draggingNow = false;
+        {
+            std::lock_guard<std::mutex> lk(dockMtx_);
+            draggingNow = dockCfg_.dragging;
+        }
+
         if (!paused_.load() && !appClosing_.load()) {
-            refreshWindows();
-            updateTrayIconState();
-            syncDockGeometry();
+            if (dirtyNow) {
+                syncDockGeometry();
+            }
+            DWORD nowTick = GetTickCount();
+            if (!draggingNow && (!currentlyDocked_ || nowTick - lastRefreshTick >= 120)) {
+                lastRefreshTick = nowTick;
+                refreshWindows();
+                updateTrayIconState();
+            }
+            if (!dirtyNow) {
+                syncDockGeometry();
+            }
             HWND chNow = callHwnd_.load();
-            if (currentlyDocked_ && chNow && IsWindow(chNow) && !currentlyHidden_ && measuredCropBottom_.load() == 0) {
-                DWORD nowTick = GetTickCount();
+            if (!draggingNow && currentlyDocked_ && chNow && IsWindow(chNow) && !currentlyHidden_ && measuredCropBottom_.load() == 0) {
                 if (nowTick - lastAutoMeasureTick_ >= 500) {
                     lastAutoMeasureTick_ = nowTick;
                     inspectLiveCallState(chNow);
@@ -829,7 +880,7 @@ void CallWindowManager::workerLoop() {
         {
             std::unique_lock<std::mutex> lk(reqMtx_);
             reqCv_.wait_for(lk, std::chrono::milliseconds(waitMs), [&] {
-                return actionPending_ || dumpPending_ || statusPending_ || pausePending_ || !running_.load();
+                return dockDirty_.load() || actionPending_ || dumpPending_ || statusPending_ || pausePending_ || !running_.load();
             });
             if (!running_.load()) break;
             if (pausePending_) {
