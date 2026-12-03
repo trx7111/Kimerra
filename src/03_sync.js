@@ -133,6 +133,7 @@
       this.showSelfHdInStage = true;
       this._lastLocalStreamAt = 0;
       this._hdLaunchedAt = 0;
+      this._tmShareOnStreak = 0;
       this.selfSpeaking = false;
       this.selfServerMuted = false;
       this.liveCallOpen = false;
@@ -228,7 +229,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.8",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.9",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -531,16 +532,23 @@
             NS.UI && NS.UI.toast && NS.UI.toast("Захват экрана остановлен" + errSuffix, "error");
           }
         } else if (this.selfStreamMode !== "hd" && !this.watchingHdStream && typeof st.isScreenSharing === "boolean") {
-          if (st.isScreenSharing && !this.selfStreaming) {
-            this.selfStreaming = true;
-            this.selfStreamMode = "telemost";
-            changed = true;
-            presDirty = true;
-          } else if (!st.isScreenSharing && this.selfStreaming && Date.now() - this._lastLocalStreamAt > 10000) {
-            this.selfStreaming = false;
-            this.selfStreamMode = null;
-            changed = true;
-            presDirty = true;
+          const pastJoinGrace = Date.now() - (this.callStartedAt || 0) > 3500;
+          if (st.isScreenSharing) {
+            if (pastJoinGrace) this._tmShareOnStreak = (this._tmShareOnStreak || 0) + 1;
+            if (pastJoinGrace && this._tmShareOnStreak >= 2 && !this.selfStreaming) {
+              this.selfStreaming = true;
+              this.selfStreamMode = "telemost";
+              changed = true;
+              presDirty = true;
+            }
+          } else {
+            this._tmShareOnStreak = 0;
+            if (this.selfStreaming && Date.now() - this._lastLocalStreamAt > 10000) {
+              this.selfStreaming = false;
+              this.selfStreamMode = null;
+              changed = true;
+              presDirty = true;
+            }
           }
         }
         if (st.micToggleOn === 0 || st.micToggleOn === 1) {
@@ -3448,6 +3456,7 @@
       this.selfStreaming = false;
       this.selfStreamMode = null;
       this.selfHdStream = null;
+      this._tmShareOnStreak = 0;
       this.watchingHdStream = null;
       this._dismissedHdIds.clear();
       this.selfSpeaking = false;
@@ -3499,6 +3508,7 @@
       this.selfStreaming = false;
       this.selfStreamMode = null;
       this.selfHdStream = null;
+      this._tmShareOnStreak = 0;
       this.watchingHdStream = null;
       this._dismissedHdIds.clear();
       this.selfSpeaking = false;

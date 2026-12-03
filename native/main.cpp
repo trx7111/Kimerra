@@ -23,6 +23,7 @@
 #include "game_detect.h"
 #include "remote_input.h"
 #include "updater.h"
+#include "media_proxy.h"
 #ifdef YT_PORTABLE
 #include "portable.h"
 #pragma comment(lib, "cabinet.lib")
@@ -472,6 +473,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     tc::HotkeyManager hotkeys;
     tc::GameDetector gameDetector;
     tc::RemoteInputInjector remoteInput;
+    tc::MediaProxyServer mediaProxy;
+    mediaProxy.start();
     hotkeys.start(
         [&](const std::string& action, bool isDown) {
             if (isDown && action == "toggle_window") {
@@ -624,6 +627,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (path == "/api/fetch-image") {
             std::string imgUrl = tc::extractJsonString(body, "url");
             return tc::fetchUrlAsImageDataUrlJson(imgUrl);
+        }
+        if (path == "/api/media/resolve") {
+            std::string mUrl = tc::extractJsonString(body, "url");
+            return mediaProxy.resolveMediaUrlJson(mUrl);
         }
         if (path == "/api/auth/ready") {
             callMgr.setAuthReady(true);
@@ -813,6 +820,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     overlay.stop();
     streamPreview.stop();
     remoteInput.disableAndRelease();
+    mediaProxy.stop();
     hdStream.stop();
     hotkeys.stop();
     cdp.stop();

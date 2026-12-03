@@ -1470,6 +1470,7 @@
     nativeSetAppVolume(volume) { return this.nativeCall("/api/audio/set-app-volume", "POST", { volume: Math.round(volume) }); }
     nativeSetDefaultAudioDevice(deviceId) { return this.nativeCall("/api/audio/set-default-device", "POST", { deviceId }); }
     nativeFetchImage(url) { return this.nativeCall("/api/fetch-image", "POST", { url }, 8000); }
+    nativeMediaResolve(url) { return this.nativeCall("/api/media/resolve", "POST", { url }, 15000); }
     nativeAuthReady() { return this.nativeCall("/api/auth/ready", "POST", {}); }
     nativeGameActivity() { return this.nativeCall("/api/activity/current", "GET"); }
     nativeInteractiveState(cfg) { return this.nativeCall("/api/interactive/state", "POST", cfg || {}); }

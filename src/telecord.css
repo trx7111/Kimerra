@@ -673,6 +673,8 @@ body:not(.tc-active) #tc-sidebar-resizer {
 .tc-voice-panel-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .tc-vp-btn {
   height: 30px;
+  min-width: 0;
+  padding: 0 5px;
   border-radius: 5px;
   border: none;
   background: var(--tc-bg-stage);
@@ -683,9 +685,18 @@ body:not(.tc-active) #tc-sidebar-resizer {
   gap: 5px;
   font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
 }
+.tc-vp-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tc-vp-btn svg { flex-shrink: 0; }
 .tc-vp-btn:hover { background: #3f4147; color: #ffffff; }
 .tc-vp-btn.active { background: var(--tc-green); color: #ffffff; }
 .tc-vp-btn.streaming { background: var(--tc-red); color: #ffffff; }
@@ -751,8 +762,8 @@ body:not(.tc-active) #tc-sidebar-resizer {
 }
 
 .tc-stage-header {
-  height: 48px;
-  padding: 0 16px;
+  height: 46px;
+  padding: 0 14px;
   background: var(--tc-bg-stage);
   border-bottom: 1px solid rgba(0, 0, 0, 0.25);
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.12);
@@ -761,6 +772,8 @@ body:not(.tc-active) #tc-sidebar-resizer {
   justify-content: space-between;
   gap: 10px;
   flex-shrink: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
   z-index: 10;
 }
 .tc-stage-title {
@@ -768,10 +781,12 @@ body:not(.tc-active) #tc-sidebar-resizer {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   color: var(--tc-text-primary);
   font-size: 15px;
   font-weight: 700;
+  white-space: nowrap;
 }
 .tc-stage-title > span:first-of-type {
   overflow: hidden;
@@ -1049,6 +1064,7 @@ body.tc-active.tc-stage-fullscreen #tc-guild-rail,
 body.tc-active.tc-stage-fullscreen #tc-channel-sidebar,
 body.tc-active.tc-stage-fullscreen #tc-chat-resizer,
 body.tc-active.tc-stage-fullscreen .yamb-Main,
+body.tc-active.tc-stage-fullscreen .tc-act-strip,
 body.tc-active.tc-stage-fullscreen .tc-room-switcher {
   display: none !important;
 }
@@ -1205,6 +1221,7 @@ body.tc-active .yamb-Main,
 #tc-context-menu,
 #tc-audio-popover,
 body.tc-active .tc-stage-header,
+body.tc-active .tc-act-strip,
 body.tc-active .tc-room-switcher,
 body.tc-active .tc-hd-banner,
 body.tc-active .tc-call-dockbar,
@@ -1222,8 +1239,8 @@ body.tc-active .tc-stage-grid {
   z-index: 99960;
   display: none;
   background: var(--tc-bg-stage);
-  border-left: 1px solid var(--tc-border-strong);
-  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45);
+  border-left: 1px solid var(--tc-border);
+  box-shadow: none;
   font-family: var(--tc-font);
   color: var(--tc-text-primary);
   zoom: var(--tc-ui-scale);
@@ -2501,14 +2518,32 @@ body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   line-height: 1;
 }
 
-/* Central stage extra Activity Tabs */
-.tc-act-tabs {
-  display: inline-flex;
+/* Central stage extra Activity Tabs Strip */
+.tc-act-strip {
+  min-height: 36px;
+  height: 36px;
+  padding: 0 12px;
+  display: flex;
   align-items: center;
-  gap: 5px;
-  margin-left: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  background: var(--tc-bg-sidebar);
+  border-bottom: 1px solid var(--tc-border);
+  flex-shrink: 0;
+  overflow: hidden;
 }
+.tc-act-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.tc-act-tabs::-webkit-scrollbar { display: none; }
 .tc-act-tab-wrap {
   display: inline-flex;
   align-items: center;
@@ -2516,6 +2551,8 @@ body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.08);
   overflow: hidden;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .tc-act-tab-wrap.active {
   background: rgba(88, 101, 242, 0.25);
@@ -2539,6 +2576,8 @@ body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .tc-act-tab-btn.active {
   background: var(--tc-blurple);
@@ -2554,6 +2593,7 @@ body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   color: var(--tc-text-muted);
   font-size: 11px;
   cursor: pointer;
+  flex-shrink: 0;
 }
 .tc-act-mute-x:hover {
   color: #fff;
@@ -2570,6 +2610,7 @@ body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  flex-shrink: 0;
 }
 .tc-act-add-btn:hover {
   border-color: var(--tc-blurple);

@@ -989,6 +989,32 @@ static bool clickUiaElement(IUIAutomationElement* el) {
     return false;
 }
 
+bool CallWindowManager::isScreencastButtonSharing(int toggleState, const std::wstring& nameLower, const std::wstring& helpLower) {
+    const std::wstring combined = nameLower + L" " + helpLower;
+    const bool isIdleText = containsAny(combined, {
+        L"\u043d\u0430\u0447\u0430\u0442\u044c",          // начать
+        L"\u043f\u043e\u043a\u0430\u0437\u0430\u0442\u044c", // показать
+        L"\u043f\u043e\u0434\u0435\u043b\u0438\u0442\u044c\u0441\u044f", // поделиться
+        L"\u0432\u043a\u043b\u044e\u0447\u0438\u0442\u044c", // включить
+        L"\u0432\u044b\u0431\u0440\u0430\u0442\u044c \u044d\u043a\u0440\u0430\u043d", // выбрать экран
+        L"start",
+        L"share screen"
+    });
+    const bool activeByText = containsAny(combined, {
+        L"\u043e\u0441\u0442\u0430\u043d\u043e\u0432",      // останов
+        L"\u043f\u0440\u0435\u043a\u0440\u0430\u0442",      // прекрат
+        L"\u0437\u0430\u0432\u0435\u0440\u0448",            // заверш
+        L"\u0441\u0442\u043e\u043f",                        // стоп
+        L"stop",
+        L"\u0438\u0434\u0451\u0442 \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440", // идёт демонстр
+        L"\u0438\u0434\u0435\u0442 \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440", // идет демонстр
+        L"\u0432\u044b \u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440", // вы демонстр
+        L"\u0432\u044b \u0434\u0435\u043b\u0438\u0442\u0435\u0441\u044c"  // вы делитесь
+    });
+    if (activeByText) return true;
+    return (toggleState == 1) && !isIdleText;
+}
+
 void CallWindowManager::inspectLiveCallState(HWND ch) {
     if (!ch || !IsWindow(ch)) return;
     IUIAutomation* uia = nullptr;
@@ -1062,23 +1088,16 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
                     el->get_CurrentHelpText(&bhelp);
                     std::wstring helpLower = bhelp ? toLowerW(std::wstring(bhelp, SysStringLen(bhelp))) : L"";
                     if (bhelp) SysFreeString(bhelp);
-                    bool activeByName = !nameLower.empty() &&
-                        nameLower != L"\u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440\u0430\u0446\u0438\u044f" &&
-                        nameLower != L"\u0434\u0435\u043c\u043e\u043d\u0441\u0442\u0440\u0430\u0446\u0438\u044f \u044d\u043a\u0440\u0430\u043d\u0430" &&
-                        nameLower != L"share" && nameLower != L"share screen";
-                    bool activeByText = containsAny(nameLower + L" " + helpLower, {
-                        L"\u043e\u0441\u0442\u0430\u043d\u043e\u0432",
-                        L"\u043f\u0440\u0435\u043a\u0440\u0430\u0442",
-                        L"\u0437\u0430\u0432\u0435\u0440\u0448",
-                        L"\u0441\u0442\u043e\u043f",
-                        L"stop",
-                        L"\u0438\u0434\u0451\u0442",
-                        L"\u0438\u0434\u0435\u0442"
-                    });
-                    if (scT == 1 || activeByName || activeByText) sharing = true;
+                    if (isScreencastButtonSharing(scT, nameLower, helpLower)) sharing = true;
                     isCtrlBarEl = true;
                 } else if (aidLower.find(L"stopscreencast") != std::wstring::npos) {
-                    sharing = true;
+                    BOOL offscreen = FALSE;
+                    el->get_CurrentIsOffscreen(&offscreen);
+                    RECT sbr{};
+                    if (!offscreen && SUCCEEDED(el->get_CurrentBoundingRectangle(&sbr)) &&
+                        sbr.right > sbr.left && sbr.bottom > sbr.top) {
+                        sharing = true;
+                    }
                 } else if (endsWithW(aidLower, L".endcallbutton") ||
                            endsWithW(aidLower, L".participantsbutton") ||
                            endsWithW(aidLower, L".menubutton") ||

@@ -648,6 +648,7 @@
       }
       const xBtn = b.querySelector("#tc-ub-x");
       if (xBtn) xBtn.onclick = () => NS.Sync.dismissUpdateBanner();
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(b);
     }
 
     applyThemePrefs() {
@@ -1204,15 +1205,25 @@
     }
 
     onLanguageChanged() {
+      const isEn = NS.I18n && NS.I18n.lang === "en";
+      if (this.els.fsExit) {
+        const sp = this.els.fsExit.querySelector("span");
+        if (sp) sp.textContent = isEn ? "Exit Fullscreen (Esc)" : "Выйти из полного экрана (Esc)";
+      }
+      if (this.els.fab) {
+        const sp = this.els.fab.querySelector("span");
+        if (sp) sp.textContent = isEn ? "Return to Kimerra" : "Вернуться в Kimerra";
+      }
       this.render();
       if (this.settingsOpen) this.renderSettings();
       if (this.ctxOpen) this.closeContextMenu();
+      if (this.popoutOpen) this.closePopout();
       const chId = NS.Sync && NS.Sync.activeChannelId;
       const curTab = chId ? this.getActiveActivityTab(chId) : null;
       const host = document.getElementById("tc-activity-host");
       if (host && curTab && NS.Activities) {
         NS.Activities.mountTab(host, chId, curTab);
-        NS.I18n && NS.I18n.lang === "en" && NS.I18n.translateSubtree(host);
+        if (isEn) NS.I18n.translateSubtree(host);
       }
     }
 
@@ -1310,8 +1321,9 @@
         tipEl.style.display = "none";
         rail.querySelectorAll("[data-tip]").forEach((wrap) => {
           wrap.addEventListener("mouseenter", () => {
-            const txt = wrap.getAttribute("data-tip");
-            if (!txt) return;
+            const rawTxt = wrap.getAttribute("data-tip");
+            if (!rawTxt) return;
+            const txt = (NS.I18n && NS.I18n.lang === "en" && !wrap.dataset.chatId) ? NS.I18n.t(rawTxt) : rawTxt;
             const r = wrap.getBoundingClientRect();
             tipEl.textContent = txt;
             tipEl.style.display = "block";
@@ -1839,6 +1851,7 @@
         if (this.settingsOpen) this.closeSettings();
         else this.openSettings("account");
       };
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(sb);
     }
 
     getActiveActivityTab(chId) {
@@ -1854,8 +1867,25 @@
     }
 
     renderStageHeader() {
-      const hdr = this.els.stage.querySelector(".tc-stage-header");
+      const stg = this.els.stage;
+      const hdr = stg.querySelector(".tc-stage-header");
       if (!hdr) return;
+
+      const setOrRemoveStrip = (stripHtml, onBindStrip) => {
+        let strip = stg.querySelector(".tc-act-strip");
+        if (!stripHtml) {
+          if (strip) strip.remove();
+          return;
+        }
+        if (!strip) {
+          strip = document.createElement("div");
+          strip.className = "tc-act-strip";
+          hdr.insertAdjacentElement("afterend", strip);
+        }
+        strip.innerHTML = stripHtml;
+        if (onBindStrip) onBindStrip(strip);
+        if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(strip);
+      };
 
       if (NS.Sync.homeMode) {
         hdr.innerHTML = `
@@ -1872,10 +1902,12 @@
             </button>
           </div>
         `;
+        setOrRemoveStrip("", null);
         hdr.querySelectorAll("[data-ftab]").forEach((b) => {
           b.onclick = () => { this.friendsTab = b.dataset.ftab; this.renderStage(); };
         });
         hdr.querySelector("[data-act='toggle-chat']").onclick = () => this.toggleChat();
+        if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(hdr);
         return;
       }
 
@@ -1909,7 +1941,7 @@
             const lbl = isEn ? meta.nameEn : meta.name;
             actTabsHtml += `
               <span class="tc-act-tab-wrap ${curActTab === actId ? "active" : ""} ${muted ? "muted" : ""}">
-                <button type="button" class="tc-act-tab-btn" data-act-tab="${esc(actId)}" title="${esc(lbl)}">${meta.icon} <span>${esc(lbl)}</span></button>
+                <button type="button" class="tc-act-tab-btn" data-act-tab="${esc(actId)}" title="${esc(lbl)}">${meta.icon} <span data-tc-no-i18n="1">${esc(lbl)}</span></button>
                 <button type="button" class="tc-act-mute-x" data-act-mute="${esc(actId)}" title="${muted ? "Включить вкладку" : "Заглушить вкладку для себя"}">${muted ? "↺" : "✕"}</button>
               </span>
             `;
@@ -1930,7 +1962,6 @@
             ${room ? esc((view && view.chat && view.chat.name) || "") : `${view ? view.rooms.length : 0}/${NS.PROTOCOL.MAX_ROOMS}`}
           </span>
           ${firstStreamer ? `<span class="tc-live-pill ${firstStreamer.hdStream ? "vdo" : ""}" data-tc-no-i18n="1">LIVE • ${esc(firstStreamerName)}</span>` : ""}
-          ${actTabsHtml}
         </div>
         <div class="tc-stage-actions">
           ${voiceRoom ? `<button class="tc-pill-btn active" data-act="back-to-call" title="Вернуться к активной комнате">${ICONS.signal(13)}<span data-tc-no-i18n="1">${esc(voiceRoom.name)}</span></button>` : ""}
@@ -1951,25 +1982,28 @@
         </div>
       `;
 
+      setOrRemoveStrip(actTabsHtml, (strip) => {
+        strip.querySelectorAll("[data-act-tab]").forEach((b) => {
+          b.onclick = () => {
+            const t = b.dataset.actTab;
+            this.activeActivityByChannel[chId] = (t === "__call__") ? null : t;
+            this.renderStage();
+            this.forceSyncDockNow();
+          };
+        });
+        strip.querySelectorAll("[data-act-mute]").forEach((b) => {
+          b.onclick = (ev) => {
+            ev.stopPropagation();
+            if (NS.Activities) NS.Activities.toggleMute(chId, b.dataset.actMute);
+            this.renderStage();
+          };
+        });
+        const mngActsBtn = strip.querySelector("[data-act='manage-activities']");
+        if (mngActsBtn) mngActsBtn.onclick = () => this.openManageActivitiesModal(chId);
+      });
+
       const backCallBtn = hdr.querySelector("[data-act='back-to-call']");
       if (backCallBtn && NS.Sync.voiceChannelId) backCallBtn.onclick = () => NS.Sync.setActiveChannel(NS.Sync.voiceChannelId);
-      hdr.querySelectorAll("[data-act-tab]").forEach((b) => {
-        b.onclick = () => {
-          const t = b.dataset.actTab;
-          this.activeActivityByChannel[chId] = (t === "__call__") ? null : t;
-          this.renderStage();
-          this.forceSyncDockNow();
-        };
-      });
-      hdr.querySelectorAll("[data-act-mute]").forEach((b) => {
-        b.onclick = (ev) => {
-          ev.stopPropagation();
-          if (NS.Activities) NS.Activities.toggleMute(chId, b.dataset.actMute);
-          this.renderStage();
-        };
-      });
-      const mngActsBtn = hdr.querySelector("[data-act='manage-activities']");
-      if (mngActsBtn) mngActsBtn.onclick = () => this.openManageActivitiesModal(chId);
       hdr.querySelectorAll("[data-smode]").forEach((b) => {
         b.onclick = () => this.setStageMode(b.dataset.smode);
       });
@@ -2701,6 +2735,7 @@
           this.renderStage();
         };
       });
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(stg);
     }
 
     applyHdVisualFilters() {
@@ -2969,6 +3004,7 @@
       pop.style.left = Math.max(10, x) + "px";
       pop.style.top = Math.max(10, y) + "px";
       this.popoutOpen = true;
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(pop);
       this.scheduleDockSync();
 
       const dmB = pop.querySelector("[data-pop='dm']");
@@ -5795,7 +5831,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.8")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.0.9")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -5920,7 +5956,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.8")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.9")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -6545,6 +6581,7 @@
         });
         const escClose = root.querySelector("[data-s-close]");
         if (escClose) escClose.onclick = () => this.closeSettings();
+      } finally {
         if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(root);
       }
     }

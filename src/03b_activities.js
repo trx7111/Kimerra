@@ -59,19 +59,30 @@
       .replace(/"/g, "&quot;");
   }
 
-  function resolveMediaSource(rawUrl) {
-    const url = String(rawUrl || "").trim();
+  function resolveMediaSource(rawInput) {
+    let url = String(rawInput || "").trim();
     if (!url) return null;
-    if (!/^https?:\/\//i.test(url) && !/^data:audio\//i.test(url)) return null;
+    const iframeMatch = url.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+    if (iframeMatch && iframeMatch[1]) {
+      url = iframeMatch[1].replace(/&amp;/g, "&").trim();
+    }
+    if (url.startsWith("//")) url = "https:" + url;
+    if (!/^https?:\/\//i.test(url) && !/^data:audio\//i.test(url)) {
+      if (/\./.test(url) && !/\s/.test(url)) url = "https://" + url;
+      else return null;
+    }
 
+    if (/\.m3u8(\?.*)?$/i.test(url)) {
+      return { kind: "hls", provider: "HLS", url, directUrl: url, embedUrl: url };
+    }
     if (/^data:audio\//i.test(url) || /\.(mp4|webm|ogv|mov|m4v)(\?.*)?$/i.test(url)) {
-      return { kind: "video", provider: "Direct", url, embedUrl: url };
+      return { kind: "video", provider: "Video", url, directUrl: url, playUrl: url, embedUrl: url };
     }
     if (/\.(mp3|ogg|wav|flac|aac|m4a)(\?.*)?$/i.test(url)) {
-      return { kind: "audio", provider: "Audio", url, embedUrl: url };
+      return { kind: "audio", provider: "Audio", url, directUrl: url, playUrl: url, embedUrl: url };
     }
 
-    const ytMatch = url.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{6,15})/i);
+    const ytMatch = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{6,15})/i);
     if (ytMatch && ytMatch[1]) {
       const id = ytMatch[1];
       return {
@@ -79,64 +90,95 @@
         provider: "YouTube",
         id,
         url,
-        embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(id)}?enablejsapi=1&rel=0&autoplay=1`
+        embedUrl: `https://www.youtube.com/embed/${encodeURIComponent(id)}?enablejsapi=1&rel=0&autoplay=1&playsinline=1`,
+        altEmbedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(id)}?enablejsapi=1&rel=0&autoplay=1&playsinline=1`
       };
     }
 
+    const twParents = (() => {
+      const h = (typeof location !== "undefined" && location.hostname) || "";
+      const list = ["telemost.yandex.ru", "yandex.ru", "127.0.0.1", "localhost"];
+      if (h && !list.includes(h)) list.unshift(h);
+      return list.map((x) => `parent=${encodeURIComponent(x)}`).join("&");
+    })();
+
     const twClip = url.match(/clips\.twitch\.tv\/([A-Za-z0-9_-]+)/i);
     if (twClip && twClip[1]) {
-      const host = (typeof location !== "undefined" && location.hostname) || "localhost";
       return {
         kind: "iframe",
         provider: "Twitch Clip",
         url,
-        embedUrl: `https://clips.twitch.tv/embed?clip=${encodeURIComponent(twClip[1])}&parent=${encodeURIComponent(host)}&parent=telemost.yandex.ru&autoplay=true`
+        embedUrl: `https://clips.twitch.tv/embed?clip=${encodeURIComponent(twClip[1])}&${twParents}&autoplay=true`
       };
     }
     const twVod = url.match(/twitch\.tv\/videos\/(\d+)/i);
     if (twVod && twVod[1]) {
-      const host = (typeof location !== "undefined" && location.hostname) || "localhost";
       return {
         kind: "iframe",
         provider: "Twitch VOD",
         url,
-        embedUrl: `https://player.twitch.tv/?video=${encodeURIComponent(twVod[1])}&parent=${encodeURIComponent(host)}&parent=telemost.yandex.ru&autoplay=true`
+        embedUrl: `https://player.twitch.tv/?video=${encodeURIComponent(twVod[1])}&${twParents}&autoplay=true`
       };
     }
     const twCh = url.match(/twitch\.tv\/([A-Za-z0-9_]+)/i);
     if (twCh && twCh[1]) {
-      const host = (typeof location !== "undefined" && location.hostname) || "localhost";
       return {
         kind: "iframe",
         provider: "Twitch",
         url,
-        embedUrl: `https://player.twitch.tv/?channel=${encodeURIComponent(twCh[1])}&parent=${encodeURIComponent(host)}&parent=telemost.yandex.ru&autoplay=true`
+        embedUrl: `https://player.twitch.tv/?channel=${encodeURIComponent(twCh[1])}&${twParents}&autoplay=true`
       };
     }
 
-    const rtMatch = url.match(/rutube\.ru\/video\/([a-zA-Z0-9]+)/i);
+    const kickMatch = url.match(/kick\.com\/([A-Za-z0-9_-]+)/i);
+    if (kickMatch && kickMatch[1]) {
+      return { kind: "iframe", provider: "Kick", url, embedUrl: `https://player.kick.com/${encodeURIComponent(kickMatch[1])}` };
+    }
+
+    const rtMatch = url.match(/rutube\.ru\/(?:video\/(?:private\/)?|shorts\/|play\/embed\/)([a-zA-Z0-9]+)/i);
     if (rtMatch && rtMatch[1]) {
+      const pm = url.match(/[?&]p=([A-Za-z0-9_-]+)/);
       return {
         kind: "iframe",
         provider: "Rutube",
         url,
-        embedUrl: `https://rutube.ru/play/embed/${encodeURIComponent(rtMatch[1])}`
+        embedUrl: `https://rutube.ru/play/embed/${encodeURIComponent(rtMatch[1])}${pm ? `?p=${encodeURIComponent(pm[1])}` : ""}`
       };
     }
 
-    const vkMatch = url.match(/(?:vk\.com|vkvideo\.ru)\/video(-?\d+)_(\d+)/i);
+    const vkMatch = url.match(/(?:vk\.com|vkvideo\.ru)\/(?:[^#]*?(?:video|clip)|z=video)(-?\d+)_(\d+)/i);
     if (vkMatch) {
       return {
         kind: "iframe",
         provider: "VK Video",
         url,
-        embedUrl: `https://vk.com/video_ext.php?oid=${encodeURIComponent(vkMatch[1])}&id=${encodeURIComponent(vkMatch[2])}&autoplay=1`
+        embedUrl: `https://vk.com/video_ext.php?oid=${encodeURIComponent(vkMatch[1])}&id=${encodeURIComponent(vkMatch[2])}&hd=2&autoplay=1`
       };
     }
 
-    const vimeo = url.match(/vimeo\.com\/(\d+)/i);
+    const okMatch = url.match(/ok\.ru\/(?:video|live)\/(\d+)/i);
+    if (okMatch && okMatch[1]) {
+      return { kind: "iframe", provider: "OK.ru", url, embedUrl: `https://ok.ru/videoembed/${encodeURIComponent(okMatch[1])}?autoplay=1` };
+    }
+
+    const vimeo = url.match(/vimeo\.com\/(?:video\/)?(\d+)/i);
     if (vimeo && vimeo[1]) {
       return { kind: "iframe", provider: "Vimeo", url, embedUrl: `https://player.vimeo.com/video/${vimeo[1]}?autoplay=1` };
+    }
+
+    const dmMatch = url.match(/(?:dailymotion\.com\/video\/|dai\.ly\/)([A-Za-z0-9]+)/i);
+    if (dmMatch && dmMatch[1]) {
+      return { kind: "iframe", provider: "Dailymotion", url, embedUrl: `https://www.dailymotion.com/embed/video/${encodeURIComponent(dmMatch[1])}?autoplay=1` };
+    }
+
+    const stMatch = url.match(/streamable\.com\/(?:e\/|o\/)?([A-Za-z0-9]+)/i);
+    if (stMatch && stMatch[1]) {
+      return { kind: "iframe", provider: "Streamable", url, embedUrl: `https://streamable.com/e/${encodeURIComponent(stMatch[1])}?autoplay=1` };
+    }
+
+    const kinMatch = url.match(/kinescope\.io\/(?:embed\/)?([A-Za-z0-9-]+)/i);
+    if (kinMatch && kinMatch[1]) {
+      return { kind: "iframe", provider: "Kinescope", url, embedUrl: `https://kinescope.io/embed/${encodeURIComponent(kinMatch[1])}` };
     }
 
     return { kind: "iframe", provider: "Web", url, embedUrl: url };
@@ -1164,68 +1206,118 @@
       const c = this.getState(chatId).cinema;
       let dmColor = "#ffffff";
       let drawerMode = null; // null | "emoji" | "gif"
+      let mountedKey = "__init__";
+      let altStep = 0;
+      let suppressVidEventsUntil = 0;
+      let resolving = false;
+      let hlsInstance = null;
 
       const myName = () => {
         const g = NS.Api.getMyGuid();
         return (NS.Sync && NS.Sync.getDisplayName(chatId, g)) || "Участник";
       };
 
-      const render = () => {
-        const m = c.media;
-        const calcPos = () => Math.max(0, (c.baseTimeSec || 0) + (c.playing && c.updatedAtMs ? ((Date.now() - c.updatedAtMs) / 1000) * (c.rate || 1) : 0));
-        containerEl.innerHTML = `
-          <div class="tc-cin-wrap">
-            <div class="tc-cin-topbar">
-              <input id="tc-cin-url" class="tc-input" placeholder="Вставьте ссылку (YouTube, Twitch, VK, Rutube, MP4)..." value="${esc(c.url || "")}" style="flex:1;height:32px;font-size:12px"/>
-              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-load" style="height:32px;font-size:12px">Открыть</button>
-              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-qadd" style="height:32px;font-size:12px" title="Добавить в очередь">+ Очередь</button>
-              <button type="button" class="tc-pill-btn ${this.danmakuEnabled ? "active" : ""}" id="tc-cin-dm-tog" title="Вкл./выкл. летящий чат поверх видео">💬 Danmaku: ${this.danmakuEnabled ? "Вкл" : "Выкл"}</button>
-            </div>
-            <div class="tc-cin-stage" id="tc-cin-stage">
-              ${!m
-                ? `<div class="tc-cin-empty">
-                     <div style="font-size:38px">🎬</div>
-                     <div style="font-size:15px;font-weight:700;color:#fff">Кинотеатр Kimerra</div>
-                     <div style="font-size:12px;color:var(--tc-text-muted)">Вставьте ссылку на YouTube, Twitch, VK, Rutube или прямой видеофайл — все увидят и смогут управлять просмотром вместе</div>
-                   </div>`
-                : (m.kind === "video"
-                    ? `<video id="tc-cin-video" src="${esc(m.url)}" playsinline autoplay style="width:100%;height:100%;background:#000"></video>`
-                    : `<iframe id="tc-cin-frame" src="${esc(m.embedUrl)}" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen style="width:100%;height:100%;border:0;background:#000"></iframe>`)}
-              <div id="tc-cin-danmaku" class="tc-danmaku-layer" style="display:${this.danmakuEnabled ? "block" : "none"}"></div>
-            </div>
-            <div class="tc-cin-controls">
-              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-play" style="height:28px;font-size:12px">${c.playing ? "⏸ Пауза" : "▶ Играть"}</button>
-              <input id="tc-cin-seek" type="range" min="0" max="7200" step="1" value="${Math.round(calcPos())}" style="flex:1"/>
-              <span id="tc-cin-time" style="font-size:11px;color:var(--tc-text-muted);min-width:44px">${Math.floor(calcPos() / 60)}:${String(Math.floor(calcPos() % 60)).padStart(2, "0")}</span>
-              <select id="tc-cin-rate" class="tc-input" style="height:26px;font-size:11px;width:64px;padding:0 4px">
-                ${[0.5, 1, 1.25, 1.5, 2].map((r) => `<option value="${r}" ${Number(c.rate || 1) === r ? "selected" : ""}>${r}x</option>`).join("")}
-              </select>
-              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-sync" style="height:28px;font-size:11px">🔄 Синхр.</button>
-              <span style="font-size:11px;color:var(--tc-text-muted)">🔊</span>
-              <input id="tc-cin-vol" type="range" min="0" max="100" value="${this.cinemaLocalVol}" style="width:70px" title="Локальная громкость"/>
-            </div>
-            <div class="tc-cin-danmaku-bar">
-              <input id="tc-cin-dm-in" class="tc-input" placeholder="Написать Danmaku поверх видео..." maxlength="80" style="flex:1;height:30px;font-size:12px"/>
-              <div style="display:flex;gap:4px">
-                ${["#ffffff", "#facc15", "#38bdf8", "#fb7185", "#4ade80"].map((clr) => `<button type="button" class="tc-wb-swatch ${dmColor === clr ? "active" : ""}" data-dm-clr="${clr}" style="background:${clr};width:18px;height:18px"></button>`).join("")}
-              </div>
-              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-dm-emo" style="height:30px;font-size:12px">😀 Стикер</button>
-              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-dm-gif" style="height:30px;font-size:12px">GIF</button>
-              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-dm-send" style="height:30px;font-size:12px">Пустить</button>
-            </div>
-            <div id="tc-cin-drawer" class="tc-cin-drawer" style="display:none"></div>
-          </div>
-        `;
+      const calcPos = () => Math.max(0, (c.baseTimeSec || 0) + (c.playing && c.updatedAtMs ? ((Date.now() - c.updatedAtMs) / 1000) * (c.rate || 1) : 0));
 
-        const vid = containerEl.querySelector("#tc-cin-video");
-        const frm = containerEl.querySelector("#tc-cin-frame");
+      const buildCandidates = (m) => {
+        if (!m) return [];
+        const out = [];
+        const push = (mode, src, label) => {
+          if (!src || out.some((x) => x.mode === mode && x.src === src)) return;
+          out.push({ mode, src, label });
+        };
+        if (m.kind === "video" || m.kind === "hls" || m.kind === "audio") {
+          push(m.kind === "hls" ? "hls" : "video", m.playUrl || m.directUrl || m.url, m.provider || "Video");
+          if (m.directUrl && m.directUrl !== (m.playUrl || m.url)) {
+            push(m.kind === "hls" ? "hls" : "video", m.directUrl, "Direct");
+          }
+          if (m.proxyFrameUrl) push("iframe", m.proxyFrameUrl, "Proxy Frame");
+        } else {
+          push("iframe", m.embedUrl || m.url, m.provider || "Embed");
+          if (m.altEmbedUrl) push("iframe", m.altEmbedUrl, "Alt Player");
+          if (m.proxyFrameUrl) push("iframe", m.proxyFrameUrl, "Proxy Frame");
+        }
+        return out;
+      };
+
+      const destroyPlayerNode = () => {
+        if (hlsInstance && typeof hlsInstance.destroy === "function") {
+          try { hlsInstance.destroy(); } catch {}
+          hlsInstance = null;
+        }
+        const slot = containerEl.querySelector("#tc-cin-player-slot");
+        if (!slot) return;
+        const vid = slot.querySelector("#tc-cin-video");
+        if (vid) { try { vid.pause(); vid.src = ""; } catch {} }
+        const frm = slot.querySelector("#tc-cin-frame");
+        if (frm) { try { frm.src = "about:blank"; } catch {} }
+        slot.innerHTML = "";
+      };
+
+      containerEl.innerHTML = `
+        <div class="tc-cin-wrap">
+          <div class="tc-cin-topbar">
+            <input id="tc-cin-url" class="tc-input" placeholder="Ссылка на видео, поток (.m3u8/.mp4), любой сайт или <iframe>..." value="${esc(c.url || "")}" style="flex:1;height:32px;font-size:12px"/>
+            <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-load" style="height:32px;font-size:12px">Открыть</button>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-qadd" style="height:32px;font-size:12px" title="Добавить в очередь">+ Очередь</button>
+            <button type="button" class="tc-pill-btn ${this.danmakuEnabled ? "active" : ""}" id="tc-cin-dm-tog" title="Вкл./выкл. летящий чат поверх видео">💬 Danmaku: ${this.danmakuEnabled ? "Вкл" : "Выкл"}</button>
+          </div>
+          <div class="tc-cin-stage" id="tc-cin-stage">
+            <div id="tc-cin-player-slot" style="width:100%;height:100%;position:relative;display:flex;align-items:center;justify-content:center"></div>
+            <div id="tc-cin-danmaku" class="tc-danmaku-layer ${this.danmakuEnabled ? "" : "is-hidden"}" style="display:${this.danmakuEnabled ? "block" : "none"}"></div>
+          </div>
+          <div class="tc-cin-controls">
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-play" style="height:28px;font-size:12px">${c.playing ? "⏸ Пауза" : "▶ Играть"}</button>
+            <input id="tc-cin-seek" type="range" min="0" max="7200" step="1" value="${Math.round(calcPos())}" style="flex:1"/>
+            <span id="tc-cin-time" style="font-size:11px;color:var(--tc-text-muted);min-width:44px">0:00</span>
+            <select id="tc-cin-rate" class="tc-input" style="height:26px;font-size:11px;width:64px;padding:0 4px">
+              ${[0.5, 1, 1.25, 1.5, 2].map((r) => `<option value="${r}">${r}x</option>`).join("")}
+            </select>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-sync" style="height:28px;font-size:11px">🔄 Синхр.</button>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-alt" style="height:28px;font-size:11px;display:none" title="Переключить резервный плеер / прокси (если сайт не открывается)">🔀 Альт. плеер</button>
+            <span id="tc-cin-src-chip" style="font-size:11px;color:var(--tc-text-muted);max-width:140px;display:none" class="tc-ellipsis" data-tc-no-i18n="1"></span>
+            <span style="font-size:11px;color:var(--tc-text-muted)">🔊</span>
+            <input id="tc-cin-vol" type="range" min="0" max="100" value="${this.cinemaLocalVol}" style="width:70px" title="Локальная громкость"/>
+          </div>
+          <div class="tc-cin-danmaku-bar">
+            <input id="tc-cin-dm-in" class="tc-input" placeholder="Написать Danmaku поверх видео..." maxlength="80" style="flex:1;height:30px;font-size:12px"/>
+            <div style="display:flex;gap:4px">
+              ${["#ffffff", "#facc15", "#38bdf8", "#fb7185", "#4ade80"].map((clr) => `<button type="button" class="tc-wb-swatch ${dmColor === clr ? "active" : ""}" data-dm-clr="${clr}" style="background:${clr};width:18px;height:18px"></button>`).join("")}
+            </div>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-dm-emo" style="height:30px;font-size:12px">😀 Стикер</button>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-dm-gif" style="height:30px;font-size:12px">GIF</button>
+            <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-dm-send" style="height:30px;font-size:12px">Пустить</button>
+          </div>
+          <div id="tc-cin-drawer" class="tc-cin-drawer" style="display:none"></div>
+        </div>
+      `;
+
+      const urlIn = containerEl.querySelector("#tc-cin-url");
+      const loadBtn = containerEl.querySelector("#tc-cin-load");
+      const slot = containerEl.querySelector("#tc-cin-player-slot");
+      const dmLayer = containerEl.querySelector("#tc-cin-danmaku");
+      const dmTogBtn = containerEl.querySelector("#tc-cin-dm-tog");
+      const playBtn = containerEl.querySelector("#tc-cin-play");
+      const seekIn = containerEl.querySelector("#tc-cin-seek");
+      const timeLbl = containerEl.querySelector("#tc-cin-time");
+      const rateSel = containerEl.querySelector("#tc-cin-rate");
+      const altBtn = containerEl.querySelector("#tc-cin-alt");
+      const srcChip = containerEl.querySelector("#tc-cin-src-chip");
+      const volIn = containerEl.querySelector("#tc-cin-vol");
+      const drawer = containerEl.querySelector("#tc-cin-drawer");
+      const isEn = () => !!(NS.I18n && NS.I18n.lang === "en");
+
+      const applyPlaybackState = () => {
+        const vid = slot.querySelector("#tc-cin-video");
+        const frm = slot.querySelector("#tc-cin-frame");
         if (vid) {
+          suppressVidEventsUntil = Date.now() + 350;
           vid.volume = this.cinemaLocalVol / 100;
           const targetT = calcPos();
-          if (Math.abs((vid.currentTime || 0) - targetT) > 1.6) {
+          if (Math.abs((vid.currentTime || 0) - targetT) > 1.8 && isFinite(targetT)) {
             try { vid.currentTime = targetT; } catch {}
           }
-          vid.playbackRate = c.rate || 1;
+          try { vid.playbackRate = c.rate || 1; } catch {}
           if (c.playing) vid.play().catch(() => {}); else vid.pause();
         } else if (frm && c.media && c.media.kind === "youtube") {
           const cmd = (f, args = []) => {
@@ -1234,105 +1326,242 @@
           setTimeout(() => {
             cmd(c.playing ? "playVideo" : "pauseVideo");
             cmd("setVolume", [this.cinemaLocalVol]);
-          }, 500);
+          }, 350);
         }
-
-        const loadUrlFn = (u) => {
-          const parsed = resolveMediaSource(u);
-          if (!parsed) return NS.UI && NS.UI.toast("Некорректная ссылка на видео/стрим", "warn");
-          this._sendOp(chatId, "cinema", { a: "load", url: u, media: parsed, title: parsed.provider, playing: true, t: 0, rate: 1, byName: myName() });
-          render();
-        };
-
-        containerEl.querySelector("#tc-cin-load").onclick = () => loadUrlFn(containerEl.querySelector("#tc-cin-url").value);
-        containerEl.querySelector("#tc-cin-qadd").onclick = () => {
-          const u = String(containerEl.querySelector("#tc-cin-url").value || "").trim();
-          if (u) this._sendOp(chatId, "cinema", { a: "qadd", qid: uid(), url: u, byName: myName() });
-        };
-        containerEl.querySelector("#tc-cin-dm-tog").onclick = () => {
-          this.setDanmakuEnabled(!this.danmakuEnabled);
-          render();
-        };
-        containerEl.querySelector("#tc-cin-play").onclick = () => {
-          const t = vid ? vid.currentTime : calcPos();
-          this._sendOp(chatId, "cinema", { a: "ctrl", playing: !c.playing, t, rate: c.rate || 1 });
-          render();
-        };
-        containerEl.querySelector("#tc-cin-seek").onchange = (e) => {
-          const t = parseInt(e.target.value, 10) || 0;
-          this._sendOp(chatId, "cinema", { a: "ctrl", t, playing: c.playing });
-          render();
-        };
-        containerEl.querySelector("#tc-cin-rate").onchange = (e) => {
-          this._sendOp(chatId, "cinema", { a: "ctrl", rate: parseFloat(e.target.value) || 1, t: calcPos() });
-          render();
-        };
-        containerEl.querySelector("#tc-cin-sync").onclick = render;
-        containerEl.querySelector("#tc-cin-vol").oninput = (e) => {
-          this.cinemaLocalVol = parseInt(e.target.value, 10) || 0;
-          try { localStorage.setItem("tc_cinema_vol", String(this.cinemaLocalVol)); } catch {}
-          if (vid) vid.volume = this.cinemaLocalVol / 100;
-        };
-
-        containerEl.querySelectorAll("[data-dm-clr]").forEach((b) => {
-          b.onclick = () => { dmColor = b.dataset.dmClr; containerEl.querySelectorAll("[data-dm-clr]").forEach((x) => x.classList.toggle("active", x === b)); };
-        });
-
-        const sendDm = (extra = {}) => {
-          const inp = containerEl.querySelector("#tc-cin-dm-in");
-          const text = String((extra.text !== undefined ? extra.text : inp.value) || "").trim().slice(0, 80);
-          if (!text && !extra.gif) return;
-          if (extra.text === undefined && inp) inp.value = "";
-          this._sendOp(chatId, "cinema", { a: "danmaku", text, color: dmColor, ...extra }, true);
-        };
-        containerEl.querySelector("#tc-cin-dm-send").onclick = () => sendDm();
-        containerEl.querySelector("#tc-cin-dm-in").onkeydown = (e) => { if (e.key === "Enter") sendDm(); };
-
-        const drawer = containerEl.querySelector("#tc-cin-drawer");
-        const toggleDrawer = (mode) => {
-          drawerMode = drawerMode === mode ? null : mode;
-          if (!drawerMode) { drawer.style.display = "none"; return; }
-          drawer.style.display = "flex";
-          if (drawerMode === "emoji") {
-            drawer.innerHTML = DANMAKU_STICKERS.map((em) => `<button type="button" class="tc-btn tc-btn-ghost" data-dm-pick="${em}" style="height:30px;padding:0 8px;font-size:17px">${em}</button>`).join("");
-            drawer.querySelectorAll("[data-dm-pick]").forEach((b) => {
-              b.onclick = () => { sendDm({ text: b.dataset.dmPick }); drawer.style.display = "none"; drawerMode = null; };
-            });
-          } else {
-            drawer.innerHTML = `
-              ${DANMAKU_GIFS.map((g) => `<button type="button" class="tc-danmaku-gif-badge" data-dm-gif-badge="${g.id}" style="background:${g.bg};border:0;cursor:pointer">${esc(g.label)}</button>`).join("")}
-              <input id="tc-cin-gif-url" class="tc-input" placeholder="Ссылка на .gif / .webp..." style="flex:1;height:28px;font-size:11px;min-width:160px"/>
-              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-gif-go" style="height:28px;font-size:11px">Отправить GIF</button>
-            `;
-            drawer.querySelectorAll("[data-dm-gif-badge]").forEach((b) => {
-              const g = DANMAKU_GIFS.find((x) => x.id === b.dataset.dmGifBadge);
-              b.onclick = () => { if (g) sendDm({ text: g.label, badgeBg: g.bg }); drawer.style.display = "none"; drawerMode = null; };
-            });
-            drawer.querySelector("#tc-cin-gif-go").onclick = () => {
-              const gu = String(drawer.querySelector("#tc-cin-gif-url").value || "").trim();
-              if (/^https?:\/\//i.test(gu)) { sendDm({ gif: gu, text: "" }); drawer.style.display = "none"; drawerMode = null; }
-            };
-          }
-        };
-        containerEl.querySelector("#tc-cin-dm-emo").onclick = () => toggleDrawer("emoji");
-        containerEl.querySelector("#tc-cin-dm-gif").onclick = () => toggleDrawer("gif");
       };
 
-      render();
+      const syncStageMedia = (forceRemount = false) => {
+        const m = c.media;
+        const cands = buildCandidates(m);
+        const picked = cands.length ? cands[altStep % cands.length] : null;
+        const nextKey = picked ? `${c.url || ""}|${picked.mode}|${picked.src}` : "__empty__";
+
+        if (forceRemount || nextKey !== mountedKey) {
+          destroyPlayerNode();
+          mountedKey = nextKey;
+          if (!picked) {
+            slot.innerHTML = `
+              <div class="tc-cin-empty">
+                <div style="font-size:38px">🎬</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">${isEn() ? "Kimerra Cinema" : "Кинотеатр Kimerra"}</div>
+                <div style="font-size:12px;color:var(--tc-text-muted)">${isEn()
+                  ? "Paste any video link (YouTube, VK, Rutube, Twitch, MP4/M3U8, website or &lt;iframe&gt;) — everyone watches & controls together"
+                  : "Вставьте любую ссылку (YouTube, VK, Rutube, Twitch, MP4/M3U8, любой сайт или &lt;iframe&gt;) — Кинотеатр сам распознает поток для всех участников"}</div>
+              </div>
+            `;
+          } else if (picked.mode === "video" || picked.mode === "hls") {
+            slot.innerHTML = `<video id="tc-cin-video" controls playsinline autoplay style="width:100%;height:100%;background:#000"></video>`;
+            const vid = slot.querySelector("#tc-cin-video");
+            const tryAttachHlsOrSrc = () => {
+              if (picked.mode === "hls" && !vid.canPlayType("application/vnd.apple.mpegurl")) {
+                const startHls = () => {
+                  if (window.Hls && window.Hls.isSupported()) {
+                    hlsInstance = new window.Hls();
+                    hlsInstance.loadSource(picked.src);
+                    hlsInstance.attachMedia(vid);
+                    hlsInstance.on(window.Hls.Events.ERROR, (_, data) => {
+                      if (data && data.fatal && cands.length > 1 && altStep < cands.length - 1) {
+                        altStep++;
+                        syncStageMedia(true);
+                      }
+                    });
+                    return true;
+                  }
+                  return false;
+                };
+                if (!startHls() && !document.getElementById("tc-hls-loader")) {
+                  const sc = document.createElement("script");
+                  sc.id = "tc-hls-loader";
+                  sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js";
+                  sc.onload = () => { if (slot.contains(vid)) startHls(); };
+                  sc.onerror = () => {
+                    if (slot.contains(vid)) { vid.src = picked.src; }
+                  };
+                  document.head.appendChild(sc);
+                  return;
+                }
+              }
+              vid.src = picked.src;
+            };
+            tryAttachHlsOrSrc();
+            vid.onerror = () => {
+              if (cands.length > 1 && altStep < cands.length - 1) {
+                altStep++;
+                syncStageMedia(true);
+              }
+            };
+            vid.onplay = () => {
+              if (Date.now() < suppressVidEventsUntil || c.playing) return;
+              this._sendOp(chatId, "cinema", { a: "ctrl", playing: true, t: vid.currentTime || 0, rate: vid.playbackRate || 1 });
+              syncControlsUi();
+            };
+            vid.onpause = () => {
+              if (Date.now() < suppressVidEventsUntil || !c.playing || vid.ended) return;
+              this._sendOp(chatId, "cinema", { a: "ctrl", playing: false, t: vid.currentTime || 0, rate: vid.playbackRate || 1 });
+              syncControlsUi();
+            };
+            vid.onseeked = () => {
+              if (Date.now() < suppressVidEventsUntil) return;
+              this._sendOp(chatId, "cinema", { a: "ctrl", playing: c.playing, t: Math.round(vid.currentTime || 0), rate: vid.playbackRate || 1 });
+            };
+          } else {
+            slot.innerHTML = `<iframe id="tc-cin-frame" src="${esc(picked.src)}" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write" allowfullscreen style="width:100%;height:100%;border:0;background:#000"></iframe>`;
+          }
+        }
+        applyPlaybackState();
+      };
+
+      const syncControlsUi = () => {
+        if (document.activeElement !== urlIn && c.url && !urlIn.value) urlIn.value = c.url;
+        playBtn.textContent = c.playing ? (isEn() ? "⏸ Pause" : "⏸ Пауза") : (isEn() ? "▶ Play" : "▶ Играть");
+        const pos = Math.round(calcPos());
+        if (document.activeElement !== seekIn) seekIn.value = String(pos);
+        timeLbl.textContent = `${Math.floor(pos / 60)}:${String(pos % 60).padStart(2, "0")}`;
+        rateSel.value = String(c.rate || 1);
+        dmTogBtn.classList.toggle("active", this.danmakuEnabled);
+        dmTogBtn.textContent = `💬 Danmaku: ${this.danmakuEnabled ? (isEn() ? "On" : "Вкл") : (isEn() ? "Off" : "Выкл")}`;
+        dmLayer.style.display = this.danmakuEnabled ? "block" : "none";
+        dmLayer.classList.toggle("is-hidden", !this.danmakuEnabled);
+
+        const cands = buildCandidates(c.media);
+        if (altBtn) altBtn.style.display = cands.length > 1 ? "" : "none";
+        if (srcChip) {
+          if (c.media) {
+            const pLbl = c.media.provider || "Web";
+            srcChip.textContent = c.media.title ? `${pLbl}: ${c.media.title}` : pLbl;
+            srcChip.title = srcChip.textContent;
+            srcChip.style.display = "";
+          } else {
+            srcChip.style.display = "none";
+          }
+        }
+      };
+
+      const render = (forceRemount = false) => {
+        syncStageMedia(forceRemount);
+        syncControlsUi();
+      };
+
+      const loadUrlFn = async (rawInput) => {
+        const raw = String(rawInput || "").trim();
+        if (!raw || resolving) return;
+        const quick = resolveMediaSource(raw);
+        if (!quick) return NS.UI && NS.UI.toast("Некорректная ссылка на видео/стрим", "warn");
+        resolving = true;
+        loadBtn.disabled = true;
+        const prevBtnTxt = loadBtn.textContent;
+        loadBtn.textContent = isEn() ? "Loading..." : "Загрузка...";
+        let resolved = quick;
+        try {
+          if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
+            const nat = await NS.Api.nativeMediaResolve(raw).catch(() => null);
+            if (nat && nat.ok && (nat.playUrl || nat.embedUrl || nat.directUrl)) {
+              resolved = { ...quick, ...nat, url: nat.url || quick.url };
+            }
+          }
+        } finally {
+          resolving = false;
+          loadBtn.disabled = false;
+          loadBtn.textContent = prevBtnTxt;
+        }
+        altStep = 0;
+        mountedKey = "__force__";
+        this._sendOp(chatId, "cinema", { a: "load", url: resolved.url || raw, media: resolved, title: resolved.title || resolved.provider, playing: true, t: 0, rate: 1, byName: myName() });
+        render(true);
+      };
+
+      loadBtn.onclick = () => loadUrlFn(urlIn.value);
+      urlIn.onkeydown = (e) => { if (e.key === "Enter") loadUrlFn(urlIn.value); };
+      containerEl.querySelector("#tc-cin-qadd").onclick = () => {
+        const u = String(urlIn.value || "").trim();
+        if (u) this._sendOp(chatId, "cinema", { a: "qadd", qid: uid(), url: u, byName: myName() });
+      };
+      dmTogBtn.onclick = () => {
+        this.setDanmakuEnabled(!this.danmakuEnabled);
+        syncControlsUi();
+      };
+      playBtn.onclick = () => {
+        const vid = slot.querySelector("#tc-cin-video");
+        const t = vid ? vid.currentTime : calcPos();
+        this._sendOp(chatId, "cinema", { a: "ctrl", playing: !c.playing, t, rate: c.rate || 1 });
+        render(false);
+      };
+      seekIn.onchange = (e) => {
+        const t = parseInt(e.target.value, 10) || 0;
+        this._sendOp(chatId, "cinema", { a: "ctrl", t, playing: c.playing });
+        render(false);
+      };
+      rateSel.onchange = (e) => {
+        this._sendOp(chatId, "cinema", { a: "ctrl", rate: parseFloat(e.target.value) || 1, t: calcPos() });
+        render(false);
+      };
+      containerEl.querySelector("#tc-cin-sync").onclick = () => render(true);
+      if (altBtn) {
+        altBtn.onclick = () => {
+          altStep++;
+          render(true);
+        };
+      }
+      volIn.oninput = (e) => {
+        this.cinemaLocalVol = parseInt(e.target.value, 10) || 0;
+        try { localStorage.setItem("tc_cinema_vol", String(this.cinemaLocalVol)); } catch {}
+        const vid = slot.querySelector("#tc-cin-video");
+        if (vid) vid.volume = this.cinemaLocalVol / 100;
+      };
+
+      containerEl.querySelectorAll("[data-dm-clr]").forEach((b) => {
+        b.onclick = () => { dmColor = b.dataset.dmClr; containerEl.querySelectorAll("[data-dm-clr]").forEach((x) => x.classList.toggle("active", x === b)); };
+      });
+
+      const sendDm = (extra = {}) => {
+        const inp = containerEl.querySelector("#tc-cin-dm-in");
+        const text = String((extra.text !== undefined ? extra.text : inp.value) || "").trim().slice(0, 80);
+        if (!text && !extra.gif) return;
+        if (extra.text === undefined && inp) inp.value = "";
+        this._sendOp(chatId, "cinema", { a: "danmaku", text, color: dmColor, ...extra }, true);
+      };
+      containerEl.querySelector("#tc-cin-dm-send").onclick = () => sendDm();
+      containerEl.querySelector("#tc-cin-dm-in").onkeydown = (e) => { if (e.key === "Enter") sendDm(); };
+
+      const toggleDrawer = (mode) => {
+        drawerMode = drawerMode === mode ? null : mode;
+        if (!drawerMode) { drawer.style.display = "none"; return; }
+        drawer.style.display = "flex";
+        if (drawerMode === "emoji") {
+          drawer.innerHTML = DANMAKU_STICKERS.map((em) => `<button type="button" class="tc-btn tc-btn-ghost" data-dm-pick="${em}" style="height:30px;padding:0 8px;font-size:17px">${em}</button>`).join("");
+          drawer.querySelectorAll("[data-dm-pick]").forEach((b) => {
+            b.onclick = () => { sendDm({ text: b.dataset.dmPick }); drawer.style.display = "none"; drawerMode = null; };
+          });
+        } else {
+          drawer.innerHTML = `
+            ${DANMAKU_GIFS.map((g) => `<button type="button" class="tc-danmaku-gif-badge" data-dm-gif-badge="${g.id}" style="background:${g.bg};border:0;cursor:pointer">${esc(g.label)}</button>`).join("")}
+            <input id="tc-cin-gif-url" class="tc-input" placeholder="Ссылка на .gif / .webp..." style="flex:1;height:28px;font-size:11px;min-width:160px"/>
+            <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-gif-go" style="height:28px;font-size:11px">Отправить GIF</button>
+          `;
+          drawer.querySelectorAll("[data-dm-gif-badge]").forEach((b) => {
+            const g = DANMAKU_GIFS.find((x) => x.id === b.dataset.dmGifBadge);
+            b.onclick = () => { if (g) sendDm({ text: g.label, badgeBg: g.bg }); drawer.style.display = "none"; drawerMode = null; };
+          });
+          drawer.querySelector("#tc-cin-gif-go").onclick = () => {
+            const gu = String(drawer.querySelector("#tc-cin-gif-url").value || "").trim();
+            if (/^https?:\/\//i.test(gu)) { sendDm({ gif: gu, text: "" }); drawer.style.display = "none"; drawerMode = null; }
+          };
+        }
+      };
+      containerEl.querySelector("#tc-cin-dm-emo").onclick = () => toggleDrawer("emoji");
+      containerEl.querySelector("#tc-cin-dm-gif").onclick = () => toggleDrawer("gif");
+
+      render(false);
       this._mounted = {
         chatId,
         tab: "cinema",
         container: containerEl,
         onSync: (op) => {
           if (op && op.a === "danmaku") return;
-          render();
+          if (op && op.a === "load") { altStep = 0; }
+          render(false);
         },
-        cleanup: () => {
-          const vid = containerEl.querySelector("#tc-cin-video");
-          if (vid) { try { vid.pause(); vid.src = ""; } catch {} }
-          const frm = containerEl.querySelector("#tc-cin-frame");
-          if (frm) { try { frm.src = "about:blank"; } catch {} }
-        }
+        cleanup: () => destroyPlayerNode()
       };
     }
 
@@ -1373,7 +1602,7 @@
           host = document.createElement("div");
           host.id = "tc-dj-embed-host";
           host.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;overflow:hidden;pointer-events:none;opacity:0";
-          host.innerHTML = `<iframe id="tc-dj-embed-frame" allow="autoplay" style="width:2px;height:2px;border:0"></iframe>`;
+          host.innerHTML = `<iframe id="tc-dj-embed-frame" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media" style="width:2px;height:2px;border:0"></iframe>`;
           document.body.appendChild(host);
         }
         const fr = host.querySelector("#tc-dj-embed-frame");

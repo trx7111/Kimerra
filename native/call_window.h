@@ -58,6 +58,8 @@ public:
     void toggleMainWindowVisibility();
     void setAuthReady(bool ready);
 
+    static bool isScreencastButtonSharing(int toggleState, const std::wstring& nameLower, const std::wstring& helpLower);
+
 private:
     void workerLoop();
     void refreshWindows();
