@@ -8,11 +8,11 @@
     { id: "echo",       name: "Эхо",                 pitchSt: 0,    delayMs: 240, feedback: 0.48, wet: 0.65, slapMs: 110 },
     { id: "muffled",    name: "Глухой (Из-за стены)", pitchSt: 0,   lp: 380, lpQ: 1.3, lowBoostDb: 7, wallResHz: 120 },
     { id: "robot",      name: "Роботизированный",    pitchSt: 0,    ringHz: 74, ringWet: 0.92, combMs: 11, combFb: 0.62, bits: 6, crushHold: 3 },
-    { id: "demon",      name: "Демонический",        pitchSt: -5.5, subPitchSt: -11.0, subMix: 0.55, lp: 1550, lowBoostDb: 9, drive: 0.36, reverbSec: 1.4, reverbDecay: 2.8, reverbWet: 0.38 },
-    { id: "female",     name: "Женский",             pitchSt: 4.8,  hp: 165, peakHz: 2950, peakDb: 6.5 },
-    { id: "child",      name: "Детский",             pitchSt: 7.8,  hp: 225, peakHz: 3450, peakDb: 7.0 },
-    { id: "helium",     name: "Гелий",               pitchSt: 11.5, hp: 280, peakHz: 3750, peakDb: 5.5 },
-    { id: "giant",      name: "Гигант",              pitchSt: -8.5, lp: 980, lowBoostDb: 11, drive: 0.16, delayMs: 170, feedback: 0.28, wet: 0.28, reverbSec: 1.6, reverbDecay: 2.5, reverbWet: 0.34 },
+    { id: "demon",      name: "Демонический",        pitchSt: -5.2, formantSt: -4.2, formantBaseHz: 115, subPitchSt: -10.5, subMix: 0.55, lp: 1550, lowBoostDb: 9, drive: 0.36, reverbSec: 1.4, reverbDecay: 2.8, reverbWet: 0.38 },
+    { id: "female",     name: "Женский",             pitchSt: 4.5,  formantSt: 3.2,  formantBaseHz: 190, hp: 150, peakHz: 2950, peakDb: 6.0 },
+    { id: "child",      name: "Детский",             pitchSt: 7.2,  formantSt: 5.5,  formantBaseHz: 240, hp: 210, peakHz: 3450, peakDb: 6.5 },
+    { id: "helium",     name: "Гелий",               pitchSt: 11.0, formantSt: 7.5,  formantBaseHz: 280, hp: 260, peakHz: 3750, peakDb: 5.5 },
+    { id: "giant",      name: "Гигант",              pitchSt: -8.0, formantSt: -6.5, formantBaseHz: 95,  lp: 980, lowBoostDb: 11, drive: 0.16, delayMs: 170, feedback: 0.28, wet: 0.28, reverbSec: 1.6, reverbDecay: 2.5, reverbWet: 0.34 },
     { id: "phone",      name: "Телефон",             pitchSt: 0,    hp: 420, lp: 2400, peakHz: 1450, peakDb: 8, drive: 0.28, bits: 7, crushHold: 4 },
     { id: "walkie",     name: "Рация",               pitchSt: 0,    hp: 650, lp: 2250, peakHz: 1600, peakDb: 9, drive: 0.52, bits: 6, crushHold: 5, noiseLevel: 0.012 },
     { id: "megaphone",  name: "Мегафон",             pitchSt: 0,    hp: 520, lp: 3150, peakHz: 1750, peakDb: 12, drive: 0.60, reverbSec: 0.7, reverbDecay: 3.6, reverbWet: 0.25 },
@@ -20,12 +20,124 @@
     { id: "space",      name: "Космос",              pitchSt: 0.5,  subPitchSt: 12.0, subMix: 0.32, delayMs: 280, feedback: 0.56, wet: 0.55, lfoHz: 0.38, lfoDepth: 650, lp: 2900, reverbSec: 3.1, reverbDecay: 1.9, reverbWet: 0.68 },
     { id: "stadium",    name: "Стадион",             pitchSt: 0,    hp: 210, lp: 3100, delayMs: 410, feedback: 0.48, wet: 0.58, slapMs: 135, reverbSec: 2.3, reverbDecay: 2.2, reverbWet: 0.62 },
     { id: "bassboost",  name: "Бас-буст",            pitchSt: 0,    lowBoostDb: 18, drive: 0.32 },
-    { id: "underwater", name: "Под водой",           pitchSt: -1.8, lp: 360, lpQ: 4.2, lfoHz: 2.1, lfoDepth: 230, combMs: 22, combFb: 0.45 },
+    { id: "underwater", name: "Под водой",           pitchSt: -1.8, formantSt: -1.5, lp: 360, lpQ: 4.2, lfoHz: 2.1, lfoDepth: 230, combMs: 22, combFb: 0.45 },
     { id: "radio1940",  name: "Радио 1940-х",        pitchSt: 0,    hp: 560, lp: 1850, peakHz: 1180, peakDb: 8.5, drive: 0.42, bits: 6, crushHold: 6, noiseLevel: 0.016 },
-    { id: "cyborg",     name: "Киборг",              pitchSt: -2.5, ringHz: 92, ringWet: 0.88, combMs: 16, combFb: 0.68, drive: 0.32 },
-    { id: "alien",      name: "Пришелец",            pitchSt: 3.8,  tremHz: 16, combMs: 24, combFb: 0.56, ringHz: 46, ringWet: 0.72, reverbSec: 1.2, reverbDecay: 2.8, reverbWet: 0.32 },
-    { id: "ghost",      name: "Призрак / Хоррор",    pitchSt: -3.5, subPitchSt: 3.0, subMix: 0.42, hp: 170, lp: 2200, delayMs: 340, feedback: 0.56, wet: 0.52, tremHz: 6.5, reverbSec: 2.8, reverbDecay: 1.9, reverbWet: 0.65 }
+    { id: "cyborg",     name: "Киборг",              pitchSt: -2.5, formantSt: -2.0, ringHz: 92, ringWet: 0.88, combMs: 16, combFb: 0.68, drive: 0.32 },
+    { id: "alien",      name: "Пришелец",            pitchSt: 3.8,  formantSt: 4.5,  tremHz: 16, combMs: 24, combFb: 0.56, ringHz: 46, ringWet: 0.72, reverbSec: 1.2, reverbDecay: 2.8, reverbWet: 0.32 },
+    { id: "ghost",      name: "Призрак / Хоррор",    pitchSt: -3.5, formantSt: -2.5, subPitchSt: 3.0, subMix: 0.42, hp: 170, lp: 2200, delayMs: 340, feedback: 0.56, wet: 0.52, tremHz: 6.5, reverbSec: 2.8, reverbDecay: 1.9, reverbWet: 0.65 }
   ];
+
+  const BUILTIN_SOUNDPADS = [
+    { id: "airhorn",      icon: "📯", name: "Горн",            builtin: true, durMs: 1100 },
+    { id: "badumtss",     icon: "🥁", name: "Ба-дум-тсс",      builtin: true, durMs: 1150 },
+    { id: "sad_trombone", icon: "🎺", name: "Тромбон",         builtin: true, durMs: 1850 },
+    { id: "bruh",         icon: "🗿", name: "Брух",            builtin: true, durMs: 700 },
+    { id: "coin",         icon: "🪙", name: "Монетка",         builtin: true, durMs: 550 },
+    { id: "applause",     icon: "👏", name: "Аплодисменты",    builtin: true, durMs: 1900 },
+    { id: "alert",        icon: "🚨", name: "Тревога",         builtin: true, durMs: 1200 },
+    { id: "win_error",    icon: "💻", name: "Ошибка Win",      builtin: true, durMs: 650 }
+  ];
+
+  function openSoundpadDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === "undefined") return reject(new Error("IndexedDB unavailable"));
+      const req = indexedDB.open("kimerra_soundpad_v1", 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("clips")) {
+          db.createObjectStore("clips", { keyPath: "id" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB error"));
+    });
+  }
+
+  function playBuiltinSynthPad(ctx, clipId, targetGain, registerSrc) {
+    const now = ctx.currentTime + 0.01;
+    const tone = (freq0, freq1, type, dur, vol = 0.6, delay = 0) => {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = type;
+      const t0 = now + delay;
+      o.frequency.setValueAtTime(freq0, t0);
+      if (freq1 !== freq0) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq1), t0 + dur);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(vol, t0 + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(g);
+      g.connect(targetGain);
+      o.start(t0);
+      o.stop(t0 + dur + 0.02);
+      registerSrc && registerSrc(o);
+    };
+    const noiseBurst = (dur, hpHz, lpHz, vol, delay = 0) => {
+      const len = Math.max(512, Math.floor((ctx.sampleRate || 48000) * dur));
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate || 48000);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = hpHz;
+      const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = lpHz;
+      const g = ctx.createGain();
+      const t0 = now + delay;
+      g.gain.setValueAtTime(vol, t0);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      src.connect(hp); hp.connect(lp); lp.connect(g); g.connect(targetGain);
+      src.start(t0);
+      src.stop(t0 + dur + 0.02);
+      registerSrc && registerSrc(src);
+    };
+
+    if (clipId === "airhorn") {
+      tone(349, 349, "sawtooth", 0.22, 0.38, 0);
+      tone(440, 440, "sawtooth", 0.22, 0.32, 0);
+      tone(349, 345, "sawtooth", 0.65, 0.42, 0.26);
+      tone(440, 434, "sawtooth", 0.65, 0.35, 0.26);
+      return 1000;
+    }
+    if (clipId === "badumtss") {
+      tone(145, 58, "triangle", 0.16, 0.65, 0);
+      tone(180, 70, "triangle", 0.16, 0.55, 0.19);
+      noiseBurst(0.65, 3200, 12000, 0.55, 0.38);
+      return 1100;
+    }
+    if (clipId === "sad_trombone") {
+      tone(293.6, 286, "sawtooth", 0.35, 0.36, 0);
+      tone(277.2, 270, "sawtooth", 0.35, 0.36, 0.38);
+      tone(261.6, 255, "sawtooth", 0.35, 0.36, 0.76);
+      tone(246.9, 200, "sawtooth", 0.62, 0.40, 1.14);
+      return 1820;
+    }
+    if (clipId === "bruh") {
+      tone(155, 82, "sawtooth", 0.58, 0.52, 0);
+      tone(155, 82, "sine", 0.58, 0.42, 0);
+      return 650;
+    }
+    if (clipId === "coin") {
+      tone(987.8, 987.8, "square", 0.09, 0.32, 0);
+      tone(1318.5, 1318.5, "square", 0.38, 0.34, 0.085);
+      return 520;
+    }
+    if (clipId === "applause") {
+      for (let i = 0; i < 18; i++) {
+        noiseBurst(0.11, 700, 6500, 0.32 + Math.random() * 0.22, i * 0.09 + Math.random() * 0.03);
+      }
+      return 1850;
+    }
+    if (clipId === "alert") {
+      tone(760, 1080, "sawtooth", 0.28, 0.34, 0);
+      tone(1080, 760, "sawtooth", 0.28, 0.34, 0.29);
+      tone(760, 1080, "sawtooth", 0.28, 0.34, 0.58);
+      tone(1080, 760, "sawtooth", 0.28, 0.34, 0.87);
+      return 1180;
+    }
+    // win_error
+    tone(440, 440, "sine", 0.12, 0.45, 0);
+    tone(330, 330, "triangle", 0.42, 0.45, 0.04);
+    return 560;
+  }
 
   const PROFILES = ["standard", "voice_isolation", "studio", "always_on"];
 
@@ -214,7 +326,33 @@ class KimerraPitchProcessor extends AudioWorkletProcessor {
 registerProcessor("kimerra-pitch", KimerraPitchProcessor);
 `;
 
-  async function buildPitchNode(ctx, pitchSemitones) {
+  async function buildPitchNode(ctx, pitchSemitones, formantSemitones = 0, formantBaseHz = 0) {
+    if (typeof NS.SignalsmithStretch === "function") {
+      try {
+        const stretch = await NS.SignalsmithStretch(ctx, {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1]
+        });
+        if (typeof stretch.configure === "function") {
+          await stretch.configure({ preset: "cheaper" }).catch(() => {});
+        }
+        await stretch.start();
+        await stretch.schedule({
+          output: ctx.currentTime,
+          active: true,
+          semitones: pitchSemitones,
+          rate: 1.0,
+          formantSemitones: formantSemitones || 0,
+          formantCompensation: Math.abs(formantSemitones || 0) > 0.05,
+          formantBaseHz: formantBaseHz || 0
+        });
+        if (NS.VoiceFx) NS.VoiceFx.engineType = "signalsmith-wasm";
+        return stretch;
+      } catch (err) {
+        console.warn("[Kimerra VoiceFX] Signalsmith WASM fallback:", err);
+      }
+    }
     if (ctx.audioWorklet && typeof AudioWorkletNode === "function" && typeof Blob === "function") {
       try {
         if (!ctx.__kimerraWorkletReady) {
@@ -232,9 +370,11 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
           channelCountMode: "explicit",
           parameterData: { pitch: pitchSemitones }
         });
+        if (NS.VoiceFx) NS.VoiceFx.engineType = "worklet-fallback";
         return aw;
       } catch {}
     }
+    if (NS.VoiceFx) NS.VoiceFx.engineType = "script-fallback";
     return createPitchShifter(ctx, pitchSemitones);
   }
 
@@ -366,8 +506,8 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
     if (eff.pitchSt && Math.abs(eff.pitchSt) > 0.05) {
       if (eff.subPitchSt && Math.abs(eff.subPitchSt) > 0.05) {
         const sumPitch = ctx.createGain();
-        const pMain = await pitchBuilderFn(ctx, eff.pitchSt);
-        const pSub = await pitchBuilderFn(ctx, eff.subPitchSt);
+        const pMain = await pitchBuilderFn(ctx, eff.pitchSt, eff.formantSt || 0, eff.formantBaseHz || 0);
+        const pSub = await pitchBuilderFn(ctx, eff.subPitchSt, (eff.formantSt || 0) * 1.3, eff.formantBaseHz || 0);
         const subGain = ctx.createGain();
         subGain.gain.value = eff.subMix || 0.45;
         tail.connect(pMain);
@@ -378,7 +518,7 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
         fxNodes.push(sumPitch, pMain, pSub, subGain);
         tail = sumPitch;
       } else {
-        const ps = await pitchBuilderFn(ctx, eff.pitchSt);
+        const ps = await pitchBuilderFn(ctx, eff.pitchSt, eff.formantSt || 0, eff.formantBaseHz || 0);
         tail.connect(ps);
         fxNodes.push(ps);
         tail = ps;
@@ -604,6 +744,16 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       this._boostStream = null;
       this._playCtx = null;
       this._micGainValue = 1.0;
+      this._compNode = null;
+      this.engineType = "signalsmith-wasm";
+      this.soundpadPlaying = false;
+      this.activeSoundpadId = null;
+      this.soundpadVolume = Math.max(0, Math.min(200, Number(localStorage.getItem("tc_soundpad_vol") ?? 100)));
+      this._customSoundpads = [];
+      this._soundpadSources = new Set();
+      this._soundpadTimer = null;
+      this._soundpadCallback = null;
+      this._loadCustomSoundpads().catch(() => {});
 
       if (typeof document !== "undefined") {
         const unlockPlayCtx = () => {
@@ -629,7 +779,11 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
     }
 
     needsWebRtcRelay() {
-      return this.effectId !== "none" || this.profile === "voice_isolation" || this.profile === "studio";
+      return this.effectId !== "none" || this.profile === "voice_isolation" || this.profile === "studio" || this.soundpadPlaying;
+    }
+
+    setSoundpadStateCallback(fn) {
+      this._soundpadCallback = typeof fn === "function" ? fn : null;
     }
 
     setSignalSender(fn) {
@@ -791,6 +945,7 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
         try { n.disconnect(); } catch {}
       }
       this.fxNodes = [];
+      this._compNode = null;
       this.monitorGain = null;
       this.destNode = null;
       this.outStream = null;
@@ -805,12 +960,14 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
     }
 
     async _resolveMicConstraint() {
+      const hasCustomFx = (this.effectId && this.effectId !== "none") || this.soundpadPlaying;
       const isStudio = this.profile === "studio";
       const isIso = this.profile === "voice_isolation";
+      const bypassAllBrowser = hasCustomFx || isStudio;
       const baseAudio = {
-        echoCancellation: !isStudio,
-        noiseSuppression: isIso || (this.profile === "standard"),
-        autoGainControl: !isStudio,
+        echoCancellation: !bypassAllBrowser,
+        noiseSuppression: !bypassAllBrowser && isIso,
+        autoGainControl: !bypassAllBrowser,
         channelCount: 1,
         sampleRate: 48000
       };
@@ -877,10 +1034,13 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       let tail = await applyProfileChain(ctx, inGain, this.profile, () => this.vadThreshold, this.fxNodes, this._timers);
       tail = await applyEffectChain(ctx, tail, eff, this.fxNodes, buildPitchNode);
 
-      // Final broadcast safety limiter
+      // Final broadcast safety limiter (replaces Telemost AGC when browser NS/AGC are bypassed)
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -8;
-      comp.ratio.value = 6;
+      comp.threshold.value = -10;
+      comp.knee.value = 12;
+      comp.ratio.value = 8;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.12;
       tail.connect(comp);
 
       const dest = ctx.createMediaStreamDestination();
@@ -892,6 +1052,7 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       mon.connect(ctx.destination);
 
       this.fxNodes.push(comp, dest, mon);
+      this._compNode = comp;
       this.destNode = dest;
       this.monitorGain = mon;
       this.outStream = dest.stream;
@@ -970,6 +1131,7 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
     }
 
     stopAll() {
+      this.stopSoundpad(false);
       this._chatId = null;
       this._roomId = null;
       this._boostRequesters.clear();
@@ -981,6 +1143,170 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
         this._boostStream = null;
       }
       if (!this.selfMonitor) this._teardownGraph();
+    }
+
+    async _loadCustomSoundpads() {
+      try {
+        const db = await openSoundpadDb();
+        const items = await new Promise((resolve) => {
+          const tx = db.transaction("clips", "readonly");
+          const req = tx.objectStore("clips").getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => resolve([]);
+        });
+        db.close();
+        this._customSoundpads = Array.isArray(items) ? items : [];
+      } catch {}
+    }
+
+    getSoundpadClips() {
+      const custom = (this._customSoundpads || []).map((c) => ({
+        id: c.id,
+        icon: "🔊",
+        name: c.name || "Клип",
+        builtin: false,
+        size: c.buffer ? c.buffer.byteLength : 0
+      }));
+      return [...BUILTIN_SOUNDPADS, ...custom];
+    }
+
+    setSoundpadVolume(pct) {
+      this.soundpadVolume = Math.max(0, Math.min(200, Math.round(Number(pct) ?? 100)));
+      localStorage.setItem("tc_soundpad_vol", String(this.soundpadVolume));
+      if (this._spOutGain && this.ctx) {
+        this._spOutGain.gain.setValueAtTime((this.soundpadVolume / 100) * 0.85, this.ctx.currentTime);
+      }
+    }
+
+    async addCustomSoundpadClip(file) {
+      if (!file || typeof file.arrayBuffer !== "function") throw new Error("Выберите аудиофайл");
+      if (file.size > 15 * 1024 * 1024) throw new Error("Максимальный размер звука — 15 МБ");
+      const ab = await file.arrayBuffer();
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        const testCtx = new AC();
+        try {
+          await testCtx.decodeAudioData(ab.slice(0));
+        } finally {
+          try { await testCtx.close(); } catch {}
+        }
+      }
+      const cleanName = String(file.name || "Звук").replace(/\.[^.]+$/, "").trim().slice(0, 28) || "Звук";
+      const rec = { id: "sp-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name: cleanName, buffer: ab };
+      const db = await openSoundpadDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("clips", "readwrite");
+        tx.objectStore("clips").put(rec);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error || new Error("Save error"));
+      });
+      db.close();
+      this._customSoundpads.push(rec);
+      return rec;
+    }
+
+    async removeCustomSoundpadClip(id) {
+      if (!id) return;
+      this._customSoundpads = (this._customSoundpads || []).filter((c) => c.id !== id);
+      try {
+        const db = await openSoundpadDb();
+        await new Promise((resolve) => {
+          const tx = db.transaction("clips", "readwrite");
+          tx.objectStore("clips").delete(id);
+          tx.oncomplete = resolve;
+          tx.onerror = resolve;
+        });
+        db.close();
+      } catch {}
+    }
+
+    stopSoundpad(notify = true) {
+      if (this._soundpadTimer) {
+        clearTimeout(this._soundpadTimer);
+        this._soundpadTimer = null;
+      }
+      for (const s of this._soundpadSources) {
+        try { if (typeof s.stop === "function") s.stop(); } catch {}
+        try { s.disconnect(); } catch {}
+      }
+      this._soundpadSources.clear();
+      try { if (this._spOutGain) this._spOutGain.disconnect(); } catch {}
+      this._spOutGain = null;
+      const wasPlaying = this.soundpadPlaying;
+      this.soundpadPlaying = false;
+      this.activeSoundpadId = null;
+      if (wasPlaying && !this.needsWebRtcRelay() && !this.selfMonitor) {
+        this._teardownGraph();
+        this._closeOutgoingPeers(true);
+      }
+      if (notify && wasPlaying && this._soundpadCallback) {
+        try { this._soundpadCallback(false, null); } catch {}
+      }
+    }
+
+    async playSoundpad(clipId, opts = {}) {
+      this.stopSoundpad(false);
+      this.soundpadPlaying = true;
+      this.activeSoundpadId = clipId;
+      let ctx = this.ctx;
+      let comp = this._compNode;
+      if (!ctx || !comp || ctx.state === "closed") {
+        await this._ensureGraph();
+        ctx = this.ctx;
+        comp = this._compNode;
+      }
+      if (!ctx || ctx.state === "closed") {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) {
+          this.stopSoundpad(true);
+          throw new Error("WebAudio unavailable");
+        }
+        ctx = this._ensurePlayCtx();
+      }
+      if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+
+      const spGain = ctx.createGain();
+      spGain.gain.value = (this.soundpadVolume / 100) * 0.85;
+      if (comp) {
+        spGain.connect(comp);
+      } else {
+        spGain.connect(ctx.destination);
+      }
+      // Always feed local headphones so user hears the pad immediately even if selfMonitor is off
+      if (comp && !this.selfMonitor) {
+        const locMon = ctx.createGain();
+        locMon.gain.value = 1.0;
+        spGain.connect(locMon);
+        locMon.connect(ctx.destination);
+        this._soundpadSources.add(locMon);
+      }
+      this._spOutGain = spGain;
+
+      let durMs = 1200;
+      const reg = (node) => this._soundpadSources.add(node);
+      const custom = (this._customSoundpads || []).find((c) => c.id === clipId);
+      if (custom && custom.buffer) {
+        const decoded = await ctx.decodeAudioData(custom.buffer.slice(0));
+        const src = ctx.createBufferSource();
+        src.buffer = decoded;
+        src.connect(spGain);
+        src.start();
+        reg(src);
+        durMs = Math.max(250, Math.round(decoded.duration * 1000) + 120);
+      } else {
+        durMs = playBuiltinSynthPad(ctx, clipId, spGain, reg);
+      }
+
+      if (opts.inRoom && opts.canTransmit && opts.chatId) {
+        await this.syncRoomState(opts.chatId, opts.roomId, opts.peerGuids || [], true);
+      }
+      if (this._soundpadCallback) {
+        try { this._soundpadCallback(true, clipId); } catch {}
+      }
+      this._soundpadTimer = setTimeout(() => {
+        if (this.activeSoundpadId === clipId) this.stopSoundpad(true);
+      }, durMs);
+      return durMs;
     }
 
     applyUserVolume(guid, volPercent, muted, globalDeafened) {

@@ -11,6 +11,7 @@ const jsParts = [
   "00_kimerra_logo.js",
   "01_icons_sounds.js",
   "02_yandex_api.js",
+  "02b_signalsmith_stretch.js",
   "03_hd_rtc.js",
   "03_voice_fx.js",
   "03_sync.js",

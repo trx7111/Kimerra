@@ -9,7 +9,7 @@
 
 namespace tc {
 
-static constexpr const char* YT_APP_VERSION = "1.0.5";
+static constexpr const char* YT_APP_VERSION = "1.0.6";
 static constexpr const char* YT_GITHUB_REPO = "trx7111/Kimerra";
 #ifdef YT_PORTABLE
 static constexpr bool YT_IS_PORTABLE = true;

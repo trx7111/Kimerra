@@ -4,12 +4,14 @@
   const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
 
   const DEFAULT_PREFS = {
-    streamMode: "hd",      // hd | telemost
+    streamMode: "vdo",     // vdo | hd | telemost
     sourceId: "",          // last chosen monitor/window
-    preset: "fhd60",       // hd60 | fhd60 | qhd60 | native60
+    preset: "qhd60",       // hd60 | fhd60 | qhd60 | native60
     fps: 60,               // 30 | 60
-    bitrate: 14000,        // kbps (4000..35000)
-    codec: "auto",         // auto | H264 | VP9 | AV1
+    bitrate: 15000,        // kbps (4000..35000)
+    codec: "auto",         // auto | H264 | VP9 | AV1 (DXGI)
+    vdoCodec: "h264",      // h264 | vp9 | av1 (VDO.Ninja)
+    meshcast: false,       // VDO.Ninja Meshcast SFU mode for 3+ viewers
     contentHint: "motion", // motion (игры 60 FPS) | detail (текст)
     audio: true,
     audioBitrate: 256,     // 128 | 192 | 256 | 320 kbps
@@ -102,27 +104,49 @@
     return out;
   }
 
-  function compactSdp(sdp, audioKbps = 256, videoKbps = 14000) {
-    // Preserve standard extmaps & msid-semantic so Chromium ontrack/RTP extensions work reliably across peers
+  function compactSdp(sdp, audioKbps = 256, videoKbps = 15000) {
+    // Preserve standard extmaps & msid-semantic; enforce min/start/max bitrate across all video codecs
     const lines = String(sdp || "").split(/\r?\n/).filter(Boolean);
     const out = [];
     let inVideo = false;
     let videoBwInjected = false;
-    const vKbps = Math.max(2500, Math.min(35000, parseInt(videoKbps, 10) || 14000));
-    const startKbps = Math.min(vKbps, 8000);
+    const vKbps = Math.max(2500, Math.min(35000, parseInt(videoKbps, 10) || 15000));
+    const startKbps = Math.min(vKbps, Math.max(8000, Math.round(vKbps * 0.75)));
+    const bwParams = `x-google-min-bitrate=3000;x-google-start-bitrate=${startKbps};x-google-max-bitrate=${vKbps}`;
+    const videoCodecPts = new Set();
+    const seenFmtpPts = new Set();
+
+    const flushMissingVideoFmtps = () => {
+      for (const pt of videoCodecPts) {
+        if (!seenFmtpPts.has(pt)) {
+          out.push(`a=fmtp:${pt} ${bwParams}`);
+        }
+      }
+      videoCodecPts.clear();
+      seenFmtpPts.clear();
+    };
 
     for (let line of lines) {
       if (line.startsWith("m=")) {
+        if (inVideo) flushMissingVideoFmtps();
         inVideo = line.startsWith("m=video ");
         videoBwInjected = false;
       }
       if (inVideo && (line.startsWith("b=AS:") || line.startsWith("b=TIAS:"))) continue;
+      if (inVideo) {
+        const rtpm = /^a=rtpmap:(\d+)\s+(H264|VP8|VP9|AV1)\/90000/i.exec(line);
+        if (rtpm) videoCodecPts.add(rtpm[1]);
+      }
       if (!inVideo && line.startsWith("a=fmtp:111 ")) {
         if (!line.includes("stereo=")) line += ";stereo=1;sprop-stereo=1";
         if (!line.includes("maxaveragebitrate=")) line += `;maxaveragebitrate=${audioKbps * 1000}`;
       }
-      if (inVideo && line.startsWith("a=fmtp:") && !line.includes("apt=") && !line.includes("x-google-max-bitrate")) {
-        line += `;x-google-min-bitrate=2500;x-google-start-bitrate=${startKbps};x-google-max-bitrate=${vKbps}`;
+      if (inVideo && line.startsWith("a=fmtp:") && !line.includes("apt=")) {
+        const fm = /^a=fmtp:(\d+)\s+/.exec(line);
+        if (fm) seenFmtpPts.add(fm[1]);
+        if (!line.includes("x-google-max-bitrate")) {
+          line += `;${bwParams}`;
+        }
       }
       out.push(line);
       if (inVideo && !videoBwInjected && line.startsWith("c=IN ")) {
@@ -131,6 +155,7 @@
         videoBwInjected = true;
       }
     }
+    if (inVideo) flushMissingVideoFmtps();
     return out.join("\r\n") + "\r\n";
   }
 
@@ -413,7 +438,7 @@
       const w = typeof opts.w === "number" ? opts.w : p.w;
       const h = typeof opts.h === "number" ? opts.h : p.h;
       const fps = Number(merged.fps) === 30 ? 30 : 60;
-      const bitrate = Math.max(4000, Math.min(35000, parseInt(merged.bitrate, 10) || 14000));
+      const bitrate = Math.max(4000, Math.min(35000, parseInt(merged.bitrate, 10) || 15000));
       const streamId = "tc" + Math.random().toString(36).slice(2, 9);
 
       if (typeof MediaStreamTrackGenerator !== "function" || typeof VideoDecoder !== "function") {
@@ -441,6 +466,7 @@
       this.curH = 0;
       this.streamInfo = {
         id: streamId,
+        engine: "dxgi",
         label: `${p.label} • ${fps} FPS`,
         w,
         h,
@@ -471,6 +497,101 @@
       this._startStatsLoop();
       this.emit();
       return this.streamInfo;
+    }
+
+    _normalizeVdoOpts(opts = {}) {
+      const p = { ...this.prefs, ...(opts || {}) };
+      const pr = PRESETS[p.preset] || PRESETS.qhd60;
+      const w = typeof opts.w === "number" ? opts.w : pr.w;
+      const h = typeof opts.h === "number" ? opts.h : pr.h;
+      const fps = Number(p.fps) === 30 ? 30 : 60;
+      const vb = Math.max(4000, Math.min(35000, parseInt(p.bitrate, 10) || 15000));
+      let codec = String(p.vdoCodec || p.codec || "h264").toLowerCase();
+      if (codec === "auto") codec = "h264";
+      const hint = p.contentHint === "detail" ? "detail" : "motion";
+      const audio = p.audio !== false;
+      const meshcast = !!p.meshcast;
+      return { pr, w, h, fps, vb, codec, hint, audio, meshcast };
+    }
+
+    buildVdoPushUrl(streamId, opts = {}) {
+      const { w, h, fps, vb, codec, hint, audio, meshcast } = this._normalizeVdoOpts(opts);
+      let url = `https://vdo.ninja/?push=${encodeURIComponent(streamId)}&quality=0`;
+      if (w > 0 && h > 0) url += `&width=${w}&height=${h}`;
+      url += `&framerate=${fps}&vb=${vb}&codec=${encodeURIComponent(codec)}&contenthint=${encodeURIComponent(hint)}`;
+      url += audio ? "&proaudio&stereo=1" : "&noaudio";
+      url += "&autostart&cleanoutput";
+      if (meshcast) url += "&meshcast";
+      return url;
+    }
+
+    buildVdoViewUrl(streamId, opts = {}) {
+      const { vb, codec, audio, meshcast } = this._normalizeVdoOpts(opts);
+      let url = `https://vdo.ninja/?view=${encodeURIComponent(streamId)}&vb=${vb}&codec=${encodeURIComponent(codec)}`;
+      url += audio ? "&stereo=1" : "&noaudio";
+      url += "&cleanoutput&autostart&noheader&scale=100";
+      if (meshcast) url += "&meshcast";
+      return url;
+    }
+
+    async startVdoStream(chatId, myGuid, opts = {}) {
+      await this.stopAll();
+      const { pr, w, h, fps, vb, codec, hint, audio, meshcast } = this._normalizeVdoOpts(opts);
+      this.updatePrefs({ ...(opts || {}), streamMode: "vdo", vdoCodec: codec, bitrate: vb, meshcast });
+      const streamId = "km" + Math.random().toString(36).slice(2, 10);
+      const pushUrl = this.buildVdoPushUrl(streamId, { w, h, fps, bitrate: vb, vdoCodec: codec, contentHint: hint, audio, meshcast });
+      const viewUrl = this.buildVdoViewUrl(streamId, { bitrate: vb, vdoCodec: codec, audio, meshcast });
+
+      this.chatId = chatId;
+      this.streaming = true;
+      this.streamInfo = {
+        id: streamId,
+        engine: "vdo",
+        label: `VDO ${pr.label} • ${fps} FPS`,
+        w,
+        h,
+        fps,
+        bitrate: vb,
+        codec,
+        audio,
+        meshcast,
+        pushUrl,
+        viewUrl
+      };
+      this.stats = {
+        width: w || 0,
+        height: h || 0,
+        fps,
+        mbps: Math.round((vb / 1000) * 10) / 10,
+        rttMs: 0,
+        codec: codec.toUpperCase(),
+        mode: meshcast ? "VDO.Ninja Meshcast SFU" : "VDO.Ninja P2P"
+      };
+      this._startStatsLoop();
+      this.emit();
+      return this.streamInfo;
+    }
+
+    async watchVdoStream(chatId, streamerGuid, hdInfo, userVol = 1.0, userMuted = false) {
+      await this.stopViewing();
+      this.chatId = chatId;
+      this.viewing = true;
+      const viewUrl = (hdInfo && hdInfo.viewUrl) || this.buildVdoViewUrl(hdInfo.id, hdInfo || {});
+      this.viewingInfo = { streamerGuid, ...(hdInfo || {}), engine: "vdo", viewUrl };
+      this.viewerMasterVol = Math.max(0, Math.min(2.0, Number(this.prefs.streamVolume ?? 100) / 100));
+      this.viewerUserVol = Math.max(0, Math.min(2.0, Number(userVol) ?? 1));
+      this.viewerMuted = !!userMuted;
+      this.stats = {
+        width: (hdInfo && hdInfo.w) || 0,
+        height: (hdInfo && hdInfo.h) || 0,
+        fps: (hdInfo && hdInfo.fps) || 60,
+        mbps: hdInfo && hdInfo.bitrate ? Math.round((hdInfo.bitrate / 1000) * 10) / 10 : 15,
+        rttMs: 0,
+        codec: String((hdInfo && hdInfo.codec) || "H264").toUpperCase(),
+        mode: (hdInfo && hdInfo.meshcast) ? "VDO.Ninja Meshcast SFU" : "VDO.Ninja P2P"
+      };
+      this._startStatsLoop();
+      this.emit();
     }
 
     async joinRemoteStream(chatId, myGuid, streamerGuid, hdInfo, userVol = 1.0, userMuted = false) {
@@ -598,7 +719,7 @@
       }
       this._teardownAudioGain();
       this._stopStatsLoopIfIdle();
-      if (had && info && chId && NS.Api.getMyGuid()) {
+      if (had && info && info.engine !== "vdo" && chId && NS.Api.getMyGuid()) {
         this._sendSignal(chId, NS.Api.getMyGuid(), info.streamerGuid, { id: info.id, t: "bye" }).catch(() => {});
       }
       if (had) this.emit();
@@ -606,13 +727,16 @@
 
     async stopAll() {
       const wasStreaming = this.streaming;
+      const wasVdo = !!(this.streamInfo && this.streamInfo.engine === "vdo");
       this.streaming = false;
       this.streamInfo = null;
       if (this._binWs) {
         try { this._binWs.close(); } catch {}
         this._binWs = null;
       }
-      await NS.Api.nativeHdStreamStop().catch(() => {});
+      if (!wasVdo) {
+        await NS.Api.nativeHdStreamStop().catch(() => {});
+      }
 
       for (const pc of this.viewerPeers.values()) {
         try { pc.close(); } catch {}
@@ -747,7 +871,7 @@
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       await this._waitIceGather(pc, 800);
-      const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 14000);
+      const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 15000);
       await NS.Api.nativeHdKeyframe();
       await this._sendSignal(chatId, myGuid, viewerGuid, {
         id: this.streamInfo.id,
@@ -774,7 +898,7 @@
     }
 
     async _tuneSenders(pc) {
-      const bps = (Number(this.prefs.bitrate) || 14000) * 1000;
+      const bps = (Number(this.prefs.bitrate) || 15000) * 1000;
       const fps = Number(this.prefs.fps) === 30 ? 30 : 60;
       for (const sender of pc.getSenders()) {
         if (!sender.track) continue;
@@ -887,6 +1011,15 @@
 
     _applyGain() {
       const eff = this.viewerMuted ? 0 : Math.max(0, Math.min(2.5, this.viewerMasterVol * this.viewerUserVol));
+      if (this.viewing && this.viewingInfo && this.viewingInfo.engine === "vdo") {
+        const frame = document.getElementById("tc-vdo-frame");
+        if (frame && frame.contentWindow) {
+          try {
+            frame.contentWindow.postMessage({ volume: Math.min(1.0, eff), mute: eff === 0 }, "https://vdo.ninja");
+          } catch {}
+        }
+        return;
+      }
       const ctxRunning = !!(this.audioGain && this.audioCtx && this.audioCtx.state === "running");
       if (this.audioGain && this.audioCtx) {
         this.audioGain.gain.setValueAtTime(eff, this.audioCtx.currentTime);
@@ -932,7 +1065,9 @@
           return;
         }
         const now = Date.now();
-        if (this.viewing && this.viewingPeer) {
+        if (this.viewing && this.viewingInfo && this.viewingInfo.engine === "vdo") {
+          return;
+        } else if (this.viewing && this.viewingPeer) {
           try {
             const rep = await this.viewingPeer.getStats();
             let width = 0, height = 0, fps = 0, bytes = 0, rttMs = 0, codec = "";
@@ -959,6 +1094,8 @@
             this.stats = { width, height, fps, mbps, rttMs, codec: codec || "P2P", mode: "P2P LIVE" };
             this.emit();
           } catch {}
+        } else if (this.streaming && this.streamInfo && this.streamInfo.engine === "vdo") {
+          return;
         } else if (this.streaming) {
           const st = await NS.Api.nativeHdStreamStatus();
           if (st && st.ok) {
@@ -966,9 +1103,9 @@
               width: st.width || (this.streamInfo && this.streamInfo.w) || 0,
               height: st.height || (this.streamInfo && this.streamInfo.h) || 0,
               fps: st.fps || (this.streamInfo && this.streamInfo.fps) || 60,
-              mbps: Math.round(((this.prefs.bitrate || 14000) / 1000) * 10) / 10,
+              mbps: Math.round(((this.prefs.bitrate || 15000) / 1000) * 10) / 10,
               rttMs: 0,
-              codec: "H264",
+              codec: "H264 CBR",
               mode: `${st.captureMode || "DXGI"} • ${this.viewerPeers.size} зрит.`
             };
             this.emit();
@@ -984,7 +1121,7 @@
       }
     }
 
-    compactSdp(sdp, audioKbps = 256, videoKbps = 14000) {
+    compactSdp(sdp, audioKbps = 256, videoKbps = 15000) {
       return compactSdp(sdp, audioKbps, videoKbps);
     }
   }

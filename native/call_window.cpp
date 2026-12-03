@@ -427,6 +427,8 @@ void CallWindowManager::refreshWindows() {
             restoreCallWindow();
         }
         measuredCropBottom_.store(0);
+        measuredCropRight_.store(0);
+        measuredBlackRight_.store(0);
         measuredMinCallW_.store(0);
         lastAutoMeasureTick_ = 0;
         callHwnd_.store(foundCall);
@@ -646,17 +648,85 @@ void CallWindowManager::syncDockGeometry() {
         justDocked = true;
     }
 
+    int targetX = cfg.x;
+    int targetY = cfg.y;
+    int targetW = cfg.w;
+    int targetHVis = cfg.h;
+
+    if (cfg.vw > 100.0 && cfg.vh > 100.0 && cfg.cssW > 10.0 && cfg.cssH > 10.0) {
+        RECT mhCli{};
+        GetClientRect(mh, &mhCli);
+        struct WebFindCtx {
+            HWND mh;
+            HWND ch;
+            LONG bestArea;
+            RECT bestRect;
+            bool found;
+        } wctx{mh, ch, 0, mhCli, false};
+        EnumChildWindows(mh, [](HWND child, LPARAM lp) -> BOOL {
+            auto* p = reinterpret_cast<WebFindCtx*>(lp);
+            if (child == p->ch || !IsWindowVisible(child)) return TRUE;
+            RECT r{};
+            if (!GetWindowRect(child, &r)) return TRUE;
+            LONG area = (r.right - r.left) * (r.bottom - r.top);
+            if (area > p->bestArea) {
+                POINT tl{r.left, r.top};
+                POINT br{r.right, r.bottom};
+                ScreenToClient(p->mh, &tl);
+                ScreenToClient(p->mh, &br);
+                p->bestArea = area;
+                p->bestRect = {tl.x, tl.y, br.x, br.y};
+                p->found = true;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&wctx));
+
+        int mhW = (std::max)(1L, mhCli.right - mhCli.left);
+        int mhH = (std::max)(1L, mhCli.bottom - mhCli.top);
+        RECT webRc = mhCli;
+        if (wctx.found &&
+            (wctx.bestRect.right - wctx.bestRect.left) >= (mhW * 7) / 10 &&
+            (wctx.bestRect.bottom - wctx.bestRect.top) >= (mhH * 7) / 10) {
+            webRc = wctx.bestRect;
+        }
+        double webW = static_cast<double>((std::max)(1L, webRc.right - webRc.left));
+        double webH = static_cast<double>((std::max)(1L, webRc.bottom - webRc.top));
+        double scaleX = webW / cfg.vw;
+        double scaleY = webH / cfg.vh;
+        targetX = webRc.left + static_cast<int>(std::floor(cfg.cssX * scaleX));
+        targetY = webRc.top + static_cast<int>(std::floor(cfg.cssY * scaleY));
+        int mappedRight = webRc.left + static_cast<int>(std::ceil((cfg.cssX + cfg.cssW) * scaleX));
+        int mappedBottom = webRc.top + static_cast<int>(std::ceil((cfg.cssY + cfg.cssH) * scaleY));
+        targetW = (std::max)(120, mappedRight - targetX);
+        targetHVis = (std::max)(120, mappedBottom - targetY);
+    }
+
+    int ncL = 0, ncT = 0, ncR = 0, ncB = 0;
+    {
+        RECT chWin{}, chCli{};
+        if (GetWindowRect(ch, &chWin) && GetClientRect(ch, &chCli)) {
+            POINT cliTL{0, 0};
+            ClientToScreen(ch, &cliTL);
+            ncL = (std::max)(0L, cliTL.x - chWin.left);
+            ncT = (std::max)(0L, cliTL.y - chWin.top);
+            ncR = (std::max)(0L, (chWin.right - cliTL.x) - (chCli.right - chCli.left));
+            ncB = (std::max)(0L, (chWin.bottom - cliTL.y) - (chCli.bottom - chCli.top));
+        }
+    }
+
     int effectiveCrop = (std::max)(cfg.cropBottom, measuredCropBottom_.load());
-    int targetH = cfg.h + (std::max)(0, effectiveCrop);
+    int cropRight = (std::max)(measuredCropRight_.load(), measuredBlackRight_.load());
+    int targetWinH = targetHVis + ncT + ncB + (std::max)(0, effectiveCrop);
     (void)cfg.dpr;
     int minSafeW = measuredMinCallW_.load();
-    int desiredW = (std::max)(cfg.w, minSafeW);
-    int shiftX = (desiredW > cfg.w) ? (desiredW - cfg.w) / 2 : 0;
-    int desiredX = cfg.x - shiftX;
-    int desiredY = cfg.y;
+    int desiredWinW = (std::max)(targetW + ncL + ncR + cropRight, minSafeW);
+    int shiftX = (desiredWinW > (targetW + ncL + ncR)) ? (desiredWinW - (targetW + ncL + ncR) - cropRight) / 2 : 0;
+    if (shiftX < 0) shiftX = 0;
+    int desiredX = targetX - ncL - shiftX;
+    int desiredY = targetY - ncT;
 
     if (justDocked) {
-        SetWindowPos(ch, HWND_TOP, desiredX, desiredY, desiredW, targetH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SetWindowPos(ch, HWND_TOP, desiredX, desiredY, desiredWinW, targetWinH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
     RECT actual{};
@@ -667,12 +737,12 @@ void CallWindowManager::syncDockGeometry() {
     int actualW = actual.right - actual.left;
     int actualH = actual.bottom - actual.top;
 
-    if (curClient.x != desiredX || curClient.y != desiredY || actualW != desiredW || actualH != targetH) {
-        SetWindowPos(ch, nullptr, desiredX, desiredY, desiredW, targetH, SWP_NOACTIVATE | SWP_NOZORDER);
+    if (curClient.x != desiredX || curClient.y != desiredY || actualW != desiredWinW || actualH != targetWinH) {
+        SetWindowPos(ch, nullptr, desiredX, desiredY, desiredWinW, targetWinH, SWP_NOACTIVATE | SWP_NOZORDER);
         GetWindowRect(ch, &actual);
         actualW = actual.right - actual.left;
         actualH = actual.bottom - actual.top;
-        if (!justDocked && actualW > desiredW + 4) {
+        if (!justDocked && actualW > desiredWinW + 4) {
             int clampedMin = (std::min)(1400, actualW);
             if (clampedMin > measuredMinCallW_.load()) {
                 measuredMinCallW_.store(clampedMin);
@@ -681,21 +751,27 @@ void CallWindowManager::syncDockGeometry() {
     }
 
     // Recompute horizontal centering using realized window width (handles Qt WM_GETMINMAXINFO minimums cleanly)
-    shiftX = (actualW > cfg.w) ? (actualW - cfg.w) / 2 : 0;
-    int finalX = cfg.x - shiftX;
+    shiftX = (actualW > (targetW + ncL + ncR + cropRight)) ? (actualW - (targetW + ncL + ncR) - cropRight) / 2 : 0;
+    if (shiftX < 0) shiftX = 0;
+    int finalX = targetX - ncL - shiftX;
     POINT realizedClient{actual.left, actual.top};
     ScreenToClient(mh, &realizedClient);
     if (realizedClient.x != finalX || realizedClient.y != desiredY) {
         SetWindowPos(ch, nullptr, finalX, desiredY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
     }
 
-    int visibleW = (std::min)(cfg.w, actualW);
-    int rgnH = (std::min)(cfg.h, (std::max)(80, actualH - effectiveCrop));
-    if (!rgnApplied_ || shiftX != lastRgnX_ || visibleW != lastRgnW_ || rgnH != lastRgnH_) {
-        HRGN rgn = CreateRectRgn(shiftX, 0, shiftX + visibleW, rgnH);
+    int rgnLeft = shiftX + ncL;
+    int rgnTop = ncT;
+    int visibleW = (std::min)(targetW, (std::max)(120, actualW - rgnLeft - ncR - cropRight));
+    if (visibleW < targetW && (actualW - rgnLeft) >= targetW) {
+        visibleW = targetW;
+    }
+    int rgnH = (std::min)(targetHVis, (std::max)(80, actualH - ncT - ncB - effectiveCrop));
+    if (!rgnApplied_ || rgnLeft != lastRgnX_ || visibleW != lastRgnW_ || rgnH != lastRgnH_) {
+        HRGN rgn = CreateRectRgn(rgnLeft, rgnTop, rgnLeft + visibleW, rgnTop + rgnH);
         if (rgn && SetWindowRgn(ch, rgn, TRUE) != 0) {
             rgnApplied_ = true;
-            lastRgnX_ = shiftX;
+            lastRgnX_ = rgnLeft;
             lastRgnW_ = visibleW;
             lastRgnH_ = rgnH;
         } else if (rgn) {
@@ -894,10 +970,14 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
                 el->get_CurrentControlType(&ctype);
                 if (ctype == UIA_ScrollBarControlTypeId) {
                     RECT sb{};
-                    if (SUCCEEDED(el->get_CurrentBoundingRectangle(&sb)) &&
-                        (sb.right - sb.left) >= 80 && (sb.bottom - sb.top) > 0 &&
-                        (sb.right - sb.left) > (sb.bottom - sb.top) * 2) {
-                        hasHorizScroll = true;
+                    if (SUCCEEDED(el->get_CurrentBoundingRectangle(&sb))) {
+                        int sbW = sb.right - sb.left;
+                        int sbH = sb.bottom - sb.top;
+                        if (sbW >= 80 && sbH > 0 && sbW > sbH * 2) {
+                            hasHorizScroll = true;
+                        } else if (sbH >= 80 && sbW > 0 && sbW <= 28 && sbH > sbW * 2 && sb.right >= winRc.right - 28) {
+                            measuredCropRight_.store((std::max)(measuredCropRight_.load(), (std::min)(28, static_cast<int>(winRc.right - sb.left))));
+                        }
                     }
                 }
 
@@ -1007,6 +1087,41 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
         int nextMin = (std::min)(1400, curW + 120);
         int prevMin = measuredMinCallW_.load();
         if (nextMin > prevMin) measuredMinCallW_.store(nextMin);
+    }
+    // Sample rightmost 28px of client area across 3 rows for pure-black right-edge gutter
+    RECT cliRc{};
+    if (GetClientRect(ch, &cliRc) && (cliRc.right - cliRc.left) > 80 && (cliRc.bottom - cliRc.top) > 80) {
+        HDC hdc = GetDC(ch);
+        if (hdc) {
+            int cw = cliRc.right - cliRc.left;
+            int chH = cliRc.bottom - cliRc.top;
+            int rows[3] = { chH / 4, chH / 2, (chH * 3) / 4 };
+            int detectedGutter = 0;
+            bool interiorDarkNotBlack = false;
+            for (int rIdx = 0; rIdx < 3; ++rIdx) {
+                COLORREF cIn = GetPixel(hdc, cw - 36, rows[rIdx]);
+                if (cIn != CLR_INVALID && (GetRValue(cIn) > 8 || GetGValue(cIn) > 8 || GetBValue(cIn) > 8)) {
+                    interiorDarkNotBlack = true;
+                    break;
+                }
+            }
+            if (interiorDarkNotBlack) {
+                int minBlackRun = 28;
+                for (int rIdx = 0; rIdx < 3; ++rIdx) {
+                    int run = 0;
+                    for (int dx = 1; dx <= 28; ++dx) {
+                        COLORREF c = GetPixel(hdc, cw - dx, rows[rIdx]);
+                        if (c == CLR_INVALID) break;
+                        if (GetRValue(c) <= 4 && GetGValue(c) <= 4 && GetBValue(c) <= 4) ++run;
+                        else break;
+                    }
+                    if (run < minBlackRun) minBlackRun = run;
+                }
+                if (minBlackRun >= 2 && minBlackRun <= 28) detectedGutter = minBlackRun;
+            }
+            ReleaseDC(ch, hdc);
+            if (detectedGutter > 0) measuredBlackRight_.store(detectedGutter);
+        }
     }
     isScreenSharing_.store(sharing);
     micToggleOn_.store(micT);

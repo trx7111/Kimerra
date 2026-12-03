@@ -371,7 +371,7 @@
       return (st && st.users && st.users[guid]) || this.extraUsers.get(guid) || null;
     }
 
-    getAvatarUrl(userOrChat) {
+    getAvatarUrl(userOrChat, size = "small") {
       if (!userOrChat || !userOrChat.avatar_id) return null;
       const id = String(userOrChat.avatar_id);
       if (id.startsWith("http")) return id;
@@ -381,7 +381,7 @@
         try {
           const resolved = this.avatarResolver(this.appConfig, id, {
             isPublic: !!userOrChat.public,
-            size: "small"
+            size
           });
           if (resolved) return resolved;
         } catch {}
@@ -395,9 +395,9 @@
       if (mssngr) return `https://avatars.mds.yandex.net/get-messenger/${mssngr[1]}/islands-150`;
 
       if (id.startsWith("chat_avatar/") || id.startsWith("user_avatar/dialogs/")) {
-        return `https://files.messenger.yandex.net/${id}?size=small`;
+        return `https://files.messenger.yandex.net/${id}?size=${size}`;
       }
-      return `https://files.messenger.yandex.net/${id}?size=small`;
+      return `https://files.messenger.yandex.net/${id}?size=${size}`;
     }
 
     onPresenceChange(fn) {
@@ -1055,13 +1055,76 @@
         throw new Error("uploadChatAvatar unavailable");
       }
       const res = await this.apiClient.uploadChatAvatar(chatId, blob);
+      let refreshed = null;
       if (typeof this.apiClient.getGroupChatInfo === "function") {
         try {
           const info = await this.apiClient.getGroupChatInfo({ chatId });
-          if (info && info.chat_id) this.extraChats.set(chatId, info);
+          if (info && info.chat_id) {
+            this.extraChats.set(chatId, info);
+            refreshed = info;
+          }
         } catch {}
       }
+      const st = this.getState();
+      const storeChat = st && st.chats && st.chats[chatId];
+      const nextAvId = (refreshed && refreshed.avatar_id) || (res && (res.avatar_id || (res.chat && res.chat.avatar_id))) || null;
+      if (storeChat && nextAvId) {
+        try { storeChat.avatar_id = nextAvId; } catch {}
+        if (!refreshed) {
+          this.extraChats.set(chatId, { ...storeChat, avatar_id: nextAvId, version: (storeChat.version || 1) + 1 });
+        }
+      }
       return res;
+    }
+
+    async removeChatAvatar(chatId) {
+      if (!this.apiClient || !chatId) return;
+      let removed = false;
+      if (typeof this.apiClient.removeChatAvatar === "function") {
+        try { await this.apiClient.removeChatAvatar(chatId); removed = true; } catch {}
+      }
+      if (!removed && typeof this.apiClient.deleteChatAvatar === "function") {
+        try { await this.apiClient.deleteChatAvatar(chatId); removed = true; } catch {}
+      }
+      if (!removed) {
+        try { await this.setChatInfo(chatId, undefined, undefined, { avatar_id: null }); } catch {}
+      }
+      const st = this.getState();
+      const storeChat = st && st.chats && st.chats[chatId];
+      if (storeChat) {
+        try { delete storeChat.avatar_id; } catch {}
+      }
+      if (typeof this.apiClient.getGroupChatInfo === "function") {
+        try {
+          const info = await this.apiClient.getGroupChatInfo({ chatId });
+          if (info && info.chat_id) {
+            this.extraChats.set(chatId, info);
+            return;
+          }
+        } catch {}
+      }
+      if (storeChat) {
+        this.extraChats.set(chatId, { ...storeChat, avatar_id: null, version: (storeChat.version || 1) + 1 });
+      }
+    }
+
+    async deleteSilentMessage(chatId, msgInfo) {
+      if (!this.msgClient || !chatId || !msgInfo || !msgInfo.timestamp) return;
+      try {
+        if (typeof this.msgClient.deleteMessage === "function") {
+          await this.msgClient.deleteMessage({
+            chatId,
+            messageId: msgInfo.messageId,
+            timestamp: msgInfo.timestamp
+          }).catch(async () => {
+            await this.msgClient.deleteMessage(chatId, msgInfo.timestamp);
+          });
+          return;
+        }
+        if (typeof this.msgClient.deleteMessages === "function") {
+          await this.msgClient.deleteMessages(chatId, [msgInfo.timestamp]);
+        }
+      } catch {}
     }
 
     async addMemberToChat(chatId, userGuid) {
@@ -1342,6 +1405,8 @@
     nativeTelemostUpdateProgress() { return this.nativeCall("/api/telemost/update-progress", "GET", null, 3000); }
     nativeGetSystemPrefs() { return this.nativeCall("/api/system/prefs", "GET"); }
     nativeSetSystemPrefs(prefs) { return this.nativeCall("/api/system/prefs", "POST", prefs || {}); }
+    nativeOpenEmojiPicker() { return this.nativeCall("/api/ui/open-emoji-picker", "POST", {}); }
+    nativeOpenExternalUrl(url) { return this.nativeCall("/api/open-url", "POST", { url }); }
     nativeRestart() { return this.nativeCall("/api/app/restart", "POST", {}); }
     nativeQuit() { return this.nativeCall("/api/app/quit", "POST", {}); }
   }

@@ -528,6 +528,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             cfg.y = tc::extractJsonInt(body, "y", 0);
             cfg.w = tc::extractJsonInt(body, "w", 0);
             cfg.h = tc::extractJsonInt(body, "h", 0);
+            cfg.cssX = tc::extractJsonDouble(body, "cssX", 0.0);
+            cfg.cssY = tc::extractJsonDouble(body, "cssY", 0.0);
+            cfg.cssW = tc::extractJsonDouble(body, "cssW", 0.0);
+            cfg.cssH = tc::extractJsonDouble(body, "cssH", 0.0);
+            cfg.vw = tc::extractJsonDouble(body, "vw", 0.0);
+            cfg.vh = tc::extractJsonDouble(body, "vh", 0.0);
             cfg.cropBottom = tc::extractJsonInt(body, "cropBottom", 0);
             cfg.dpr = tc::extractJsonDouble(body, "dpr", 1.0);
             if (cfg.dpr < 0.75 || cfg.dpr > 4.0) cfg.dpr = 1.0;
@@ -619,6 +625,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (path == "/api/clipboard/get") {
             return std::string("{\"ok\":true,\"text\":") + tc::jsonEscape(readClipboardUtf8()) + "}";
+        }
+        if (path == "/api/ui/open-emoji-picker") {
+            HWND mh = callMgr.getMainHwnd();
+            if (mh && IsWindow(mh)) {
+                SetForegroundWindow(mh);
+            }
+            INPUT inputs[4]{};
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].ki.wVk = VK_LWIN;
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].ki.wVk = VK_OEM_PERIOD;
+            inputs[2].type = INPUT_KEYBOARD;
+            inputs[2].ki.wVk = VK_OEM_PERIOD;
+            inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[3].type = INPUT_KEYBOARD;
+            inputs[3].ki.wVk = VK_LWIN;
+            inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            UINT sent = SendInput(4, inputs, sizeof(INPUT));
+            return std::string("{\"ok\":") + (sent == 4 ? "true" : "false") + "}";
+        }
+        if (path == "/api/open-url") {
+            std::string url = tc::extractJsonString(body, "url");
+            if (url.rfind("https://vdo.ninja/", 0) != 0) {
+                return R"({"ok":false,"error":"blocked_url"})";
+            }
+            std::wstring wurl = tc::utf8ToWide(url);
+            HINSTANCE hi = ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            bool ok = reinterpret_cast<INT_PTR>(hi) > 32;
+            return std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
         }
         if (path == "/api/updater/check") {
             return updater.checkLatestJson();

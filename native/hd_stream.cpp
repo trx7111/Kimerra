@@ -765,7 +765,7 @@ public:
 
             VARIANT vRc{};
             vRc.vt = VT_UI4;
-            vRc.ulVal = eAVEncCommonRateControlMode_UnconstrainedVBR;
+            vRc.ulVal = eAVEncCommonRateControlMode_CBR;
             api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &vRc);
 
             VARIANT vBr{};
@@ -775,8 +775,13 @@ public:
 
             VARIANT vMaxBr{};
             vMaxBr.vt = VT_UI4;
-            vMaxBr.ulVal = static_cast<ULONG>(std::clamp(static_cast<int>(bitrateBps * 1.35), 2500000, 50000000));
+            vMaxBr.ulVal = static_cast<ULONG>(std::clamp(static_cast<int>(bitrateBps * 1.25), 2500000, 50000000));
             api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &vMaxBr);
+
+            VARIANT vQual{};
+            vQual.vt = VT_UI4;
+            vQual.ulVal = 85;
+            api->SetValue(&CODECAPI_AVEncCommonQuality, &vQual);
 
             VARIANT vBFrames{};
             vBFrames.vt = VT_UI4;
@@ -785,12 +790,12 @@ public:
 
             VARIANT vQvS{};
             vQvS.vt = VT_UI4;
-            vQvS.ulVal = 55;
+            vQvS.ulVal = 80;
             api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &vQvS);
 
             VARIANT vGop{};
             vGop.vt = VT_UI4;
-            vGop.ulVal = static_cast<ULONG>(std::max(60, fps * 4));
+            vGop.ulVal = static_cast<ULONG>((std::max)(30, fps * 2));
             api->SetValue(&CODECAPI_AVEncMPVGOPSize, &vGop);
             codecApi_ = api;
         }

@@ -17,6 +17,12 @@ struct DockConfig {
     int y = 0;
     int w = 0;
     int h = 0;
+    double cssX = 0;
+    double cssY = 0;
+    double cssW = 0;
+    double cssH = 0;
+    double vw = 0;
+    double vh = 0;
     int cropBottom = 0;
     double dpr = 1.0;
 };
@@ -96,6 +102,8 @@ private:
     std::atomic<int> camToggleOn_{-1};
     std::atomic<int> participantsBadge_{0};
     std::atomic<int> measuredCropBottom_{0};
+    std::atomic<int> measuredCropRight_{0};
+    std::atomic<int> measuredBlackRight_{0};
     std::atomic<int> measuredMinCallW_{0};
     DWORD lastAutoMeasureTick_ = 0;
     bool mainResized_ = false;
