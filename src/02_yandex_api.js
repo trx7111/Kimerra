@@ -152,7 +152,10 @@
     }
 
     installNotificationBlocker() {
-      if (typeof document !== "undefined" && !document.getElementById("tc-early-hide-update")) {
+      const injectEarlyStyle = () => {
+        if (typeof document === "undefined" || document.getElementById("tc-early-hide-update")) return;
+        const parent = document.head || document.documentElement;
+        if (!parent) return;
         const st = document.createElement("style");
         st.id = "tc-early-hide-update";
         st.textContent =
@@ -161,38 +164,47 @@
           "body.tc-block-ym-notif [data-test-tag=\"panel_notifications_disabled\"]," +
           "body.tc-block-ym-notif [name=\"panel_notifications_disabled\"]," +
           "body.tc-block-ym-notif [data-tc-hidden-upd=\"1\"]{display:none!important;height:0!important;min-height:0!important;overflow:hidden!important;}";
-        (document.head || document.documentElement).appendChild(st);
+        parent.appendChild(st);
+      };
+      if (typeof document !== "undefined") {
+        if (document.head || document.documentElement) injectEarlyStyle();
+        else document.addEventListener("DOMContentLoaded", injectEarlyStyle, { once: true });
       }
 
+      const startUpdObserver = () => {
+        if (this._updObserver || typeof MutationObserver === "undefined") return;
+        const rootTarget = document.body || document.documentElement;
+        if (!rootTarget) return;
+        let timer = null;
+        this._updObserver = new MutationObserver(() => {
+          if (!this.blockYandexNotifications || timer) return;
+          timer = setTimeout(() => {
+            timer = null;
+            if (document.body) document.body.classList.toggle("tc-block-ym-notif", !!this.blockYandexNotifications);
+            this.syncYandexUpdateBannerVisibility();
+          }, 60);
+        });
+        this._updObserver.observe(rootTarget, { childList: true, subtree: true });
+      };
+
       const applyCls = () => {
+        injectEarlyStyle();
         if (document.body) document.body.classList.toggle("tc-block-ym-notif", !!this.blockYandexNotifications);
         this.syncYandexUpdateBannerVisibility();
+        startUpdObserver();
       };
       if (document.body) applyCls();
       else document.addEventListener("DOMContentLoaded", applyCls, { once: true });
 
-      if (!this._updObserver && typeof MutationObserver !== "undefined") {
-        let timer = null;
-        const rootTarget = document.body || document.documentElement;
-        if (rootTarget) {
-          this._updObserver = new MutationObserver(() => {
-            if (!this.blockYandexNotifications || timer) return;
-            timer = setTimeout(() => {
-              timer = null;
-              if (document.body) document.body.classList.toggle("tc-block-ym-notif", !!this.blockYandexNotifications);
-              this.syncYandexUpdateBannerVisibility();
-            }, 60);
-          });
-          this._updObserver.observe(rootTarget, { childList: true, subtree: true });
-        }
-        setInterval(() => {
+      if (!this._updPollTimer) {
+        this._updPollTimer = setInterval(() => {
           if (this.blockYandexNotifications) {
             if (document.body && !document.body.classList.contains("tc-block-ym-notif")) {
               document.body.classList.add("tc-block-ym-notif");
             }
             this.syncYandexUpdateBannerVisibility();
           }
-        }, 1500);
+        }, 2500);
       }
 
       if (this._notifInstalled || typeof window.Notification !== "function") return;

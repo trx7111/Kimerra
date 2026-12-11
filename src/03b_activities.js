@@ -271,8 +271,8 @@
     };
   }
 
-  // HLS: uses native HLS if available, otherwise loads hls.js (several CDNs, CSP is bypassed by
-  // the native host). Returns a destroy function.
+  // HLS: uses native HLS if available, otherwise loads hls.js (preferring our local MediaProxy /hls.js
+  // endpoint backed by WinHTTP system proxy, with CDN fallbacks). Returns a destroy function.
   function attachHls(mediaEl, src, onFatal) {
     if (mediaEl.canPlayType("application/vnd.apple.mpegurl")) {
       mediaEl.src = src;
@@ -283,29 +283,32 @@
     const start = () => {
       if (dead) return true;
       if (window.Hls && window.Hls.isSupported()) {
-        inst = new window.Hls({ enableWorker: true, lowLatencyMode: true, maxBufferLength: 30 });
+        inst = new window.Hls({ enableWorker: false, lowLatencyMode: true, maxBufferLength: 24 });
         inst.loadSource(src);
         inst.attachMedia(mediaEl);
         inst.on(window.Hls.Events.MANIFEST_PARSED, () => { mediaEl.play().catch(() => {}); });
         inst.on(window.Hls.Events.ERROR, (_, data) => {
           if (!data || !data.fatal) return;
           if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) { try { inst.recoverMediaError(); return; } catch (_) {} }
-          if (onFatal) onFatal();
+          if (onFatal) onFatal(data);
         });
         return true;
       }
       return false;
     };
     if (!start()) {
-      const cdns = [
+      const proxyPort = window.__TC_NATIVE__ && window.__TC_NATIVE__.mediaProxyPort;
+      const cdns = [];
+      if (proxyPort > 0) cdns.push(`http://127.0.0.1:${proxyPort}/hls.js`);
+      cdns.push(
         "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js",
         "https://unpkg.com/hls.js@1/dist/hls.min.js",
         "https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"
-      ];
+      );
       const tryCdn = (i) => {
         if (dead) return;
         if (window.Hls) { start(); return; }
-        if (i >= cdns.length) { mediaEl.src = src; return; }
+        if (i >= cdns.length) { if (onFatal) onFatal({ details: "hls_script_failed" }); return; }
         const sc = document.createElement("script");
         sc.src = cdns[i];
         sc.onload = () => { if (!start()) tryCdn(i + 1); };
@@ -348,6 +351,7 @@
       this._djStallTimer = null;
       this._djCurKey = "";
       this._djActiveChatId = null;
+      this._djStatus = { state: "idle", provider: "", error: "" };
       this._djLocalFiles = new Map();
       this._djOutPeers = new Map();
       this._djInPeer = null;
@@ -451,8 +455,9 @@
       if (this._djBlobCancel) { try { this._djBlobCancel(); } catch {} this._djBlobCancel = null; }
       this._djCurKey = "";
       this._djActiveChatId = null;
+      this._djStatus = { state: "idle", provider: "", error: "" };
       if (this._djAudio) {
-        try { this._djAudio.pause(); this._djAudio.src = ""; } catch {}
+        try { this._djAudio.pause(); this._djAudio.src = ""; this._djAudio.remove(); } catch {}
         this._djAudio = null;
       }
       if (this._djOutPeers) {
@@ -1435,6 +1440,8 @@
 
       const calcPos = () => Math.max(0, (c.baseTimeSec || 0) + (c.playing && c.updatedAtMs ? ((Date.now() - c.updatedAtMs) / 1000) * (c.rate || 1) : 0));
 
+      // Strictly native in-app video/HLS candidates only: NEVER mount <iframe src="http(s)://...">
+      // because Yandex Telemost intercepts subframe http(s) navigations into the external desktop browser.
       const buildCandidates = (m) => {
         if (!m) return [];
         const out = [];
@@ -1443,17 +1450,46 @@
           out.push({ mode, src, label });
         };
         if (m.kind === "video" || m.kind === "hls" || m.kind === "audio") {
-          push(m.kind === "hls" ? "hls" : "video", m.playUrl || m.directUrl || m.url, m.provider || "Video");
-          if (m.directUrl && m.directUrl !== (m.playUrl || m.url)) {
-            push(m.kind === "hls" ? "hls" : "video", m.directUrl, "Direct");
+          const isHls = m.kind === "hls" || /\.m3u8(\?|$)/i.test(m.playUrl || m.directUrl || "");
+          push(isHls ? "hls" : "video", m.playUrl || m.directUrl || m.url, m.provider || (isHls ? "HLS" : "Video"));
+          if (m.altEmbedUrl && (/\.m3u8/i.test(m.altEmbedUrl) || /\/proxy\?/.test(m.altEmbedUrl))) {
+            push("hls", m.altEmbedUrl, "HLS Alt");
           }
-          if (m.proxyFrameUrl) push("iframe", m.proxyFrameUrl, "Proxy Frame");
-        } else {
-          push("iframe", m.embedUrl || m.url, m.provider || "Embed");
-          if (m.altEmbedUrl) push("iframe", m.altEmbedUrl, "Alt Player");
-          if (m.proxyFrameUrl) push("iframe", m.proxyFrameUrl, "Proxy Frame");
+          if (m.directUrl && m.directUrl !== (m.playUrl || m.url)) {
+            push(isHls ? "hls" : "video", m.directUrl, "Direct");
+          }
         }
         return out;
+      };
+
+      const describeCinemaError = (m) => {
+        const err = String((m && m.error) || "");
+        if (err === "twitch_offline") {
+          return isEn()
+            ? "This Twitch channel is currently offline."
+            : "Этот канал Twitch сейчас офлайн.";
+        }
+        if (err === "twitch_vod_unavailable") {
+          return isEn()
+            ? "This Twitch VOD is unavailable or subscriber-only."
+            : "Эта запись Twitch недоступна или открыта только подписчикам.";
+        }
+        if (m && m.provider === "YouTube") {
+          if (m.id && m.id.length !== 11) {
+            return isEn()
+              ? `Invalid YouTube video ID ("${m.id}" — must be 11 characters). Please check the link.`
+              : `Некорректный ID видео YouTube («${m.id}» — должно быть 11 символов). Проверьте ссылку.`;
+          }
+          return err
+            ? (isEn() ? `YouTube: ${err}` : `YouTube: ${err}`)
+            : (isEn()
+                ? "Could not extract video stream from YouTube (video may be private, age-restricted or blocked)."
+                : "Не удалось получить видеопоток с YouTube (возможно, видео закрыто, ограничено или ссылка неверна).");
+        }
+        if (err) return err;
+        return isEn()
+          ? "Could not extract a direct video/HLS stream from this page. Supported: YouTube, Twitch (live/VOD/clips), Rutube, VK Video, Vimeo, direct MP4/WebM/M3U8."
+          : "Не удалось извлечь прямой видеопоток с этой страницы. Поддерживаются: YouTube, Twitch (стримы/VOD/клипы), Rutube, VK Видео, Vimeo, прямые MP4/WebM/M3U8.";
       };
 
       const destroyPlayerNode = () => {
@@ -1576,6 +1612,28 @@
         return localRes.media || baseMedia();
       };
 
+      const showCinemaErrorOverlay = (m, extraMsg = "") => {
+        destroyPlayerNode();
+        const reason = extraMsg || describeCinemaError(m);
+        slot.innerHTML = `
+          <div class="tc-cin-empty">
+            <div style="font-size:34px">⚠️</div>
+            <div style="font-size:15px;font-weight:700;color:#fff">${isEn() ? "Stream unavailable" : "Не удалось открыть поток"}</div>
+            <div style="font-size:12px;color:var(--tc-text-muted);max-width:460px;line-height:1.45">${esc(reason)}</div>
+            <div style="display:flex;gap:8px;margin-top:6px">
+              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-retry-btn" style="height:30px;font-size:12px">🔄 ${isEn() ? "Retry" : "Повторить"}</button>
+            </div>
+          </div>
+        `;
+        const rb = slot.querySelector("#tc-cin-retry-btn");
+        if (rb) rb.onclick = () => {
+          localRes = { url: null, media: null, pending: false };
+          altStep = 0;
+          mountedKey = "__retry__";
+          render(true);
+        };
+      };
+
       const startBlobFallback = (vid, m) => {
         const direct = m && (m.directUrl || (!isLocalUrl(m.playUrl) ? m.playUrl : ""));
         if (!direct || vid.__tcBlobTried) return false;
@@ -1584,6 +1642,7 @@
         blobCancel = attachCdpBlobFallback(vid, direct, m.finalUrl || m.url || "", m.uaProfile || "", () => {
           const cands = buildCandidates(m);
           if (cands.length > 1 && altStep < cands.length - 1) { altStep++; syncStageMedia(true); }
+          else showCinemaErrorOverlay(m);
         });
         return true;
       };
@@ -1592,7 +1651,9 @@
         const m = getLocalMedia();
         const cands = (m && m.__pending) ? [] : buildCandidates(m);
         const picked = cands.length ? cands[altStep % cands.length] : null;
-        const nextKey = (m && m.__pending) ? `__pending__|${c.url || ""}` : (picked ? `${c.url || ""}|${picked.mode}|${picked.src}` : "__empty__");
+        const nextKey = (m && m.__pending)
+          ? `__pending__|${c.url || ""}`
+          : (picked ? `${c.url || ""}|${picked.mode}|${picked.src}` : (c.url ? `__err__|${c.url}|${(m && m.error) || ""}` : "__empty__"));
 
         if (forceRemount || nextKey !== mountedKey) {
           destroyPlayerNode();
@@ -1604,24 +1665,34 @@
                 <div style="font-size:13px;color:var(--tc-text-muted)">${isEn() ? "Resolving video stream…" : "Получаем видеопоток…"}</div>
               </div>
             `;
-          } else if (!picked) {
+          } else if (!c.url) {
             slot.innerHTML = `
               <div class="tc-cin-empty">
                 <div style="font-size:38px">🎬</div>
                 <div style="font-size:15px;font-weight:700;color:#fff">${isEn() ? "Kimerra Cinema" : "Кинотеатр Kimerra"}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted)">${isEn()
-                  ? "Paste any video link (YouTube, VK, Rutube, Twitch, MP4/M3U8, website or &lt;iframe&gt;) — everyone watches & controls together"
-                  : "Вставьте любую ссылку (YouTube, VK, Rutube, Twitch, MP4/M3U8, любой сайт или &lt;iframe&gt;) — Кинотеатр сам распознает поток для всех участников"}</div>
+                  ? "Paste a link (YouTube, Twitch, Rutube, VK Video, Vimeo, MP4/WebM/M3U8) — everyone watches & controls together"
+                  : "Вставьте ссылку (YouTube, Twitch, Rutube, VK Видео, Vimeo, MP4/WebM/M3U8) — Кинотеатр воспроизводит и синхронизирует видео прямо внутри Kimerra"}</div>
               </div>
             `;
-          } else if (picked.mode === "video" || picked.mode === "hls") {
-            slot.innerHTML = `<video id="tc-cin-video" playsinline autoplay preload="auto" style="width:100%;height:100%;background:#000;object-fit:contain"></video>`;
+          } else if (!picked) {
+            showCinemaErrorOverlay(m);
+          } else {
+            slot.innerHTML = `
+              <video id="tc-cin-video" playsinline autoplay preload="auto" style="width:100%;height:100%;background:#000;object-fit:contain"></video>
+              <div id="tc-cin-buf" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;font-size:13px;color:#e5e7eb;background:rgba(0,0,0,0.35)">⏳ ${isEn() ? "Buffering stream…" : "Загрузка видеопотока…"}</div>
+            `;
             const vid = slot.querySelector("#tc-cin-video");
+            const bufEl = slot.querySelector("#tc-cin-buf");
+            const hideBuf = () => { if (bufEl) bufEl.style.display = "none"; };
             const failOver = () => {
+              if (!slot.contains(vid)) return;
               if (picked.mode === "video" && startBlobFallback(vid, m)) return;
               if (cands.length > 1 && altStep < cands.length - 1) {
                 altStep++;
                 syncStageMedia(true);
+              } else {
+                showCinemaErrorOverlay(m);
               }
             };
             if (picked.mode === "hls") {
@@ -1630,18 +1701,34 @@
               vid.src = picked.src;
             }
             vid.onerror = () => { if (!vid.__tcBlobFallback || !vid.dataset.tcBlobComplete) failOver(); };
-            // Stall watchdog: no decodable data within 9s -> native chunk bridge / next candidate.
+            // Stall watchdog: no decodable data within 13s -> native chunk bridge / next candidate / error UI.
             stallTimer = setTimeout(() => {
               stallTimer = null;
               if (slot.contains(vid) && vid.readyState < 2) failOver();
-            }, 9000);
+            }, 13000);
             const updDur = () => {
               const d = vid.duration;
               if (isFinite(d) && d > 0) seekIn.max = String(Math.max(1, Math.floor(d)));
             };
-            vid.onloadedmetadata = updDur;
+            vid.onloadedmetadata = () => {
+              updDur();
+              const targetT = calcPos();
+              if (isFinite(targetT) && targetT > 1 && isFinite(vid.duration) && targetT < vid.duration - 1) {
+                suppressVidEventsUntil = Date.now() + 450;
+                try { vid.currentTime = targetT; } catch {}
+              }
+            };
             vid.ondurationchange = updDur;
+            vid.oncanplay = () => {
+              hideBuf();
+              if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+              vid.volume = this.cinemaLocalVol / 100;
+              try { vid.playbackRate = c.rate || 1; } catch {}
+              if (c.playing && vid.paused) vid.play().catch(() => {});
+            };
+            vid.onplaying = hideBuf;
             vid.ontimeupdate = () => {
+              hideBuf();
               if (document.activeElement !== seekIn) seekIn.value = String(Math.floor(vid.currentTime || 0));
               const d = isFinite(vid.duration) ? vid.duration : 0;
               timeLbl.textContent = d ? `${fmtTime(vid.currentTime)} / ${fmtTime(d)}` : fmtTime(vid.currentTime);
@@ -1661,8 +1748,6 @@
               if (Date.now() < suppressVidEventsUntil) return;
               this._sendOp(chatId, "cinema", { a: "ctrl", playing: c.playing, t: Math.round(vid.currentTime || 0), rate: vid.playbackRate || 1 });
             };
-          } else {
-            slot.innerHTML = `<iframe id="tc-cin-frame" src="${esc(picked.src)}" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write" allowfullscreen style="width:100%;height:100%;border:0;background:#000"></iframe>`;
           }
         }
         applyPlaybackState();
@@ -1711,11 +1796,19 @@
         loadBtn.disabled = true;
         const prevBtnTxt = loadBtn.textContent;
         loadBtn.textContent = isEn() ? "Loading..." : "Загрузка...";
+        destroyPlayerNode();
+        mountedKey = "__resolving__";
+        slot.innerHTML = `
+          <div class="tc-cin-empty">
+            <div style="font-size:30px">⏳</div>
+            <div style="font-size:13px;color:var(--tc-text-muted)">${isEn() ? "Resolving video stream…" : "Получаем видеопоток…"}</div>
+          </div>
+        `;
         let resolved = quick;
         try {
           if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
             const nat = await NS.Api.nativeMediaResolve(raw).catch(() => null);
-            if (nat && nat.ok && (nat.playUrl || nat.embedUrl || nat.directUrl)) {
+            if (nat && (nat.ok || nat.error)) {
               resolved = { ...quick, ...nat, url: nat.url || quick.url };
             }
           }
@@ -1730,7 +1823,7 @@
         // Keep the locally resolved stream for us; peers get only portable fields and resolve themselves.
         localRes = { url: sharedUrl, media: { ...resolved, url: sharedUrl }, pending: false };
         this._sendOp(chatId, "cinema", { a: "load", url: sharedUrl, media: stripLocalMedia(resolved), title: resolved.title || resolved.provider, playing: true, t: 0, rate: 1, byName: myName() });
-        render(true);
+        if (mountedKey === "__force__") render(true);
       };
 
       loadBtn.onclick = () => loadUrlFn(urlIn.value);
@@ -2033,51 +2126,94 @@
       }
 
       // Per-client URL resolution for http(s) tracks (YouTube, SoundCloud, VK, Rutube, HLS, MP3/M4A...)
+      const updateDjStatus = (patch) => {
+        this._djStatus = { ...(this._djStatus || {}), ...patch };
+        if (this._mounted && this._mounted.chatId === chatId && this._mounted.tab === "dj" && typeof this._mounted.updateStatus === "function") {
+          try { this._mounted.updateStatus(); } catch {}
+        }
+      };
+
       let rec = null;
       if (/^https?:\/\//i.test(cur.url)) {
         const cached = this._djResolvedCache.get(cur.url);
-        if (cached && cached.pending) return;
+        if (cached && cached.pending) {
+          updateDjStatus({ state: "loading", provider: "", error: "" });
+          return;
+        }
         if (!cached) {
           if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
             this._djResolvedCache.set(cur.url, { pending: true });
+            updateDjStatus({ state: "loading", provider: "", error: "" });
             NS.Api.nativeMediaResolve(cur.url).then((nat) => {
-              const bestSrc = (nat && nat.ok && (nat.audioPlayUrl || nat.playUrl || nat.audioDirectUrl || nat.directUrl)) || cur.url;
-              const bestDirect = (nat && nat.ok && (nat.audioDirectUrl || nat.directUrl)) || (!isLocalUrl(cur.url) ? cur.url : "");
-              const isHls = (nat && nat.kind === "hls") || /\.m3u8(\?|$)/i.test(bestSrc);
+              const directExt = /\.(mp3|ogg|wav|flac|aac|m4a|mp4|webm|m3u8)(\?|$|#)/i.test(cur.url);
+              const playable = !!(nat && nat.ok && (nat.kind === "audio" || nat.kind === "video" || nat.kind === "hls" || nat.audioPlayUrl || nat.playUrl || nat.audioDirectUrl || nat.directUrl));
+              if (!playable && !directExt) {
+                const errCode = (nat && nat.error) || "no_audio_stream";
+                this._djResolvedCache.set(cur.url, {
+                  pending: false,
+                  failed: true,
+                  error: errCode,
+                  provider: (nat && nat.provider) || ""
+                });
+                this.syncRoomPlayback(chatId);
+                return;
+              }
+              const primarySrc = (nat && (nat.audioPlayUrl || nat.playUrl || nat.audioDirectUrl || nat.directUrl)) || cur.url;
+              const altSrc = (nat && nat.playUrl && nat.playUrl !== primarySrc) ? nat.playUrl : "";
+              const bestDirect = (nat && (nat.audioDirectUrl || nat.directUrl)) || (!isLocalUrl(cur.url) ? cur.url : "");
+              const isHls = (nat && nat.kind === "hls" && (!nat.audioDirectUrl || /\.m3u8(\?|$)/i.test(nat.audioDirectUrl))) ||
+                /\.m3u8(%3F|\?|$|&)/i.test(primarySrc) || /\.m3u8(\?|$)/i.test(bestDirect);
+              if (nat && nat.title && (cur.autoTitle || !cur.title || cur.title === "Трек" || cur.title === cur.url || cur.title.startsWith("watch"))) {
+                cur.title = nat.title;
+              }
               this._djResolvedCache.set(cur.url, {
                 pending: false,
-                src: bestSrc,
+                failed: false,
+                src: primarySrc,
+                altSrc,
                 directUrl: bestDirect,
                 kind: isHls ? "hls" : "audio",
+                provider: (nat && nat.provider) || "",
                 uaProfile: (nat && nat.uaProfile) || "",
                 referer: (nat && (nat.finalUrl || nat.url)) || cur.url
               });
               this.syncRoomPlayback(chatId);
+              if (this._mounted && this._mounted.chatId === chatId && this._mounted.tab === "dj" && typeof this._mounted.onSync === "function") {
+                try { this._mounted.onSync(); } catch {}
+              }
             }).catch(() => {
-              this._djResolvedCache.set(cur.url, {
-                pending: false,
-                src: cur.url,
-                directUrl: cur.url,
-                kind: /\.m3u8(\?|$)/i.test(cur.url) ? "hls" : "audio",
-                uaProfile: "",
-                referer: cur.url
-              });
+              const directExt = /\.(mp3|ogg|wav|flac|aac|m4a|mp4|webm|m3u8)(\?|$|#)/i.test(cur.url);
+              this._djResolvedCache.set(cur.url, directExt
+                ? { pending: false, failed: false, src: cur.url, altSrc: "", directUrl: cur.url, kind: /\.m3u8(\?|$)/i.test(cur.url) ? "hls" : "audio", provider: "", uaProfile: "", referer: cur.url }
+                : { pending: false, failed: true, error: "resolve_failed", provider: "" });
               this.syncRoomPlayback(chatId);
             });
             return;
           }
-          rec = { pending: false, src: cur.url, directUrl: cur.url, kind: /\.m3u8(\?|$)/i.test(cur.url) ? "hls" : "audio", uaProfile: "", referer: cur.url };
+          rec = { pending: false, failed: false, src: cur.url, altSrc: "", directUrl: cur.url, kind: /\.m3u8(\?|$)/i.test(cur.url) ? "hls" : "audio", provider: "", uaProfile: "", referer: cur.url };
           this._djResolvedCache.set(cur.url, rec);
         } else {
           rec = cached;
         }
       } else {
-        rec = { pending: false, src: cur.url, directUrl: "", kind: "audio", uaProfile: "", referer: "" };
+        rec = { pending: false, failed: false, src: cur.url, altSrc: "", directUrl: "", kind: "audio", provider: "Файл", uaProfile: "", referer: "" };
+      }
+
+      if (rec && rec.failed) {
+        if (this._djAudio) {
+          try { this._djAudio.pause(); this._djAudio.src = ""; } catch {}
+        }
+        this._djCurKey = `${cur.id}|__failed__`;
+        updateDjStatus({ state: "error", provider: rec.provider || "", error: rec.error || "no_audio_stream" });
+        return;
       }
 
       if (!this._djAudio) {
-        this._djAudio = new Audio();
+        this._djAudio = document.createElement("audio");
         this._djAudio.preload = "auto";
+        this._djAudio.autoplay = true;
+        this._djAudio.style.display = "none";
+        document.body.appendChild(this._djAudio);
       }
 
       const nextKey = `${cur.id}|${rec.src}`;
@@ -2088,20 +2224,56 @@
         this._djCurKey = nextKey;
         this._djAudio.__tcBlobTried = false;
         this._djAudio.__tcBlobFallback = false;
+        this._djAudio.__tcAltTried = false;
         const aud = this._djAudio;
+        updateDjStatus({ state: d.playing ? "loading" : "paused", provider: rec.provider || "", error: "" });
         const failOver = () => {
-          if (this._djCurKey !== nextKey || !rec.directUrl || aud.__tcBlobTried) return;
-          aud.__tcBlobTried = true;
-          this._djBlobCancel = attachCdpBlobFallback(aud, rec.directUrl, rec.referer, rec.uaProfile);
+          if (this._djCurKey !== nextKey) return;
+          if (rec.altSrc && !aud.__tcAltTried) {
+            aud.__tcAltTried = true;
+            if (this._djHlsDestroy) { try { this._djHlsDestroy(); } catch {} this._djHlsDestroy = null; }
+            aud.src = rec.altSrc;
+            if (this.getState(chatId).dj.playing) aud.play().catch(() => {});
+            return;
+          }
+          if (rec.directUrl && !aud.__tcBlobTried) {
+            aud.__tcBlobTried = true;
+            this._djBlobCancel = attachCdpBlobFallback(aud, rec.directUrl, rec.referer, rec.uaProfile, () => {
+              if (this._djCurKey === nextKey) updateDjStatus({ state: "error", provider: rec.provider || "", error: "playback_failed" });
+            });
+            return;
+          }
+          updateDjStatus({ state: "error", provider: rec.provider || "", error: "playback_failed" });
         };
         aud.onerror = () => {
           if (!aud.__tcBlobFallback || !aud.dataset.tcBlobComplete) failOver();
         };
-        if (d.playing && rec.kind !== "hls" && rec.directUrl) {
+        aud.onloadedmetadata = () => {
+          const st = this.getState(chatId).dj;
+          const tNow = this.calcDjPos(st);
+          if (isFinite(tNow) && tNow > 1.5 && isFinite(aud.duration) && tNow < aud.duration - 1) {
+            try { aud.currentTime = tNow; } catch {}
+          }
+        };
+        aud.oncanplay = () => {
+          if (this._djStallTimer) { clearTimeout(this._djStallTimer); this._djStallTimer = null; }
+          const st = this.getState(chatId).dj;
+          if (st.playing && aud.paused) aud.play().catch(() => {});
+        };
+        aud.onplaying = () => {
+          if (this._djStallTimer) { clearTimeout(this._djStallTimer); this._djStallTimer = null; }
+          updateDjStatus({ state: "playing", provider: rec.provider || "", error: "" });
+        };
+        aud.onpause = () => {
+          if (!this.getState(chatId).dj.playing) {
+            updateDjStatus({ state: "paused", provider: rec.provider || "", error: "" });
+          }
+        };
+        if (d.playing) {
           this._djStallTimer = setTimeout(() => {
             this._djStallTimer = null;
             if (this._djCurKey === nextKey && aud.readyState < 2 && this.getState(chatId).dj.playing) failOver();
-          }, 8000);
+          }, 11000);
         }
         aud.onended = () => {
           const st = this.getState(chatId).dj;
@@ -2124,9 +2296,14 @@
         try { this._djAudio.currentTime = targetT; } catch {}
       }
       if (d.playing) {
-        this._djAudio.play().catch(() => {});
+        this._djAudio.play().then(() => {
+          if (this._djAudio && this._djAudio.readyState >= 2) {
+            updateDjStatus({ state: "playing", provider: rec.provider || "", error: "" });
+          }
+        }).catch(() => {});
       } else {
         this._djAudio.pause();
+        updateDjStatus({ state: "paused", provider: rec.provider || "", error: "" });
       }
     }
 
@@ -2158,13 +2335,54 @@
         }
       };
 
+      const describeDjStatus = (cur) => {
+        if (!cur) return { text: isEn() ? "Queue is empty" : "Очередь пуста", color: "var(--tc-text-muted)", err: "" };
+        const st = this._djStatus || {};
+        const prov = st.provider ? ` • ${st.provider}` : "";
+        if (st.state === "loading") {
+          return { text: (isEn() ? "⏳ Loading audio stream…" : "⏳ Загрузка аудиопотока…") + prov, color: "#93c5fd", err: "" };
+        }
+        if (st.state === "error") {
+          let msg = "";
+          if (st.error === "soundcloud_go_drm") msg = isEn() ? "SoundCloud Go+ DRM track cannot be streamed externally" : "Трек защищён DRM (SoundCloud Go+)";
+          else if (st.error === "twitch_offline") msg = isEn() ? "Twitch channel is offline" : "Канал Twitch сейчас офлайн";
+          else msg = isEn()
+            ? "Could not extract audio stream from this URL (use YouTube, SoundCloud, VK, Rutube, MP3/OGG/M4A/HLS or disk file)"
+            : "Не удалось получить аудиопоток по ссылке (поддерживаются YouTube, SoundCloud, VK, Rutube, прямые MP3/OGG/M4A/HLS или файлы с диска)";
+          return { text: (isEn() ? "⚠️ Playback unavailable" : "⚠️ Не удалось воспроизвести") + prov, color: "#f87171", err: msg };
+        }
+        if (d.playing) {
+          return { text: (isEn() ? "▶ Playing" : "▶ Сейчас играет") + prov, color: "#4ade80", err: "" };
+        }
+        return { text: (isEn() ? "⏸ Paused" : "⏸ На паузе") + prov, color: "var(--tc-text-muted)", err: "" };
+      };
+
+      const updateStatusDom = () => {
+        const cur = d.queue[d.index] || null;
+        const info = describeDjStatus(cur);
+        const stEl = containerEl.querySelector("#tc-dj-status-lbl");
+        if (stEl) {
+          stEl.textContent = info.text;
+          stEl.style.color = info.color;
+        }
+        const errEl = containerEl.querySelector("#tc-dj-err-lbl");
+        if (errEl) {
+          errEl.textContent = info.err;
+          errEl.style.display = info.err ? "" : "none";
+        }
+        const eqAnim = !!(cur && d.playing && (!this._djStatus || this._djStatus.state !== "error"));
+        containerEl.querySelectorAll(".tc-dj-bar").forEach((bar) => bar.classList.toggle("anim", eqAnim));
+      };
+
       const render = () => {
         const cur = d.queue[d.index] || null;
         const canCtrl = this._canControlDj(chatId, NS.Api.getMyGuid(), NS.Sync ? NS.Sync.getChannelView(chatId) : null);
         this._syncDjAudioElement(chatId, d);
+        const stInfo = describeDjStatus(cur);
+        const eqAnim = !!(cur && d.playing && (!this._djStatus || this._djStatus.state !== "error"));
         const bars = Array.from({ length: 20 }, (_, i) => {
-          const h = d.playing ? (22 + ((i * 37) % 68)) : 12;
-          return `<div class="tc-dj-bar ${d.playing ? "anim" : ""}" style="height:${h}%;animation-delay:${(i % 6) * 90}ms"></div>`;
+          const h = eqAnim ? (22 + ((i * 37) % 68)) : 12;
+          return `<div class="tc-dj-bar ${eqAnim ? "anim" : ""}" style="height:${h}%;animation-delay:${(i % 6) * 90}ms"></div>`;
         }).join("");
 
         containerEl.innerHTML = `
@@ -2172,11 +2390,12 @@
             <div class="tc-dj-deck">
               <div class="tc-dj-eq">${bars}</div>
               <div class="tc-dj-now">
-                <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--tc-text-muted)">
-                  ${cur ? (d.playing ? "▶ Сейчас играет" : "⏸ На паузе") : "Очередь пуста"}
+                <div id="tc-dj-status-lbl" style="font-size:11px;font-weight:700;text-transform:uppercase;color:${stInfo.color}" data-tc-no-i18n="1">
+                  ${esc(stInfo.text)}
                 </div>
                 <div style="font-size:16px;font-weight:800;color:#fff" class="tc-ellipsis" data-tc-no-i18n="1">${esc(cur ? cur.title : (isEn() ? "Add a track by link or from disk" : "Добавьте трек по ссылке или с диска"))}</div>
                 ${cur && cur.addedByName ? `<div style="font-size:12px;color:var(--tc-text-muted)">Добавил(а): <span data-tc-no-i18n="1">${esc(cur.addedByName)}</span></div>` : ""}
+                <div id="tc-dj-err-lbl" style="font-size:11px;color:#fca5a5;margin-top:2px;display:${stInfo.err ? "" : "none"}" data-tc-no-i18n="1">${esc(stInfo.err)}</div>
               </div>
               <div class="tc-dj-seek-row" style="display:flex;align-items:center;gap:8px;width:100%">
                 <span id="tc-dj-cur" style="font-size:11px;color:var(--tc-text-muted);min-width:36px" data-tc-no-i18n="1">0:00</span>
@@ -2225,15 +2444,20 @@
         `;
 
         const addTrack = (url, title, fixedId = null) => {
-          const clean = String(url || "").trim();
+          let clean = String(url || "").trim();
           if (!clean) return;
+          if (!/^https?:\/\//i.test(clean) && !/^data:audio\//i.test(clean) && !clean.startsWith("tc-local://")) {
+            if (clean.startsWith("//")) clean = "https:" + clean;
+            else if (/\./.test(clean) && !/\s/.test(clean)) clean = "https://" + clean;
+          }
           const myN = (NS.Sync && NS.Sync.getDisplayName(chatId, NS.Api.getMyGuid())) || "Участник";
-          const guessTitle = String(title || "").trim() || clean.split("/").pop().split("?")[0].slice(0, 48) || "Трек";
+          const customTitle = String(title || "").trim();
+          const guessTitle = customTitle || clean.split("/").pop().split("?")[0].slice(0, 48) || "Трек";
           const tid = fixedId || uid();
           this._sendOp(chatId, "dj", {
             a: "add",
             autoPlay: d.queue.length === 0,
-            track: { id: tid, title: guessTitle, url: clean, addedByGuid: NS.Api.getMyGuid(), addedByName: myN }
+            track: { id: tid, title: guessTitle, autoTitle: !customTitle, url: clean, addedByGuid: NS.Api.getMyGuid(), addedByName: myN }
           });
           render();
         };
@@ -2332,6 +2556,7 @@
         tab: "dj",
         container: containerEl,
         onSync: () => render(),
+        updateStatus: () => updateStatusDom(),
         cleanup: () => {
           if (this._djUiTick) { clearInterval(this._djUiTick); this._djUiTick = null; }
         }

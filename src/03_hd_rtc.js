@@ -200,6 +200,10 @@
       this.videoCodec = "";
       this.needKeyframe = true;
       this._droppedDeltaStreak = 0;
+      this._decMode = "avcc";
+      this._cfgMode = "";
+      this._decFallbackTries = 0;
+      this._lastKeyframe = null;
       this._forceSwDecoder = false;
       this.curW = 0;
       this.curH = 0;
@@ -322,9 +326,9 @@
       if (!this.streaming || !this.videoWriter) return;
       try {
         if (this.needKeyframe && !isKey) return;
-        if (this.videoDecoder && this.videoDecoder.decodeQueueSize > 3 && !isKey) {
+        if (this.videoDecoder && this.videoDecoder.decodeQueueSize > 8 && !isKey) {
           this._droppedDeltaStreak++;
-          if (this._droppedDeltaStreak > 6) {
+          if (this._droppedDeltaStreak > 10) {
             this.needKeyframe = true;
             this._droppedDeltaStreak = 0;
             NS.Api.nativeHdKeyframe();
@@ -340,7 +344,7 @@
           if (sps && pps) {
             this._lastKeyframe = { u8: u8.slice ? u8.slice() : new Uint8Array(u8), tsUs, w, h };
             const codec = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
-            const mode = this._decMode || "annexb";
+            const mode = this._decMode || "avcc";
             if (!this.videoDecoder || this.videoDecoder.state === "closed" ||
                 this.curW !== w || this.curH !== h || codec !== this.videoCodec || this._cfgMode !== mode) {
               this.curW = w;
@@ -369,6 +373,7 @@
         }
       } catch (err) {
         console.warn("[Kimerra HdRtc] video frame err:", err);
+        this._advanceDecoderFallback(err);
       }
     }
 
@@ -442,6 +447,39 @@
       };
     }
 
+    _advanceDecoderFallback(err) {
+      if (!this.streaming) return;
+      this._decFallbackTries = (this._decFallbackTries || 0) + 1;
+      if (this._decFallbackTries > 6) {
+        this.needKeyframe = true;
+        return;
+      }
+      // Fallback chain: avcc(hw) -> avcc(sw) -> annexb(hw) -> annexb(sw)
+      const curMode = this._decMode || "avcc";
+      if (curMode === "avcc" && !this._forceSwDecoder) {
+        this._forceSwDecoder = true;
+      } else if (curMode === "avcc" && this._forceSwDecoder) {
+        this._decMode = "annexb";
+        this._forceSwDecoder = false;
+      } else if (curMode === "annexb" && !this._forceSwDecoder) {
+        this._forceSwDecoder = true;
+      } else {
+        this._decMode = "avcc";
+        this._forceSwDecoder = false;
+      }
+      try { if (this.videoDecoder && this.videoDecoder.state !== "closed") this.videoDecoder.close(); } catch {}
+      this.videoDecoder = null;
+      this._cfgMode = "";
+      this.needKeyframe = true;
+      const kf = this._lastKeyframe;
+      if (kf && this.streaming && this._decFallbackTries <= 4) {
+        setTimeout(() => {
+          try { if (this.streaming) this._handleEncodedVideoChunk(kf.u8, kf.tsUs, true, kf.w, kf.h); } catch (_) {}
+        }, 0);
+      }
+      NS.Api.nativeHdKeyframe();
+    }
+
     _recreateVideoDecoder(codec, description) {
       try {
         if (this.videoDecoder && this.videoDecoder.state !== "closed") {
@@ -453,11 +491,16 @@
       this.videoDecoder = new VideoDecoder({
         output: (frame) => {
           this.decodedFrames++;
+          this._decFallbackTries = 0;
           this._decoderOkAt = Date.now();
           if (this.videoWriter && this.streaming) {
-            this.videoWriter.write(frame).catch(() => {});
+            this.videoWriter.write(frame).then(
+              () => { try { frame.close(); } catch {} },
+              () => { try { frame.close(); } catch {} }
+            );
+          } else {
+            try { frame.close(); } catch {}
           }
-          frame.close();
           if (this.decodedFrames === 1) {
             // First decoded frame: make sure the self-preview / stage <video> is attached now.
             setTimeout(() => {
@@ -469,22 +512,7 @@
         error: (e) => {
           console.warn("[Kimerra HdRtc] VideoDecoder error:", e);
           if (decRef.dec !== this.videoDecoder) return;
-          // Fallback chain: Annex-B -> avcC(description) -> avcC + software decoder.
-          if ((this._decMode || "annexb") === "annexb") {
-            this._decMode = "avcc";
-          } else if (!this._forceSwDecoder) {
-            this._forceSwDecoder = true;
-          }
-          try { if (this.videoDecoder && this.videoDecoder.state !== "closed") this.videoDecoder.close(); } catch {}
-          this.videoDecoder = null;
-          this.needKeyframe = true;
-          const kf = this._lastKeyframe;
-          if (kf && this.streaming) {
-            setTimeout(() => {
-              try { this._handleEncodedVideoChunk(kf.u8, kf.tsUs, true, kf.w, kf.h); } catch (_) {}
-            }, 0);
-          }
-          NS.Api.nativeHdKeyframe();
+          this._advanceDecoderFallback(e);
         }
       });
       decRef.dec = this.videoDecoder;
@@ -545,6 +573,10 @@
       this.chatId = chatId;
       this.streaming = true;
       this.needKeyframe = true;
+      this._decMode = "avcc";
+      this._cfgMode = "";
+      this._lastKeyframe = null;
+      this._decFallbackTries = 0;
       this._forceSwDecoder = false;
       this.decodedFrames = 0;
       this.decodedAudioChunks = 0;
@@ -1355,7 +1387,12 @@
               clickAt: e.t === "down" ? Date.now() : ((this.remoteCursors.get(viewerGuid) || {}).clickAt || 0),
               at: Date.now()
             });
-            this.emit();
+            if (!this._cursorEmitRaf) {
+              this._cursorEmitRaf = requestAnimationFrame(() => {
+                this._cursorEmitRaf = 0;
+                this.emit();
+              });
+            }
           }
           if ((e.t === "keydown" || e.t === "keyup") && im.allowKeyboard === false) return;
           if (e.t === "clip" && !im.allowClipboard) return;

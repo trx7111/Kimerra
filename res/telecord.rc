@@ -11,8 +11,8 @@ IDR_FLUSH_EXE    RCDATA     "..\\dist\\ytc_flush.exe"
 #endif
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,1,1,0
+PRODUCTVERSION 1,1,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -25,7 +25,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Kimerra Project"
             VALUE "FileDescription", "Kimerra \u2014 Yandex Telemost Enhanced Client"
-            VALUE "FileVersion", "1.1.0.0"
+            VALUE "FileVersion", "1.1.1.0"
             VALUE "InternalName", "Kimerra"
             VALUE "LegalCopyright", "Copyright (C) 2026 Kimerra Project"
 #ifdef YT_PORTABLE
@@ -34,7 +34,7 @@ BEGIN
             VALUE "OriginalFilename", "Kimerra.exe"
 #endif
             VALUE "ProductName", "Kimerra"
-            VALUE "ProductVersion", "1.1.0.0"
+            VALUE "ProductVersion", "1.1.1.0"
         END
     END
     BLOCK "VarFileInfo"

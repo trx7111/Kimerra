@@ -1661,7 +1661,7 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
 
         if (framePtr && capW > 0 && capH > 0) {
             DWORD nowThumbTick = GetTickCount();
-            if (gdiLoopOk && (lastThumbTick == 0 || nowThumbTick - lastThumbTick >= 2500)) {
+            if (gdiLoopOk && (lastThumbTick == 0 || nowThumbTick - lastThumbTick >= 9000)) {
                 lastThumbTick = nowThumbTick;
                 auto makeCompactThumb = [&](int tw, int th, ULONG q) -> std::string {
                     std::vector<uint8_t> tb(static_cast<size_t>(tw) * th * 4);
@@ -1723,8 +1723,8 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
                 bool sent = false;
                 if (hasBinaryClient()) {
                     sent = sendBinaryStreamFrame(1, tsUs, isKey ? 1 : 0, static_cast<uint16_t>(outW), static_cast<uint16_t>(outH), auBuf.data(), auBuf.size());
-                }
-                if (!sent) {
+                } else if (tsUs > 1500000LL) {
+                    // Fallback over CDP only after binWs grace period (1.5s) so startup never floods CDP
                     std::string b64 = base64EncodeBytes(auBuf.data(), auBuf.size());
                     std::string js = "window.__tcHdOnVideo&&window.__tcHdOnVideo(\"" + b64 + "\"," +
                                      std::to_string(tsUs) + "," + (isKey ? "true" : "false") + "," +
@@ -1881,8 +1881,7 @@ void HdStreamManager::audioCaptureLoop() {
                         reinterpret_cast<const uint8_t*>(outPcm.data()),
                         chunkSamples * sizeof(int16_t)
                     );
-                }
-                if (!sent) {
+                } else if (tsUs > 1500000LL) {
                     std::string b64 = base64EncodeBytes(reinterpret_cast<const uint8_t*>(outPcm.data()), chunkSamples * sizeof(int16_t));
                     std::string js = "window.__tcHdOnAudio&&window.__tcHdOnAudio(\"" + b64 + "\"," +
                                      std::to_string(tsUs) + ",48000,2)";

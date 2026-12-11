@@ -20,7 +20,11 @@ void CdpInjector::start(int cdpPort, const std::string& bootstrapScript, NativeR
 
 void CdpInjector::stop() {
     if (!running_.exchange(false)) return;
-    HINTERNET hWs = activeWs_.exchange(nullptr);
+    HINTERNET hWs = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(wsSendMtx_);
+        hWs = activeWs_.exchange(nullptr);
+    }
     HINTERNET hConn = activeConn_.exchange(nullptr);
     HINTERNET hSess = activeSess_.exchange(nullptr);
     if (hWs) WinHttpCloseHandle(hWs);
@@ -63,6 +67,7 @@ std::string CdpInjector::httpGetLocal(int port, const std::wstring& path) {
 bool CdpInjector::sendWsTextSafe(HINTERNET hWs, const std::string& msg) {
     if (!hWs) return false;
     std::lock_guard<std::mutex> lk(wsSendMtx_);
+    if (activeWs_.load() != hWs) return false;
     DWORD err = WinHttpWebSocketSend(
         hWs,
         WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
@@ -170,13 +175,31 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                                     }
                                     bodyJson = payload.substr(bodyPos, end - bodyPos);
                                 }
-                                std::string respJson = routeFn_(path, bodyJson);
-                                std::string jsCall = "window.__tcNativeRecv && window.__tcNativeRecv(" +
-                                                     jsonEscape(reqId) + "," + respJson + ")";
-                                std::string cdpCmd = "{\"id\":" + std::to_string(nextCmdId_.fetch_add(1)) +
-                                                     ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" +
-                                                     jsonEscape(jsCall) + ",\"awaitPromise\":false}}";
-                                sendWsTextSafe(hWs, cdpCmd);
+                                auto sendReply = [this, hWs, reqId](const std::string& respJson) {
+                                    if (!running_.load()) return;
+                                    std::string jsCall = "window.__tcNativeRecv && window.__tcNativeRecv(" +
+                                                         jsonEscape(reqId) + "," + respJson + ")";
+                                    std::string cdpCmd = "{\"id\":" + std::to_string(nextCmdId_.fetch_add(1)) +
+                                                         ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" +
+                                                         jsonEscape(jsCall) + ",\"awaitPromise\":false}}";
+                                    sendWsTextSafe(hWs, cdpCmd);
+                                };
+                                bool isAsyncNetRoute =
+                                    path == "/api/media/resolve" ||
+                                    path == "/api/media/chunk" ||
+                                    path == "/api/fetch-image" ||
+                                    path == "/api/updater/check" ||
+                                    path == "/api/stats/users";
+                                if (isAsyncNetRoute) {
+                                    std::thread([this, path, bodyJson, sendReply]() {
+                                        if (!running_.load()) return;
+                                        std::string respJson = routeFn_(path, bodyJson);
+                                        sendReply(respJson);
+                                    }).detach();
+                                } else {
+                                    std::string respJson = routeFn_(path, bodyJson);
+                                    sendReply(respJson);
+                                }
                             }
                         } else if (msg.find("Page.frameNavigated") != std::string::npos &&
                                    msg.find("ychat://") != std::string::npos) {
@@ -191,8 +214,15 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                         std::lock_guard<std::mutex> lk(wsUrlMtx_);
                         activeWsUrl_.clear();
                     }
-                    if (activeWs_.exchange(nullptr) == hWs) {
-                        WinHttpCloseHandle(hWs);
+                    HINTERNET toClose = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(wsSendMtx_);
+                        if (activeWs_.load() == hWs) {
+                            toClose = activeWs_.exchange(nullptr);
+                        }
+                    }
+                    if (toClose) {
+                        WinHttpCloseHandle(toClose);
                     }
                 }
             }

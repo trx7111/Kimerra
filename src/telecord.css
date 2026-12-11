@@ -98,11 +98,18 @@ body.tc-active.tc-has-upd-banner .yamb-root__layout {
   margin-top: 34px !important;
 }
 
-/* Hide native left rails when Discord shell is active */
+/* Hide native left rails when Discord shell is active (incl. Telemost 3.9.3+ .yamb-folders-tabs_vertical) */
 body.tc-active .yamb-folders-tabs,
+body.tc-active .yamb-folders-tabs_vertical,
+body.tc-active [class*="yamb-folders-tabs"],
 body.tc-active .yamb-sidebar,
-body.tc-active .yamb-panel-resize-handle {
+body.tc-active .yamb-panel-resize-handle,
+body.tc-active .yamb-root__layout > :not(#tc-guild-rail):not(#tc-channel-sidebar):not(#tc-sidebar-resizer):not(#tc-center-stage):not(#tc-chat-resizer):not(.yamb-Main) {
   display: none !important;
+  width: 0 !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  overflow: hidden !important;
 }
 
 /* Classic mode restores native Telemost cleanly */

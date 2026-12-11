@@ -508,10 +508,10 @@
         }
       }, 1000);
       this._dockWatchTimer = setInterval(() => {
-        if (this.docked && !this.classicMode && NS.Sync && NS.Sync.activeRoomId) {
+        if (this.docked && !this.classicMode && !this._isResizing && !this.modalOpen && !this.settingsOpen && NS.Sync && NS.Sync.activeRoomId) {
           this._syncDockNow();
         }
-      }, 250);
+      }, 900);
 
       document.body.classList.add("tc-initialized");
       document.title = "Kimerra — Яндекс Телемост";
@@ -817,18 +817,21 @@
       if (this._popupObserver) return;
       let timer = null;
       const kick = () => {
-        this.hideYandexOnboardingPopups();
         if (timer) return;
         timer = setTimeout(() => {
           timer = null;
           this.hideYandexOnboardingPopups();
           if (NS.Sync && NS.Sync.activeRoomId) this.forceSyncDockNow();
-        }, 25);
+        }, 60);
       };
       this._popupObserver = new MutationObserver((muts) => {
         for (const m of muts) {
+          const mt = m.target;
+          if (mt && mt.nodeType === 1 && mt.closest && mt.closest("#tc-center-stage, #tc-channel-sidebar, #tc-guild-rail, #tc-settings-root, #tc-modal-root")) {
+            continue;
+          }
           if (m.type === "attributes") {
-            const t = m.target;
+            const t = mt;
             if (t && t.nodeType === 1 && !(t.id && t.id.startsWith("tc-")) &&
                 (t.parentElement === document.body || (t.matches && t.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]")))) {
               kick();
@@ -1039,28 +1042,30 @@
       const r = vp.getBoundingClientRect();
       if (r.width < 120 || r.height < 120) return;
 
-      const ctxBlocking = this.ctxOpen && this._rectOverlapsVp(this.els.ctx, r, 4);
-      const popoutBlocking = this.popoutOpen && this._rectOverlapsVp(this.els.popout, r, 4);
-      const audioBlocking = this.audioPopoverOpen && this._rectOverlapsVp(this.els.audioPop, r, 4);
-      const occluded =
-        this.modalOpen ||
-        this.settingsOpen ||
-        popoutBlocking ||
-        ctxBlocking ||
-        audioBlocking ||
-        this.classicMode ||
-        this.hasBlockingYandexPopup(r);
-
       const hdActiveInStage =
         !!NS.Sync.watchingHdStream ||
         (NS.Sync.selfStreamMode === "hd" && NS.Sync.showSelfHdInStage);
       const actActiveInStage = !!(!NS.Sync.homeMode && NS.Sync.activeChannelId && this.getActiveActivityTab(NS.Sync.activeChannelId));
 
+      const ctxBlocking = this.ctxOpen && this._rectOverlapsVp(this.els.ctx, r, 4);
+      const popoutBlocking = this.popoutOpen && this._rectOverlapsVp(this.els.popout, r, 4);
+      const audioBlocking = this.audioPopoverOpen && this._rectOverlapsVp(this.els.audioPop, r, 4);
+      const baseOccluded =
+        this.modalOpen ||
+        this.settingsOpen ||
+        popoutBlocking ||
+        ctxBlocking ||
+        audioBlocking ||
+        this.classicMode;
+      // Skip expensive 9-point elementFromPoint layout hit-testing whenever stage is already occluded
+      // by Kimerra overlays, HD streams, or Activities (Cinema/Whiteboard/DJ).
+      const callOccluded = baseOccluded || hdActiveInStage || actActiveInStage || this.hasBlockingYandexPopup(r);
+      const occluded = baseOccluded || (!hdActiveInStage && !actActiveInStage && callOccluded);
+
       const dockLeft = Math.floor(r.left * dpr);
       const dockTop = Math.floor(r.top * dpr);
       const dockW = Math.ceil(r.right * dpr) - dockLeft;
       const dockH = Math.ceil(r.bottom * dpr) - dockTop;
-      const callOccluded = occluded || hdActiveInStage || actActiveInStage;
       const payload = {
         enabled: true,
         occluded: callOccluded,
@@ -6075,7 +6080,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.0")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.1")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -6200,7 +6205,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.0")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.1")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>

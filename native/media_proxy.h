@@ -232,6 +232,9 @@ public:
         if (uaProfile == "vr") {
             return L"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
         }
+        if (uaProfile == "android") {
+            return L"com.google.android.youtube/19.29.37 (Linux; U; Android 14; en_US; Pixel 8 Pro Build/AP2A.240805.005) gzip";
+        }
         if (uaProfile == "ios") {
             return L"com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)";
         }
@@ -352,6 +355,8 @@ public:
             res.provider = "Audio";
             res.directUrl = inputUrl;
             res.playUrl = makeProxyUrl(proxyBase, inputUrl, urlOrigin(inputUrl) + "/");
+            res.audioDirectUrl = inputUrl;
+            res.audioPlayUrl = res.playUrl;
             res.embedUrl = res.playUrl;
             return res;
         }
@@ -492,18 +497,24 @@ public:
         if (!html.empty()) {
             const std::string htmlUnesc = unescapeHtmlAndJs(html);
 
-            // 3a. <video src="..."> or <source src="...">
+            // 3a. <video src="...">, <audio src="...">, or <source src="...">
             try {
-                std::regex reTagSrc(R"(<(?:video|source)[^>]+src=["']([^"']+)["'])", std::regex::icase);
+                std::regex reTagSrc(R"(<(video|audio|source)[^>]+src=["']([^"']+)["'])", std::regex::icase);
                 std::smatch sm;
-                if (std::regex_search(htmlUnesc, sm, reTagSrc) && sm.size() > 1) {
-                    std::string absU = resolveRelativeUrl(inputUrl, sm[1].str());
+                if (std::regex_search(htmlUnesc, sm, reTagSrc) && sm.size() > 2) {
+                    std::string tag = toLowerAscii(sm[1].str());
+                    std::string absU = resolveRelativeUrl(inputUrl, sm[2].str());
                     if (!absU.empty()) {
                         std::string al = toLowerAscii(absU);
-                        res.kind = (al.find(".m3u8") != std::string::npos) ? "hls" : "video";
-                        res.provider = res.kind == "hls" ? "HTML5 HLS" : "HTML5 Video";
+                        bool isAud = (tag == "audio") || std::regex_search(al, std::regex(R"(\.(mp3|m4a|ogg|aac|flac|wav)(\?|$|#))"));
+                        res.kind = (al.find(".m3u8") != std::string::npos) ? "hls" : (isAud ? "audio" : "video");
+                        res.provider = res.kind == "hls" ? "HTML5 HLS" : (isAud ? "HTML5 Audio" : "HTML5 Video");
                         res.directUrl = absU;
                         res.playUrl = makeProxyUrl(proxyBase, absU, inputUrl);
+                        if (isAud) {
+                            res.audioDirectUrl = absU;
+                            res.audioPlayUrl = res.playUrl;
+                        }
                         res.embedUrl = res.playUrl;
                         return res;
                     }
@@ -540,19 +551,24 @@ public:
                 if (std::regex_search(htmlUnesc, mm, reMetaRev) && mm.size() > 1 && inspectMetaVal(mm[1].str())) return res;
             } catch (...) {}
 
-            // 3c. JSON-LD contentUrl / embedUrl or inline JS .m3u8 / .mp4 stream URLs
+            // 3c. JSON-LD contentUrl / embedUrl or inline JS .m3u8 / .mp4 / .webm / audio stream URLs
             try {
-                std::regex reStream(R"((https?://[^"'\s<>\\]+\.(?:m3u8|mp4|webm)(?:\?[^"'\s<>\\]*)?))", std::regex::icase);
+                std::regex reStream(R"((https?://[^"'\s<>\\]+\.(?:m3u8|mp4|webm|mp3|m4a|ogg|aac|flac|wav)(?:\?[^"'\s<>\\]*)?))", std::regex::icase);
                 std::sregex_iterator it(htmlUnesc.begin(), htmlUnesc.end(), reStream);
                 std::sregex_iterator end;
                 for (; it != end; ++it) {
                     std::string cand = (*it)[1].str();
                     std::string cl = toLowerAscii(cand);
                     if (cl.find("preview") != std::string::npos && cl.find("main") == std::string::npos) continue;
-                    res.kind = (cl.find(".m3u8") != std::string::npos) ? "hls" : "video";
-                    res.provider = res.kind == "hls" ? "Extracted HLS" : "Extracted MP4";
+                    bool isAud = std::regex_search(cl, std::regex(R"(\.(mp3|m4a|ogg|aac|flac|wav)(\?|$|#))"));
+                    res.kind = (cl.find(".m3u8") != std::string::npos) ? "hls" : (isAud ? "audio" : "video");
+                    res.provider = res.kind == "hls" ? "Extracted HLS" : (isAud ? "Extracted Audio" : "Extracted MP4");
                     res.directUrl = cand;
                     res.playUrl = makeProxyUrl(proxyBase, cand, inputUrl);
+                    if (isAud) {
+                        res.audioDirectUrl = cand;
+                        res.audioPlayUrl = res.playUrl;
+                    }
                     res.embedUrl = res.playUrl;
                     return res;
                 }
@@ -638,6 +654,15 @@ public:
                     if (!t.empty()) res.title = t;
                 }
             }
+            size_t psPos = 0;
+            if (res.error.empty() && findJsonKeyPos(resp, "playabilityStatus", psPos)) {
+                std::string ps = extractJsonObjectSlice(resp, psPos);
+                std::string stStr = extractJsonString(ps, "status");
+                if (!stStr.empty() && stStr != "OK") {
+                    std::string rsn = extractJsonString(ps, "reason");
+                    if (!rsn.empty()) res.error = rsn;
+                }
+            }
             size_t sdPos = 0;
             if (!findJsonKeyPos(resp, "streamingData", sdPos)) return false;
             std::string sd = extractJsonObjectSlice(resp, sdPos);
@@ -645,7 +670,7 @@ public:
 
             std::string hlsUrl = extractJsonString(sd, "hlsManifestUrl");
             std::string bestVideoUrl;
-            int bestVideoH = -1;
+            int bestVideoScore = -1;
             std::string bestAudioUrl;
             int bestAudioScore = -1;
 
@@ -665,9 +690,10 @@ public:
                     std::string mime = toLowerAscii(extractJsonString(obj, "mimeType"));
                     int h = extractJsonInt(obj, "height", 0);
                     int br = extractJsonInt(obj, "bitrate", 0);
-                    if (isMuxed && mime.rfind("video/mp4", 0) == 0) {
-                        if (h > bestVideoH || (h == bestVideoH && bestVideoUrl.empty())) {
-                            bestVideoH = h;
+                    if (isMuxed && (mime.rfind("video/mp4", 0) == 0 || mime.rfind("video/webm", 0) == 0)) {
+                        int score = h * 100 + (mime.rfind("video/mp4", 0) == 0 ? 50 : 0);
+                        if (score > bestVideoScore || bestVideoUrl.empty()) {
+                            bestVideoScore = score;
                             bestVideoUrl = u;
                         }
                     } else if (!isMuxed && mime.rfind("audio/", 0) == 0) {
@@ -684,6 +710,7 @@ public:
 
             if (bestVideoUrl.empty() && hlsUrl.empty() && bestAudioUrl.empty()) return false;
 
+            res.error.clear();
             res.uaProfile = uaProf;
             if (!bestAudioUrl.empty()) {
                 res.audioDirectUrl = bestAudioUrl;
@@ -721,6 +748,11 @@ public:
             std::string("{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":") +
             jsonEscape(videoId) + ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
         if (tryClient("vr", vrBody)) return true;
+
+        std::string andBody =
+            std::string("{\"context\":{\"client\":{\"clientName\":\"ANDROID\",\"clientVersion\":\"19.29.37\",\"deviceMake\":\"Google\",\"deviceModel\":\"Pixel 8 Pro\",\"osName\":\"Android\",\"osVersion\":\"14\",\"androidSdkVersion\":34,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":") +
+            jsonEscape(videoId) + ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+        if (tryClient("android", andBody)) return true;
 
         std::string iosBody =
             std::string("{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.03.02\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.2.1.22C161\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":") +
@@ -858,10 +890,23 @@ public:
         }
         std::string sig = extractJsonString(resp, "signature");
         std::string tok = extractJsonString(resp, "value");
-        if (sig.empty() || tok.empty()) return false;
+        if (sig.empty() || tok.empty()) {
+            res.error = isVod ? "twitch_vod_unavailable" : "twitch_offline";
+            return false;
+        }
         std::string usher = isVod
             ? ("https://usher.ttvnw.net/vod/" + urlEncode(id) + ".m3u8?allow_source=true&sig=" + urlEncode(sig) + "&token=" + urlEncode(tok))
             : ("https://usher.ttvnw.net/api/channel/hls/" + urlEncode(toLowerAscii(id)) + ".m3u8?allow_source=true&fast_bread=true&sig=" + urlEncode(sig) + "&token=" + urlEncode(tok));
+        // Probe usher manifest HTTP status so offline channels report clearly instead of mounting a broken stream
+        HttpOpenResult probe;
+        if (openWinHttpGet(usher, "https://www.twitch.tv/", "", probe, userAgentForProfile("web"))) {
+            DWORD st = probe.statusCode;
+            closeHttp(probe);
+            if (st == 404 || st == 410) {
+                res.error = isVod ? "twitch_vod_unavailable" : "twitch_offline";
+                return false;
+            }
+        }
         res.kind = "hls";
         res.provider = isVod ? "Twitch VOD" : "Twitch";
         res.directUrl = usher;
@@ -869,33 +914,136 @@ public:
         return true;
     }
 
-    static bool extractSoundCloudStream(const std::string& html, const std::string& pageUrl, const std::string& proxyBase, ResolvedMedia& res) {
-        if (html.empty()) return false;
-        std::string un = unescapeHtmlAndJs(html);
-        std::smatch sm;
-        std::string transUrl;
-        if (std::regex_search(un, sm, std::regex(R"((https://api-v2\.soundcloud\.com/media/soundcloud:tracks:[^"'\s<>\\]+/stream/(?:progressive|hls)))", std::regex::icase))) {
-            transUrl = sm[1].str();
+    static std::string& cachedSoundCloudClientId() {
+        static std::string cid;
+        return cid;
+    }
+    static std::mutex& soundCloudCidMutex() {
+        static std::mutex m;
+        return m;
+    }
+
+    static std::string acquireSoundCloudClientId(const std::string& htmlHint) {
+        {
+            std::lock_guard<std::mutex> lk(soundCloudCidMutex());
+            if (!cachedSoundCloudClientId().empty()) return cachedSoundCloudClientId();
         }
-        if (transUrl.empty()) return false;
-        std::string cid;
-        if (std::regex_search(un, sm, std::regex(R"(client_id\s*[:=]\s*["']([A-Za-z0-9]{20,40})["'])"))) {
-            cid = sm[1].str();
-        }
-        if (!cid.empty()) {
-            std::string fU, ct, jBody;
-            std::string reqU = transUrl + (transUrl.find('?') == std::string::npos ? "?" : "&") + "client_id=" + urlEncode(cid);
-            if (fetchBoundedHttp(reqU, "https://soundcloud.com/", "", fU, ct, jBody, 262144) && !jBody.empty()) {
-                std::string audioU = extractJsonString(jBody, "url");
-                if (!audioU.empty() && audioU.rfind("http", 0) == 0) {
-                    res.kind = (toLowerAscii(audioU).find(".m3u8") != std::string::npos) ? "hls" : "audio";
-                    res.provider = "SoundCloud";
-                    res.directUrl = audioU;
-                    res.playUrl = makeProxyUrl(proxyBase, audioU, pageUrl, "web");
-                    res.audioDirectUrl = audioU;
-                    res.audioPlayUrl = res.playUrl;
-                    return true;
+        std::string found;
+        auto scanForCid = [&](const std::string& text) -> std::string {
+            try {
+                std::smatch sm;
+                if (std::regex_search(text, sm, std::regex(R"(client_id\s*[:=]\s*["']([A-Za-z0-9]{20,40})["'])"))) {
+                    return sm[1].str();
                 }
+            } catch (...) {}
+            return {};
+        };
+        if (!htmlHint.empty()) found = scanForCid(htmlHint);
+        auto scanScriptsInHtml = [&](const std::string& h) {
+            if (!found.empty() || h.empty()) return;
+            std::vector<std::string> scripts;
+            try {
+                std::regex reSc(R"(src=["'](https://a-v2\.sndcdn\.com/assets/[^"']+\.js)["'])", std::regex::icase);
+                std::sregex_iterator it(h.begin(), h.end(), reSc);
+                std::sregex_iterator end;
+                for (; it != end; ++it) scripts.push_back((*it)[1].str());
+            } catch (...) {}
+            int tried = 0;
+            for (auto rit = scripts.rbegin(); rit != scripts.rend() && tried < 6 && found.empty(); ++rit, ++tried) {
+                std::string fU, ct, jsBody;
+                if (fetchBoundedHttp(*rit, "https://soundcloud.com/", "", fU, ct, jsBody, 1572864) && !jsBody.empty()) {
+                    found = scanForCid(jsBody);
+                }
+            }
+        };
+        scanScriptsInHtml(htmlHint);
+        if (found.empty()) {
+            std::string fU, ct, discHtml;
+            if (fetchBoundedHttp("https://soundcloud.com/discover", "https://soundcloud.com/", "", fU, ct, discHtml, 1048576)) {
+                scanScriptsInHtml(discHtml);
+            }
+        }
+        if (!found.empty()) {
+            std::lock_guard<std::mutex> lk(soundCloudCidMutex());
+            cachedSoundCloudClientId() = found;
+        }
+        return found;
+    }
+
+    static bool extractSoundCloudStream(const std::string& html, const std::string& pageUrl, const std::string& proxyBase, ResolvedMedia& res) {
+        std::string cid = acquireSoundCloudClientId(html);
+        if (cid.empty()) {
+            res.error = "soundcloud_client_id_unavailable";
+            return false;
+        }
+
+        // First resolve track metadata + transcodings via SoundCloud API v2
+        std::string cleanPageUrl = pageUrl;
+        size_t qPos = cleanPageUrl.find('?');
+        if (qPos != std::string::npos) cleanPageUrl = cleanPageUrl.substr(0, qPos);
+
+        std::string progUrl, hlsUrl, anyUrl;
+        bool sawEncryptedOnly = false;
+        std::string rfU, rCt, rBody;
+        std::string resolveApi = "https://api-v2.soundcloud.com/resolve?url=" + urlEncode(cleanPageUrl) + "&client_id=" + urlEncode(cid);
+        if (fetchBoundedHttp(resolveApi, "https://soundcloud.com/", "", rfU, rCt, rBody, 524288) && !rBody.empty()) {
+            std::string t = extractJsonString(rBody, "title");
+            if (!t.empty()) res.title = t;
+            size_t tcPos = 0;
+            if (findJsonKeyPos(rBody, "transcodings", tcPos) && tcPos < rBody.size() && rBody[tcPos] == '[') {
+                size_t p = tcPos + 1;
+                while (p < rBody.size()) {
+                    while (p < rBody.size() && (rBody[p] == ' ' || rBody[p] == ',' || rBody[p] == '\n' || rBody[p] == '\r' || rBody[p] == '\t')) ++p;
+                    if (p >= rBody.size() || rBody[p] == ']') break;
+                    if (rBody[p] != '{') { ++p; continue; }
+                    std::string obj = extractJsonObjectSlice(rBody, p);
+                    if (obj.empty()) break;
+                    p += obj.size();
+                    std::string u = extractJsonString(obj, "url");
+                    std::string proto = toLowerAscii(extractJsonString(obj, "protocol"));
+                    if (u.empty()) continue;
+                    if (proto == "progressive") {
+                        if (progUrl.empty()) progUrl = u;
+                    } else if (proto == "hls") {
+                        if (hlsUrl.empty()) hlsUrl = u;
+                    } else if (proto.find("encrypted") != std::string::npos) {
+                        sawEncryptedOnly = true;
+                    } else if (anyUrl.empty()) {
+                        anyUrl = u;
+                    }
+                }
+            }
+        }
+
+        // Fallback: look for direct transcoding URL embedded in HTML
+        if (progUrl.empty() && hlsUrl.empty() && anyUrl.empty() && !html.empty()) {
+            std::string un = unescapeHtmlAndJs(html);
+            std::smatch sm;
+            if (std::regex_search(un, sm, std::regex(R"((https://api-v2\.soundcloud\.com/media/soundcloud:tracks:[^"'\s<>\\]+/stream/(?:progressive|hls)))", std::regex::icase))) {
+                anyUrl = sm[1].str();
+            }
+        }
+
+        std::string picked = !progUrl.empty() ? progUrl : (!hlsUrl.empty() ? hlsUrl : anyUrl);
+        if (picked.empty()) {
+            if (sawEncryptedOnly) res.error = "soundcloud_go_drm";
+            return false;
+        }
+
+        std::string fU, ct, jBody;
+        std::string reqU = picked + (picked.find('?') == std::string::npos ? "?" : "&") + "client_id=" + urlEncode(cid);
+        if (fetchBoundedHttp(reqU, "https://soundcloud.com/", "", fU, ct, jBody, 262144) && !jBody.empty()) {
+            std::string audioU = extractJsonString(jBody, "url");
+            if (!audioU.empty() && audioU.rfind("http", 0) == 0) {
+                bool isHls = (toLowerAscii(audioU).find(".m3u8") != std::string::npos) || (!hlsUrl.empty() && picked == hlsUrl);
+                res.kind = isHls ? "hls" : "audio";
+                res.provider = "SoundCloud";
+                res.directUrl = audioU;
+                res.playUrl = makeProxyUrl(proxyBase, audioU, pageUrl, "web");
+                res.audioDirectUrl = audioU;
+                res.audioPlayUrl = res.playUrl;
+                res.error.clear();
+                return true;
             }
         }
         return false;
@@ -1343,6 +1491,29 @@ private:
             qs = fullPath.substr(qPos + 1);
         }
 
+        if (route == "/hls.js") {
+            std::string js = getCachedHlsJs();
+            if (js.empty()) {
+                const char* errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                sendAll(cs, errResp, std::strlen(errResp));
+                closesocket(cs);
+                return;
+            }
+            std::ostringstream hdr;
+            hdr << "HTTP/1.1 200 OK\r\n"
+                << "Content-Type: application/javascript; charset=utf-8\r\n"
+                << "Content-Length: " << js.size() << "\r\n"
+                << "Access-Control-Allow-Origin: *\r\n"
+                << "Cross-Origin-Resource-Policy: cross-origin\r\n"
+                << "Cache-Control: public, max-age=86400\r\n"
+                << "Connection: close\r\n\r\n";
+            std::string hs = hdr.str();
+            sendAll(cs, hs.data(), hs.size());
+            sendAll(cs, js.data(), js.size());
+            closesocket(cs);
+            return;
+        }
+
         std::string targetUrl = queryParam(qs, "u");
         std::string refUrl = queryParam(qs, "r");
         std::string uaProf = queryParam(qs, "ua");
@@ -1397,6 +1568,20 @@ private:
                       tLow.find(".m3u8") != std::string::npos);
 
         if (isHls) {
+            DWORD stCode = h.statusCode ? h.statusCode : 200;
+            if (stCode >= 400) {
+                closeHttp(h);
+                std::ostringstream hdr;
+                hdr << "HTTP/1.1 " << stCode << " Error\r\n"
+                    << "Access-Control-Allow-Origin: *\r\n"
+                    << "Cross-Origin-Resource-Policy: cross-origin\r\n"
+                    << "Content-Length: 0\r\n"
+                    << "Connection: close\r\n\r\n";
+                std::string hs = hdr.str();
+                sendAll(cs, hs.data(), hs.size());
+                closesocket(cs);
+                return;
+            }
             std::string pl;
             char pbuf[16384];
             DWORD avail = 0;
@@ -1456,7 +1641,27 @@ private:
         closesocket(cs);
     }
 
+    std::string getCachedHlsJs() {
+        std::lock_guard<std::mutex> lk(hlsMtx_);
+        if (!hlsJsCache_.empty()) return hlsJsCache_;
+        static const char* kCdns[] = {
+            "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js",
+            "https://unpkg.com/hls.js@1/dist/hls.min.js",
+            "https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"
+        };
+        for (const char* u : kCdns) {
+            std::string fU, ct, body;
+            if (fetchBoundedHttp(u, "", "", fU, ct, body, 1572864) && body.size() > 50000) {
+                hlsJsCache_ = std::move(body);
+                return hlsJsCache_;
+            }
+        }
+        return {};
+    }
+
     std::mutex mtx_;
+    std::mutex hlsMtx_;
+    std::string hlsJsCache_;
     std::atomic<bool> running_{false};
     std::atomic<int> port_{0};
     std::atomic<uintptr_t> listenSock_{static_cast<uintptr_t>(INVALID_SOCKET)};
