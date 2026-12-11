@@ -362,7 +362,16 @@
     "Discord-оболочка поверх Яндекс Телемоста. Создайте свой канал или вступите по приглашению.": "Discord-style shell over Yandex Telemost. Create a channel or join by invite link.",
     "Подключение к комнате Яндекс Телемоста...": "Connecting to Yandex Telemost room...",
     "Вы в голосовой комнате. Видео и демонстрация экрана отображаются здесь.": "You are in the voice room. Video and screen sharing appear here.",
-    "Стрим и видео транслируются в окне Telemost": "Stream & video are shown in the Telemost window"
+    "Стрим и видео транслируются в окне Telemost": "Stream & video are shown in the Telemost window",
+    "📺 Трансляции": "📺 Streams",
+    "Трансляции": "Streams",
+    "В ЭФИРЕ": "LIVE",
+    "Смотреть трансляцию": "Watch Stream",
+    "Активные трансляции": "Active Streams",
+    "Сейчас никто не стримит": "No active streams right now",
+    "Начать стрим": "Start Stream",
+    "Получаем видеопоток…": "Resolving video stream…",
+    "Тяните границу чата мышью или настройте ползунком (220–620 px)": "Drag the chat border or use the slider (220–620 px)"
   };
 
   const DICT_EN_LOWER = Object.create(null);

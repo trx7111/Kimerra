@@ -31,10 +31,10 @@
   --tc-border-strong: rgba(255, 255, 255, 0.13);
   --tc-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   --tc-font: 'gg sans', 'Segoe UI', 'YS Text', system-ui, -apple-system, sans-serif;
-  --tc-sidebar-width: 244px;
-  --tc-chat-width: 356px;
-  --tc-ui-scale: 1;
-  --tc-settings-left: 312px;
+  --tc-sidebar-width: 270px;
+  --tc-chat-width: 270px;
+  --tc-ui-scale: 1.25;
+  --tc-settings-left: 428px;
   --tc-settings-top: 0px;
 }
 
@@ -1123,7 +1123,7 @@ body.tc-active .yamb-Main {
   order: 6;
   flex: 0 0 var(--tc-chat-width) !important;
   width: var(--tc-chat-width) !important;
-  min-width: 240px !important;
+  min-width: 220px !important;
   max-width: 620px !important;
   height: 100% !important;
   border-left: 1px solid var(--tc-border) !important;
@@ -1235,7 +1235,7 @@ body.tc-active .tc-stage-grid {
   top: var(--tc-settings-top, 0px);
   right: 0;
   bottom: 0;
-  left: var(--tc-settings-left, 312px);
+  left: var(--tc-settings-left, 428px);
   z-index: 99960;
   display: none;
   background: var(--tc-bg-stage);
@@ -1243,8 +1243,14 @@ body.tc-active .tc-stage-grid {
   box-shadow: none;
   font-family: var(--tc-font);
   color: var(--tc-text-primary);
-  zoom: var(--tc-ui-scale);
+  zoom: 1;
+  overflow: hidden;
   animation: tc-fade-in 0.14s ease;
+}
+#tc-settings-root .tc-settings-nav,
+#tc-settings-root .tc-settings-content,
+#tc-settings-root .tc-esc-close {
+  zoom: var(--tc-ui-scale);
 }
 #tc-settings-root.open { display: flex; }
 @keyframes tc-fade-in { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: translateX(0); } }
@@ -2962,3 +2968,127 @@ body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
 #tc-poke-flash.sz-sm .tc-poke-txt { font-size: 13px; }
 #tc-poke-flash.sz-lg .tc-poke-emo { font-size: 56px; }
 #tc-poke-flash.sz-lg .tc-poke-txt { font-size: 26px; }
+
+/* Streams Gallery Tab */
+.tc-act-badge {
+  background: var(--tc-red);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 999px;
+  line-height: 1.2;
+}
+.tc-streams-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 16px;
+  padding: 20px;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  align-content: start;
+  background: #111214;
+}
+.tc-stream-card {
+  position: relative;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #1e1f22;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  display: flex;
+  flex-direction: column;
+}
+.tc-stream-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--tc-blurple);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+.tc-stream-card-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #090a0c;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.tc-stream-card-preview video,
+.tc-stream-card-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.tc-stream-card-badges {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 2;
+}
+.tc-stream-res-pill {
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(17, 18, 20, 0.82);
+  color: #e5e7eb;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+.tc-stream-live-pill {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #da373c;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.tc-stream-card-cta {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.36);
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  z-index: 2;
+}
+.tc-stream-card:hover .tc-stream-card-cta {
+  opacity: 1;
+}
+.tc-stream-card-cta span {
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--tc-blurple);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 700;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+.tc-stream-card-foot {
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--tc-bg-sidebar);
+}
+.tc-streams-empty {
+  grid-column: 1 / -1;
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  color: var(--tc-text-muted);
+}

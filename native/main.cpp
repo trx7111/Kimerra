@@ -260,6 +260,7 @@ std::wstring buildChildEnvironment(int cdpPort, bool gpuAccel, const std::wstrin
     // Bind CDP strictly to loopback and disable SSDP/mDNS UPnP sockets so Windows Firewall stays silent
     std::wstring flags =
         L"--remote-debugging-address=127.0.0.1 "
+        L"--autoplay-policy=no-user-gesture-required "
         L"--disable-features=MediaRouter,DialMediaRouteProvider,GlobalMediaControls,WebRtcHideLocalIpsWithMdns "
         L"--disable-component-update --no-pings";
     if (gpuAccel) {
@@ -376,9 +377,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    tc::MediaProxyServer mediaProxy;
+    mediaProxy.start();
+
     std::string bootstrapScript =
         std::string("window.__TC_NATIVE__={mode:\"cdp\",version:\"") + tc::YT_APP_VERSION +
         "\",appName:\"Kimerra\",isPortable:" + (tc::YT_IS_PORTABLE ? "true" : "false") +
+        ",mediaProxyPort:" + std::to_string(mediaProxy.port()) +
         ",repo:\"" + tc::YT_GITHUB_REPO + "\"};\n" +
         "window.__TC_CSS__=" + tc::jsonEscape(cssPayload) + ";\n" +
         jsPayload;
@@ -473,8 +478,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     tc::HotkeyManager hotkeys;
     tc::GameDetector gameDetector;
     tc::RemoteInputInjector remoteInput;
-    tc::MediaProxyServer mediaProxy;
-    mediaProxy.start();
+    hdStream.setEvalCallback([&](const std::string& js) { cdp.evalJs(js); });
     hotkeys.start(
         [&](const std::string& action, bool isDown) {
             if (isDown && action == "toggle_window") {
@@ -631,6 +635,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (path == "/api/media/resolve") {
             std::string mUrl = tc::extractJsonString(body, "url");
             return mediaProxy.resolveMediaUrlJson(mUrl);
+        }
+        if (path == "/api/media/chunk") {
+            return mediaProxy.fetchMediaChunkJson(body);
         }
         if (path == "/api/auth/ready") {
             callMgr.setAuthReady(true);

@@ -43,6 +43,7 @@ private:
     std::string activeWsUrl_;
     std::thread worker_;
     std::unordered_set<std::string> servedTargets_;
+    std::atomic<bool> initialBypassReloaded_{false};
 };
 
 } // namespace tc

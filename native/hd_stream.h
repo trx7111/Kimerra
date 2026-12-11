@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -26,6 +27,7 @@ public:
 
     void start(HICON appIcon);
     void stop();
+    void setEvalCallback(std::function<void(const std::string&)> fn);
 
     std::string listSourcesJson(DWORD excludePid);
     std::string startCapture(const HdCaptureConfig& cfg, int cdpPort, const std::string& wsUrl);
@@ -68,6 +70,10 @@ private:
     int actualH_ = 0;
     std::string captureMode_;
     std::string lastError_;
+    std::string lastThumbDataUrl_;
+
+    std::mutex evalCbMtx_;
+    std::function<void(const std::string&)> evalCallback_;
 
     std::mutex wsMtx_;
     void* wsSess_ = nullptr;

@@ -184,6 +184,148 @@
     return { kind: "iframe", provider: "Web", url, embedUrl: url };
   }
 
+  // ---- Shared media helpers (Cinema + DJ) ----
+  const isLocalUrl = (u) => /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(String(u || ""));
+
+  // Removes machine-local (127.0.0.1 proxy) URLs before broadcasting media to peers: each
+  // client resolves the stream through its OWN native proxy (signed CDN links are per-IP).
+  function stripLocalMedia(m) {
+    if (!m || typeof m !== "object") return m;
+    const out = {};
+    for (const [k, v] of Object.entries(m)) {
+      if (typeof v === "string" && isLocalUrl(v)) continue;
+      if (k === "__pending") continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64 || "");
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+
+  // Last-resort playback path: pull the media through the native bridge (/api/media/chunk) in
+  // 512 KB ranges and play it from a Blob URL. Works even if the page cannot reach the local
+  // proxy port (CORS/CORP/CSP) or the CDN rejects the browser's request headers.
+  function attachCdpBlobFallback(mediaEl, directUrl, referer, uaProfile, onFail) {
+    if (!mediaEl || !directUrl || !NS.Api || typeof NS.Api.nativeMediaChunk !== "function") {
+      if (onFail) onFail();
+      return () => {};
+    }
+    let cancelled = false;
+    let blobUrl = null;
+    const parts = [];
+    let pos = 0;
+    let ctype = "video/mp4";
+    let attachedBytes = 0;
+    const MAX_BYTES = 600 * 1024 * 1024;
+    const swapBlob = (final) => {
+      if (cancelled) return;
+      const resumeAt = mediaEl.currentTime || 0;
+      const wasPlaying = !mediaEl.paused;
+      const next = URL.createObjectURL(new Blob(parts, { type: ctype }));
+      const prev = blobUrl;
+      blobUrl = next;
+      attachedBytes = pos;
+      mediaEl.__tcBlobFallback = true;
+      mediaEl.src = next;
+      const onMeta = () => {
+        mediaEl.removeEventListener("loadedmetadata", onMeta);
+        try { if (resumeAt > 0) mediaEl.currentTime = resumeAt; } catch (_) {}
+        if (wasPlaying || mediaEl.autoplay) mediaEl.play().catch(() => {});
+      };
+      mediaEl.addEventListener("loadedmetadata", onMeta);
+      if (prev) setTimeout(() => { try { URL.revokeObjectURL(prev); } catch (_) {} }, 4000);
+      if (final) mediaEl.dataset.tcBlobComplete = "1";
+    };
+    (async () => {
+      let fails = 0;
+      while (!cancelled && pos < MAX_BYTES) {
+        let r = null;
+        try {
+          r = await NS.Api.nativeMediaChunk({ url: directUrl, referer: referer || "", ua: uaProfile || "", start: pos, length: 524288 });
+        } catch (_) { r = null; }
+        if (cancelled) return;
+        if (!r || !r.ok || (r.status && r.status >= 400)) {
+          if (++fails >= 3) { if (!parts.length && onFail) onFail(); break; }
+          await new Promise((res) => setTimeout(res, 400));
+          continue;
+        }
+        fails = 0;
+        if (r.contentType && /^(video|audio)\//i.test(r.contentType)) ctype = r.contentType.split(";")[0];
+        const bytes = b64ToBytes(r.dataB64);
+        if (bytes.length) { parts.push(bytes); pos += bytes.length; }
+        const firstAttach = !blobUrl && pos >= 3 * 1024 * 1024;
+        const growAttach = blobUrl && pos - attachedBytes >= 24 * 1024 * 1024 &&
+          (mediaEl.paused || (mediaEl.duration && mediaEl.buffered.length && mediaEl.currentTime > mediaEl.buffered.end(mediaEl.buffered.length - 1) - 20));
+        if (r.eof || !bytes.length) { swapBlob(true); break; }
+        if (firstAttach || growAttach) swapBlob(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (blobUrl) { const u = blobUrl; setTimeout(() => { try { URL.revokeObjectURL(u); } catch (_) {} }, 1000); }
+    };
+  }
+
+  // HLS: uses native HLS if available, otherwise loads hls.js (several CDNs, CSP is bypassed by
+  // the native host). Returns a destroy function.
+  function attachHls(mediaEl, src, onFatal) {
+    if (mediaEl.canPlayType("application/vnd.apple.mpegurl")) {
+      mediaEl.src = src;
+      return () => {};
+    }
+    let inst = null;
+    let dead = false;
+    const start = () => {
+      if (dead) return true;
+      if (window.Hls && window.Hls.isSupported()) {
+        inst = new window.Hls({ enableWorker: true, lowLatencyMode: true, maxBufferLength: 30 });
+        inst.loadSource(src);
+        inst.attachMedia(mediaEl);
+        inst.on(window.Hls.Events.MANIFEST_PARSED, () => { mediaEl.play().catch(() => {}); });
+        inst.on(window.Hls.Events.ERROR, (_, data) => {
+          if (!data || !data.fatal) return;
+          if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) { try { inst.recoverMediaError(); return; } catch (_) {} }
+          if (onFatal) onFatal();
+        });
+        return true;
+      }
+      return false;
+    };
+    if (!start()) {
+      const cdns = [
+        "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js",
+        "https://unpkg.com/hls.js@1/dist/hls.min.js",
+        "https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"
+      ];
+      const tryCdn = (i) => {
+        if (dead) return;
+        if (window.Hls) { start(); return; }
+        if (i >= cdns.length) { mediaEl.src = src; return; }
+        const sc = document.createElement("script");
+        sc.src = cdns[i];
+        sc.onload = () => { if (!start()) tryCdn(i + 1); };
+        sc.onerror = () => { sc.remove(); tryCdn(i + 1); };
+        document.head.appendChild(sc);
+      };
+      tryCdn(0);
+    }
+    return () => {
+      dead = true;
+      if (inst) { try { inst.destroy(); } catch (_) {} inst = null; }
+    };
+  }
+
+  const fmtTime = (sec) => {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+    return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}` : `${m}:${String(ss).padStart(2, "0")}`;
+  };
+
   class ActivitiesEngine {
     constructor() {
       this.states = new Map(); // chatId -> { wb, cinema, dj }
@@ -199,6 +341,17 @@
       this.djLocalVol = Math.max(0, Math.min(100, parseInt(localStorage.getItem("tc_dj_local_vol") || "75", 10) || 75));
 
       this._mounted = null; // { chatId, tab, container, cleanup }
+      this._rtcSend = null;
+      this._djResolvedCache = new Map();
+      this._djHlsDestroy = null;
+      this._djBlobCancel = null;
+      this._djStallTimer = null;
+      this._djCurKey = "";
+      this._djActiveChatId = null;
+      this._djLocalFiles = new Map();
+      this._djOutPeers = new Map();
+      this._djInPeer = null;
+      this._djUiTick = null;
       this._djAudio = null;
       this._djCtx = null;
       this._djGain = null;
@@ -207,6 +360,15 @@
       this._djTimer = null;
       this._imgCache = new Map();
       this._danmakuLaneCursor = 0;
+    }
+
+    setSignalSender(fn) {
+      this._rtcSend = typeof fn === "function" ? fn : null;
+    }
+
+    calcDjPos(d) {
+      if (!d) return 0;
+      return Math.max(0, (Number(d.baseTimeSec) || 0) + (d.playing && d.updatedAtMs ? (Date.now() - d.updatedAtMs) / 1000 : 0));
     }
 
     getCatalog() {
@@ -284,9 +446,27 @@
 
     _stopDjAudio() {
       if (this._djTimer) { clearInterval(this._djTimer); this._djTimer = null; }
+      if (this._djStallTimer) { clearTimeout(this._djStallTimer); this._djStallTimer = null; }
+      if (this._djHlsDestroy) { try { this._djHlsDestroy(); } catch {} this._djHlsDestroy = null; }
+      if (this._djBlobCancel) { try { this._djBlobCancel(); } catch {} this._djBlobCancel = null; }
+      this._djCurKey = "";
+      this._djActiveChatId = null;
       if (this._djAudio) {
         try { this._djAudio.pause(); this._djAudio.src = ""; } catch {}
         this._djAudio = null;
+      }
+      if (this._djOutPeers) {
+        for (const ep of this._djOutPeers.values()) {
+          try { ep.pc && ep.pc.close(); } catch {}
+        }
+        this._djOutPeers.clear();
+      }
+      if (this._djInPeer) {
+        try { this._djInPeer.pc && this._djInPeer.pc.close(); } catch {}
+        if (this._djInPeer.audioEl) {
+          try { this._djInPeer.audioEl.pause(); this._djInPeer.audioEl.srcObject = null; this._djInPeer.audioEl.remove(); } catch {}
+        }
+        this._djInPeer = null;
       }
       this._removeDjEmbed();
       if (this._djSrcNode) { try { this._djSrcNode.disconnect(); } catch {} this._djSrcNode = null; }
@@ -325,6 +505,7 @@
         if (this._applyOp(chatId, d, am.fromGuid, view, true)) changed = true;
       }
       if (changed) {
+        this.syncRoomPlayback(chatId);
         if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
           try { this._mounted.onSync(); } catch {}
         }
@@ -333,12 +514,18 @@
     }
 
     handleRtcSignal(chatId, fromGuid, pkt) {
-      if (!pkt || pkt.kind !== "act" || !pkt.op) return;
+      if (!pkt || pkt.kind !== "act") return;
+      if (pkt.sub === "dj-rtc") {
+        this._handleDjRtcSignal(chatId, fromGuid, pkt);
+        return;
+      }
+      if (!pkt.op) return;
       const op = pkt.op;
       if (op.id && this.seenOps.has(op.id)) return;
       if (op.id) this.seenOps.add(op.id);
       const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
       if (this._applyOp(chatId, op, fromGuid, view, false)) {
+        if (op.tab === "dj") this.syncRoomPlayback(chatId);
         if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
           try { this._mounted.onSync(); } catch {}
         }
@@ -351,6 +538,7 @@
       this.seenOps.add(op.id);
       const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
       this._applyOp(chatId, op, myGuid, view, false);
+      if (tab === "dj") this.syncRoomPlayback(chatId);
       if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
         try { this._mounted.onSync(op); } catch {}
       }
@@ -358,6 +546,18 @@
         NS.Sync.sendActivityMessage(chatId, op).catch(() => {});
       }
       return op;
+    }
+
+    syncRoomPlayback(chatId) {
+      if (!chatId) return;
+      const inRoom = !!(NS.Sync && NS.Sync.voiceChannelId === chatId && NS.Sync.activeRoomId);
+      const djMounted = !!(this._mounted && this._mounted.chatId === chatId && this._mounted.tab === "dj");
+      if ((!inRoom && !djMounted) || this.isMuted(chatId, "dj")) {
+        if (this._djActiveChatId === chatId) this._stopDjAudio();
+        return;
+      }
+      const d = this.getState(chatId).dj;
+      this._syncDjAudioElement(chatId, d);
     }
 
     _canControlDj(chatId, actorGuid, view) {
@@ -443,8 +643,13 @@
         if (op.a === "add" && op.track && op.track.url) {
           if (!d.queue.some((t) => t.id === op.track.id)) {
             d.queue.push(op.track);
-            if (d.queue.length === 1 && !d.playing) {
+            if (d.queue.length === 1) {
               d.index = 0;
+              if ((op.playing === true || op.autoPlay !== false) && !isHistorical) {
+                d.playing = true;
+                d.baseTimeSec = 0;
+                d.updatedAtMs = Number(op.ts || now);
+              }
             }
             return true;
           }
@@ -453,8 +658,15 @@
           if (actor && view && !this._canControlDj(chatId, actor, view)) {
             return false;
           }
+          const idxChanged = (typeof op.index === "number" && op.index >= 0 && op.index < d.queue.length && op.index !== d.index);
           if (typeof op.index === "number" && op.index >= 0 && op.index < d.queue.length) d.index = op.index;
-          if (typeof op.playing === "boolean") d.playing = op.playing;
+          if (idxChanged && typeof op.t !== "number") d.baseTimeSec = 0;
+          if (typeof op.playing === "boolean") {
+            if (op.playing !== d.playing && typeof op.t !== "number") {
+              d.baseTimeSec = this.calcDjPos(d);
+            }
+            d.playing = op.playing;
+          }
           if (typeof op.t === "number") d.baseTimeSec = Math.max(0, op.t);
           if (typeof op.volume === "number") d.volume = Math.max(0, Math.min(100, op.volume));
           if (typeof op.shuffle === "boolean") d.shuffle = op.shuffle;
@@ -1211,6 +1423,10 @@
       let suppressVidEventsUntil = 0;
       let resolving = false;
       let hlsInstance = null;
+      let hlsDestroy = null;
+      let blobCancel = null;
+      let stallTimer = null;
+      let localRes = { url: null, media: null, pending: false };
 
       const myName = () => {
         const g = NS.Api.getMyGuid();
@@ -1245,6 +1461,9 @@
           try { hlsInstance.destroy(); } catch {}
           hlsInstance = null;
         }
+        if (hlsDestroy) { try { hlsDestroy(); } catch {} hlsDestroy = null; }
+        if (blobCancel) { try { blobCancel(); } catch {} blobCancel = null; }
+        if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
         const slot = containerEl.querySelector("#tc-cin-player-slot");
         if (!slot) return;
         const vid = slot.querySelector("#tc-cin-video");
@@ -1330,16 +1549,62 @@
         }
       };
 
+      // Per-client stream resolution: every participant resolves the shared page URL through its
+      // own native extractor/proxy (signed CDN links and 127.0.0.1 proxy ports are per-machine).
+      const getLocalMedia = () => {
+        const url = c.url || "";
+        if (!url) return c.media || null;
+        const baseMedia = () => c.media || resolveMediaSource(url) || null;
+        if (localRes.url === url && localRes.media) return localRes.media;
+        if (localRes.url !== url) {
+          localRes = { url, media: null, pending: true };
+          const finish = (nat) => {
+            if (localRes.url !== url) return;
+            localRes.pending = false;
+            localRes.media = (nat && nat.ok && (nat.playUrl || nat.embedUrl || nat.directUrl))
+              ? { ...(baseMedia() || {}), ...nat, url }
+              : baseMedia();
+            if (slot.isConnected) { altStep = 0; render(true); }
+          };
+          if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
+            NS.Api.nativeMediaResolve(url).then(finish).catch(() => finish(null));
+          } else {
+            finish(null);
+          }
+        }
+        if (localRes.pending) return { ...stripLocalMedia(baseMedia() || {}), __pending: true };
+        return localRes.media || baseMedia();
+      };
+
+      const startBlobFallback = (vid, m) => {
+        const direct = m && (m.directUrl || (!isLocalUrl(m.playUrl) ? m.playUrl : ""));
+        if (!direct || vid.__tcBlobTried) return false;
+        vid.__tcBlobTried = true;
+        if (blobCancel) { try { blobCancel(); } catch {} }
+        blobCancel = attachCdpBlobFallback(vid, direct, m.finalUrl || m.url || "", m.uaProfile || "", () => {
+          const cands = buildCandidates(m);
+          if (cands.length > 1 && altStep < cands.length - 1) { altStep++; syncStageMedia(true); }
+        });
+        return true;
+      };
+
       const syncStageMedia = (forceRemount = false) => {
-        const m = c.media;
-        const cands = buildCandidates(m);
+        const m = getLocalMedia();
+        const cands = (m && m.__pending) ? [] : buildCandidates(m);
         const picked = cands.length ? cands[altStep % cands.length] : null;
-        const nextKey = picked ? `${c.url || ""}|${picked.mode}|${picked.src}` : "__empty__";
+        const nextKey = (m && m.__pending) ? `__pending__|${c.url || ""}` : (picked ? `${c.url || ""}|${picked.mode}|${picked.src}` : "__empty__");
 
         if (forceRemount || nextKey !== mountedKey) {
           destroyPlayerNode();
           mountedKey = nextKey;
-          if (!picked) {
+          if (m && m.__pending) {
+            slot.innerHTML = `
+              <div class="tc-cin-empty">
+                <div style="font-size:30px">⏳</div>
+                <div style="font-size:13px;color:var(--tc-text-muted)">${isEn() ? "Resolving video stream…" : "Получаем видеопоток…"}</div>
+              </div>
+            `;
+          } else if (!picked) {
             slot.innerHTML = `
               <div class="tc-cin-empty">
                 <div style="font-size:38px">🎬</div>
@@ -1350,46 +1615,38 @@
               </div>
             `;
           } else if (picked.mode === "video" || picked.mode === "hls") {
-            slot.innerHTML = `<video id="tc-cin-video" controls playsinline autoplay style="width:100%;height:100%;background:#000"></video>`;
+            slot.innerHTML = `<video id="tc-cin-video" playsinline autoplay preload="auto" style="width:100%;height:100%;background:#000;object-fit:contain"></video>`;
             const vid = slot.querySelector("#tc-cin-video");
-            const tryAttachHlsOrSrc = () => {
-              if (picked.mode === "hls" && !vid.canPlayType("application/vnd.apple.mpegurl")) {
-                const startHls = () => {
-                  if (window.Hls && window.Hls.isSupported()) {
-                    hlsInstance = new window.Hls();
-                    hlsInstance.loadSource(picked.src);
-                    hlsInstance.attachMedia(vid);
-                    hlsInstance.on(window.Hls.Events.ERROR, (_, data) => {
-                      if (data && data.fatal && cands.length > 1 && altStep < cands.length - 1) {
-                        altStep++;
-                        syncStageMedia(true);
-                      }
-                    });
-                    return true;
-                  }
-                  return false;
-                };
-                if (!startHls() && !document.getElementById("tc-hls-loader")) {
-                  const sc = document.createElement("script");
-                  sc.id = "tc-hls-loader";
-                  sc.src = "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js";
-                  sc.onload = () => { if (slot.contains(vid)) startHls(); };
-                  sc.onerror = () => {
-                    if (slot.contains(vid)) { vid.src = picked.src; }
-                  };
-                  document.head.appendChild(sc);
-                  return;
-                }
-              }
-              vid.src = picked.src;
-            };
-            tryAttachHlsOrSrc();
-            vid.onerror = () => {
+            const failOver = () => {
+              if (picked.mode === "video" && startBlobFallback(vid, m)) return;
               if (cands.length > 1 && altStep < cands.length - 1) {
                 altStep++;
                 syncStageMedia(true);
               }
             };
+            if (picked.mode === "hls") {
+              hlsDestroy = attachHls(vid, picked.src, failOver);
+            } else {
+              vid.src = picked.src;
+            }
+            vid.onerror = () => { if (!vid.__tcBlobFallback || !vid.dataset.tcBlobComplete) failOver(); };
+            // Stall watchdog: no decodable data within 9s -> native chunk bridge / next candidate.
+            stallTimer = setTimeout(() => {
+              stallTimer = null;
+              if (slot.contains(vid) && vid.readyState < 2) failOver();
+            }, 9000);
+            const updDur = () => {
+              const d = vid.duration;
+              if (isFinite(d) && d > 0) seekIn.max = String(Math.max(1, Math.floor(d)));
+            };
+            vid.onloadedmetadata = updDur;
+            vid.ondurationchange = updDur;
+            vid.ontimeupdate = () => {
+              if (document.activeElement !== seekIn) seekIn.value = String(Math.floor(vid.currentTime || 0));
+              const d = isFinite(vid.duration) ? vid.duration : 0;
+              timeLbl.textContent = d ? `${fmtTime(vid.currentTime)} / ${fmtTime(d)}` : fmtTime(vid.currentTime);
+            };
+            vid.onclick = () => playBtn.click();
             vid.onplay = () => {
               if (Date.now() < suppressVidEventsUntil || c.playing) return;
               this._sendOp(chatId, "cinema", { a: "ctrl", playing: true, t: vid.currentTime || 0, rate: vid.playbackRate || 1 });
@@ -1415,15 +1672,18 @@
         if (document.activeElement !== urlIn && c.url && !urlIn.value) urlIn.value = c.url;
         playBtn.textContent = c.playing ? (isEn() ? "⏸ Pause" : "⏸ Пауза") : (isEn() ? "▶ Play" : "▶ Играть");
         const pos = Math.round(calcPos());
+        const vidEl = slot.querySelector("#tc-cin-video");
+        const durS = vidEl && isFinite(vidEl.duration) && vidEl.duration > 0 ? vidEl.duration : 0;
+        if (durS) seekIn.max = String(Math.max(1, Math.floor(durS)));
         if (document.activeElement !== seekIn) seekIn.value = String(pos);
-        timeLbl.textContent = `${Math.floor(pos / 60)}:${String(pos % 60).padStart(2, "0")}`;
+        timeLbl.textContent = durS ? `${fmtTime(pos)} / ${fmtTime(durS)}` : fmtTime(pos);
         rateSel.value = String(c.rate || 1);
         dmTogBtn.classList.toggle("active", this.danmakuEnabled);
         dmTogBtn.textContent = `💬 Danmaku: ${this.danmakuEnabled ? (isEn() ? "On" : "Вкл") : (isEn() ? "Off" : "Выкл")}`;
         dmLayer.style.display = this.danmakuEnabled ? "block" : "none";
         dmLayer.classList.toggle("is-hidden", !this.danmakuEnabled);
 
-        const cands = buildCandidates(c.media);
+        const cands = buildCandidates((localRes.url === c.url && localRes.media) || c.media);
         if (altBtn) altBtn.style.display = cands.length > 1 ? "" : "none";
         if (srcChip) {
           if (c.media) {
@@ -1466,7 +1726,10 @@
         }
         altStep = 0;
         mountedKey = "__force__";
-        this._sendOp(chatId, "cinema", { a: "load", url: resolved.url || raw, media: resolved, title: resolved.title || resolved.provider, playing: true, t: 0, rate: 1, byName: myName() });
+        const sharedUrl = resolved.url || raw;
+        // Keep the locally resolved stream for us; peers get only portable fields and resolve themselves.
+        localRes = { url: sharedUrl, media: { ...resolved, url: sharedUrl }, pending: false };
+        this._sendOp(chatId, "cinema", { a: "load", url: sharedUrl, media: stripLocalMedia(resolved), title: resolved.title || resolved.provider, playing: true, t: 0, rate: 1, byName: myName() });
         render(true);
       };
 
@@ -1566,7 +1829,117 @@
     }
 
     // ==================== DJ DECK ====================
+    _getDjCaptureStream() {
+      if (!this._djAudio) return null;
+      try {
+        if (typeof this._djAudio.captureStream === "function") return this._djAudio.captureStream();
+        if (typeof this._djAudio.mozCaptureStream === "function") return this._djAudio.mozCaptureStream();
+      } catch (_) {}
+      try {
+        if (!this._djCaptureDest) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          this._djCaptureCtx = this._djCaptureCtx || new AC();
+          if (this._djCaptureCtx.state === "suspended") this._djCaptureCtx.resume().catch(() => {});
+          this._djCaptureSrc = this._djCaptureCtx.createMediaElementSource(this._djAudio);
+          this._djCaptureDest = this._djCaptureCtx.createMediaStreamDestination();
+          this._djCaptureSrc.connect(this._djCaptureDest);
+          this._djCaptureSrc.connect(this._djCaptureCtx.destination);
+        }
+        return this._djCaptureDest.stream;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async _handleDjRtcSignal(chatId, fromGuid, pkt) {
+      if (!pkt || !fromGuid || fromGuid === NS.Api.getMyGuid()) return;
+      const iceCfg = (NS.VoiceFx && NS.VoiceFx.getIceConfig && NS.VoiceFx.getIceConfig()) || {
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }]
+      };
+      const sendSig = (payload) => {
+        if (this._rtcSend) this._rtcSend(chatId, { kind: "act", sub: "dj-rtc", ...payload }).catch(() => {});
+      };
+      try {
+        if (pkt.t === "req" && pkt.trackId) {
+          if (!this._djLocalFiles.has(pkt.trackId) || !this._djAudio) return;
+          const prev = this._djOutPeers.get(fromGuid);
+          if (prev && prev.pc) { try { prev.pc.close(); } catch {} }
+          const pc = new RTCPeerConnection(iceCfg);
+          const stream = this._getDjCaptureStream();
+          if (stream) {
+            for (const tr of stream.getAudioTracks()) pc.addTrack(tr, stream);
+          }
+          const outEntry = { pc, trackId: pkt.trackId, iceBuf: [], iceTm: null };
+          this._djOutPeers.set(fromGuid, outEntry);
+          pc.onicecandidate = (e) => {
+            if (!e.candidate) return;
+            outEntry.iceBuf.push(e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+            if (!outEntry.iceTm) {
+              outEntry.iceTm = setTimeout(() => {
+                outEntry.iceTm = null;
+                if (outEntry.iceBuf.length) sendSig({ t: "ice", role: "out", trackId: pkt.trackId, cs: outEntry.iceBuf.splice(0, 12), to: fromGuid });
+              }, 80);
+            }
+          };
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          sendSig({ t: "offer", trackId: pkt.trackId, sdp: pc.localDescription.sdp, to: fromGuid });
+        } else if (pkt.t === "offer" && pkt.sdp && pkt.trackId) {
+          if (this._djInPeer) {
+            try { this._djInPeer.pc && this._djInPeer.pc.close(); } catch {}
+            if (this._djInPeer.audioEl) {
+              try { this._djInPeer.audioEl.pause(); this._djInPeer.audioEl.srcObject = null; this._djInPeer.audioEl.remove(); } catch {}
+            }
+          }
+          const pc = new RTCPeerConnection(iceCfg);
+          const audioEl = document.createElement("audio");
+          audioEl.autoplay = true;
+          audioEl.style.display = "none";
+          document.body.appendChild(audioEl);
+          const inEntry = { pc, fromGuid, trackId: pkt.trackId, audioEl, reqAt: Date.now(), iceBuf: [], iceTm: null };
+          this._djInPeer = inEntry;
+          pc.ontrack = (ev) => {
+            const st = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+            audioEl.srcObject = st;
+            const d = this.getState(chatId).dj;
+            const vol01 = (NS.Sync && NS.Sync.selfDeafened) ? 0 : Math.max(0, Math.min(1, (((d.volume ?? 75) / 100) * (this.djLocalVol / 100))));
+            audioEl.volume = vol01;
+            audioEl.muted = vol01 === 0;
+            if (d.playing) audioEl.play().catch(() => {});
+          };
+          pc.onicecandidate = (e) => {
+            if (!e.candidate) return;
+            inEntry.iceBuf.push(e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+            if (!inEntry.iceTm) {
+              inEntry.iceTm = setTimeout(() => {
+                inEntry.iceTm = null;
+                if (inEntry.iceBuf.length) sendSig({ t: "ice", role: "in", trackId: pkt.trackId, cs: inEntry.iceBuf.splice(0, 12), to: fromGuid });
+              }, 80);
+            }
+          };
+          await pc.setRemoteDescription({ type: "offer", sdp: pkt.sdp });
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          sendSig({ t: "answer", trackId: pkt.trackId, sdp: pc.localDescription.sdp, to: fromGuid });
+        } else if (pkt.t === "answer" && pkt.sdp) {
+          const out = this._djOutPeers.get(fromGuid);
+          if (out && out.pc && out.trackId === pkt.trackId) {
+            await out.pc.setRemoteDescription({ type: "answer", sdp: pkt.sdp });
+          }
+        } else if (pkt.t === "ice" && Array.isArray(pkt.cs)) {
+          const pc = pkt.role === "in" ? (this._djOutPeers.get(fromGuid)?.pc) : (this._djInPeer?.pc);
+          if (pc) {
+            for (const c of pkt.cs) {
+              pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
     _syncDjAudioElement(chatId, d) {
+      this._removeDjEmbed();
       if (this.isMuted(chatId, "dj")) {
         this._stopDjAudio();
         return;
@@ -1576,58 +1949,180 @@
         this._stopDjAudio();
         return;
       }
-      const volPct = Math.round(Math.max(0, Math.min(100, ((d.volume ?? 75) / 100) * this.djLocalVol)));
-      if (/youtube\.com|youtu\.be|soundcloud\.com/i.test(cur.url)) {
-        if (this._djAudio) { try { this._djAudio.pause(); this._djAudio.src = ""; } catch {} this._djAudio = null; }
-        if (!d.playing) {
-          const hostExisting = document.getElementById("tc-dj-embed-host");
-          const frExisting = hostExisting && hostExisting.querySelector("#tc-dj-embed-frame");
-          if (frExisting && /youtube\.com\/embed/i.test(frExisting.src)) {
-            try { frExisting.contentWindow && frExisting.contentWindow.postMessage(JSON.stringify({ event: "command", func: "pauseVideo", args: [] }), "*"); } catch {}
-          } else {
-            this._removeDjEmbed();
+      const inRoom = !!(NS.Sync && NS.Sync.voiceChannelId === chatId && NS.Sync.activeRoomId);
+      const djMounted = !!(this._mounted && this._mounted.chatId === chatId && this._mounted.tab === "dj");
+      if (!inRoom && !djMounted) {
+        this._stopDjAudio();
+        return;
+      }
+
+      this._djActiveChatId = chatId;
+      const vol01 = (NS.Sync && NS.Sync.selfDeafened)
+        ? 0
+        : Math.max(0, Math.min(1, ((Number(d.volume ?? 75) / 100) * (Number(this.djLocalVol ?? 75) / 100))));
+
+      // Peer's large local audio file shared over WebRTC relay (`tc-local://<trackId>`)
+      if (cur.url.startsWith("tc-local://")) {
+        const trackId = cur.url.slice("tc-local://".length);
+        const localRec = this._djLocalFiles.get(trackId);
+        if (localRec && localRec.blobUrl) {
+          if (this._djInPeer) {
+            try { this._djInPeer.pc && this._djInPeer.pc.close(); } catch {}
+            if (this._djInPeer.audioEl) { try { this._djInPeer.audioEl.pause(); this._djInPeer.audioEl.remove(); } catch {} }
+            this._djInPeer = null;
           }
+          if (!this._djAudio) {
+            this._djAudio = new Audio();
+            this._djAudio.preload = "auto";
+          }
+          const key = cur.id + "|" + localRec.blobUrl;
+          if (this._djCurKey !== key) {
+            if (this._djHlsDestroy) { try { this._djHlsDestroy(); } catch {} this._djHlsDestroy = null; }
+            if (this._djBlobCancel) { try { this._djBlobCancel(); } catch {} this._djBlobCancel = null; }
+            if (this._djStallTimer) { clearTimeout(this._djStallTimer); this._djStallTimer = null; }
+            this._djAudio.src = localRec.blobUrl;
+            this._djCurKey = key;
+            this._djAudio.onended = () => {
+              const st = this.getState(chatId).dj;
+              if (st.queue.length > 0 && (cur.addedByGuid === NS.Api.getMyGuid() || this._canControlDj(chatId, NS.Api.getMyGuid()))) {
+                const nextIdx = st.shuffle ? Math.floor(Math.random() * st.queue.length) : ((st.index + 1) % st.queue.length);
+                this._sendOp(chatId, "dj", { a: "ctrl", index: nextIdx, playing: true, t: 0 });
+              }
+            };
+          }
+          this._djAudio.volume = vol01;
+          this._djAudio.muted = vol01 === 0;
+          const targetT = this.calcDjPos(d);
+          if (isFinite(targetT) && this._djAudio.readyState >= 1 && Math.abs((this._djAudio.currentTime || 0) - targetT) > 2.2) {
+            try { this._djAudio.currentTime = targetT; } catch {}
+          }
+          if (d.playing) this._djAudio.play().catch(() => {});
+          else this._djAudio.pause();
           return;
         }
-        let embedSrc = "";
-        const m = resolveMediaSource(cur.url);
-        if (m && m.kind === "youtube") {
-          embedSrc = m.embedUrl;
-        } else if (/soundcloud\.com/i.test(cur.url)) {
-          embedSrc = `https://w.soundcloud.com/player/?url=${encodeURIComponent(cur.url)}&auto_play=true&visual=false`;
+
+        // Listener side: receive from uploader via WebRTC audio track
+        if (this._djAudio) {
+          try { this._djAudio.pause(); this._djAudio.src = ""; } catch {}
+          this._djAudio = null;
+          this._djCurKey = "";
         }
-        if (!embedSrc) return;
-        let host = document.getElementById("tc-dj-embed-host");
-        if (!host) {
-          host = document.createElement("div");
-          host.id = "tc-dj-embed-host";
-          host.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;overflow:hidden;pointer-events:none;opacity:0";
-          host.innerHTML = `<iframe id="tc-dj-embed-frame" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media" style="width:2px;height:2px;border:0"></iframe>`;
-          document.body.appendChild(host);
+        if (this._djInPeer && this._djInPeer.audioEl) {
+          this._djInPeer.audioEl.volume = vol01;
+          this._djInPeer.audioEl.muted = vol01 === 0;
+          if (d.playing) this._djInPeer.audioEl.play().catch(() => {});
+          else this._djInPeer.audioEl.pause();
         }
-        const fr = host.querySelector("#tc-dj-embed-frame");
-        if (fr) {
-          if (this._djEmbedUrl !== embedSrc) {
-            this._djEmbedUrl = embedSrc;
-            fr.src = embedSrc;
-          } else if (/youtube\.com\/embed/i.test(embedSrc)) {
-            try {
-              fr.contentWindow && fr.contentWindow.postMessage(JSON.stringify({ event: "command", func: "playVideo", args: [] }), "*");
-              fr.contentWindow && fr.contentWindow.postMessage(JSON.stringify({ event: "command", func: "setVolume", args: [volPct] }), "*");
-            } catch {}
-          }
+        if (!d.playing) return;
+        const needReq = !this._djInPeer ||
+          this._djInPeer.trackId !== trackId ||
+          this._djInPeer.fromGuid !== cur.addedByGuid ||
+          (this._djInPeer.pc && this._djInPeer.pc.connectionState !== "connected" && Date.now() - (this._djInPeer.reqAt || 0) > 4000);
+        if (needReq && this._rtcSend && cur.addedByGuid && cur.addedByGuid !== NS.Api.getMyGuid()) {
+          if (!this._djInPeer) this._djInPeer = { pc: null, fromGuid: cur.addedByGuid, trackId, audioEl: null, reqAt: Date.now() };
+          else this._djInPeer.reqAt = Date.now();
+          this._rtcSend(chatId, { kind: "act", sub: "dj-rtc", t: "req", trackId, to: cur.addedByGuid }).catch(() => {});
         }
         return;
       }
-      this._removeDjEmbed();
+
+      if (this._djInPeer) {
+        try { this._djInPeer.pc && this._djInPeer.pc.close(); } catch {}
+        if (this._djInPeer.audioEl) { try { this._djInPeer.audioEl.pause(); this._djInPeer.audioEl.remove(); } catch {} }
+        this._djInPeer = null;
+      }
+
+      // Per-client URL resolution for http(s) tracks (YouTube, SoundCloud, VK, Rutube, HLS, MP3/M4A...)
+      let rec = null;
+      if (/^https?:\/\//i.test(cur.url)) {
+        const cached = this._djResolvedCache.get(cur.url);
+        if (cached && cached.pending) return;
+        if (!cached) {
+          if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
+            this._djResolvedCache.set(cur.url, { pending: true });
+            NS.Api.nativeMediaResolve(cur.url).then((nat) => {
+              const bestSrc = (nat && nat.ok && (nat.audioPlayUrl || nat.playUrl || nat.audioDirectUrl || nat.directUrl)) || cur.url;
+              const bestDirect = (nat && nat.ok && (nat.audioDirectUrl || nat.directUrl)) || (!isLocalUrl(cur.url) ? cur.url : "");
+              const isHls = (nat && nat.kind === "hls") || /\.m3u8(\?|$)/i.test(bestSrc);
+              this._djResolvedCache.set(cur.url, {
+                pending: false,
+                src: bestSrc,
+                directUrl: bestDirect,
+                kind: isHls ? "hls" : "audio",
+                uaProfile: (nat && nat.uaProfile) || "",
+                referer: (nat && (nat.finalUrl || nat.url)) || cur.url
+              });
+              this.syncRoomPlayback(chatId);
+            }).catch(() => {
+              this._djResolvedCache.set(cur.url, {
+                pending: false,
+                src: cur.url,
+                directUrl: cur.url,
+                kind: /\.m3u8(\?|$)/i.test(cur.url) ? "hls" : "audio",
+                uaProfile: "",
+                referer: cur.url
+              });
+              this.syncRoomPlayback(chatId);
+            });
+            return;
+          }
+          rec = { pending: false, src: cur.url, directUrl: cur.url, kind: /\.m3u8(\?|$)/i.test(cur.url) ? "hls" : "audio", uaProfile: "", referer: cur.url };
+          this._djResolvedCache.set(cur.url, rec);
+        } else {
+          rec = cached;
+        }
+      } else {
+        rec = { pending: false, src: cur.url, directUrl: "", kind: "audio", uaProfile: "", referer: "" };
+      }
+
       if (!this._djAudio) {
         this._djAudio = new Audio();
-        this._djAudio.crossOrigin = "anonymous";
+        this._djAudio.preload = "auto";
       }
-      if (this._djAudio.src !== cur.url) {
-        this._djAudio.src = cur.url;
+
+      const nextKey = `${cur.id}|${rec.src}`;
+      if (this._djCurKey !== nextKey) {
+        if (this._djHlsDestroy) { try { this._djHlsDestroy(); } catch {} this._djHlsDestroy = null; }
+        if (this._djBlobCancel) { try { this._djBlobCancel(); } catch {} this._djBlobCancel = null; }
+        if (this._djStallTimer) { clearTimeout(this._djStallTimer); this._djStallTimer = null; }
+        this._djCurKey = nextKey;
+        this._djAudio.__tcBlobTried = false;
+        this._djAudio.__tcBlobFallback = false;
+        const aud = this._djAudio;
+        const failOver = () => {
+          if (this._djCurKey !== nextKey || !rec.directUrl || aud.__tcBlobTried) return;
+          aud.__tcBlobTried = true;
+          this._djBlobCancel = attachCdpBlobFallback(aud, rec.directUrl, rec.referer, rec.uaProfile);
+        };
+        aud.onerror = () => {
+          if (!aud.__tcBlobFallback || !aud.dataset.tcBlobComplete) failOver();
+        };
+        if (d.playing && rec.kind !== "hls" && rec.directUrl) {
+          this._djStallTimer = setTimeout(() => {
+            this._djStallTimer = null;
+            if (this._djCurKey === nextKey && aud.readyState < 2 && this.getState(chatId).dj.playing) failOver();
+          }, 8000);
+        }
+        aud.onended = () => {
+          const st = this.getState(chatId).dj;
+          if (st.queue.length > 0 && (cur.addedByGuid === NS.Api.getMyGuid() || this._canControlDj(chatId, NS.Api.getMyGuid()))) {
+            const nextIdx = st.shuffle ? Math.floor(Math.random() * st.queue.length) : ((st.index + 1) % st.queue.length);
+            this._sendOp(chatId, "dj", { a: "ctrl", index: nextIdx, playing: true, t: 0 });
+          }
+        };
+        if (rec.kind === "hls") {
+          this._djHlsDestroy = attachHls(aud, rec.src, failOver);
+        } else {
+          aud.src = rec.src;
+        }
       }
-      this._djAudio.volume = Math.max(0, Math.min(1, volPct / 100));
+
+      this._djAudio.volume = vol01;
+      this._djAudio.muted = vol01 === 0;
+      const targetT = this.calcDjPos(d);
+      if (isFinite(targetT) && this._djAudio.readyState >= 1 && Math.abs((this._djAudio.currentTime || 0) - targetT) > 2.2) {
+        try { this._djAudio.currentTime = targetT; } catch {}
+      }
       if (d.playing) {
         this._djAudio.play().catch(() => {});
       } else {
@@ -1637,9 +2132,31 @@
 
     _mountDj(containerEl, chatId) {
       const d = this.getState(chatId).dj;
-      const myGuid = NS.Api.getMyGuid();
-      const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
-      const canMod = this._canControlDj(chatId, myGuid, view);
+      let draggingSeek = false;
+      const isEn = () => !!(NS.I18n && NS.I18n.lang === "en");
+
+      const updateSeekUi = () => {
+        const seekEl = containerEl.querySelector("#tc-dj-seek");
+        const curEl = containerEl.querySelector("#tc-dj-cur");
+        const durEl = containerEl.querySelector("#tc-dj-dur");
+        if (!seekEl || !curEl || !durEl) return;
+        const aud = this._djAudio;
+        const dur = aud && isFinite(aud.duration) && aud.duration > 0 ? aud.duration : 0;
+        if (dur > 0) {
+          seekEl.max = String(Math.max(1, Math.floor(dur)));
+          durEl.textContent = fmtTime(dur);
+        } else {
+          durEl.textContent = "--:--";
+        }
+        if (!draggingSeek) {
+          const pos = (aud && aud.readyState >= 1 && isFinite(aud.currentTime) && (d.playing || aud.currentTime > 0))
+            ? aud.currentTime
+            : this.calcDjPos(d);
+          const pClamped = Math.max(0, Math.floor(pos));
+          seekEl.value = String(pClamped);
+          curEl.textContent = fmtTime(pClamped);
+        }
+      };
 
       const render = () => {
         const cur = d.queue[d.index] || null;
@@ -1658,8 +2175,13 @@
                 <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--tc-text-muted)">
                   ${cur ? (d.playing ? "▶ Сейчас играет" : "⏸ На паузе") : "Очередь пуста"}
                 </div>
-                <div style="font-size:16px;font-weight:800;color:#fff" class="tc-ellipsis">${esc(cur ? cur.title : "Добавьте трек по ссылке или с диска")}</div>
-                ${cur && cur.addedByName ? `<div style="font-size:12px;color:var(--tc-text-muted)">Добавил(а): ${esc(cur.addedByName)}</div>` : ""}
+                <div style="font-size:16px;font-weight:800;color:#fff" class="tc-ellipsis" data-tc-no-i18n="1">${esc(cur ? cur.title : (isEn() ? "Add a track by link or from disk" : "Добавьте трек по ссылке или с диска"))}</div>
+                ${cur && cur.addedByName ? `<div style="font-size:12px;color:var(--tc-text-muted)">Добавил(а): <span data-tc-no-i18n="1">${esc(cur.addedByName)}</span></div>` : ""}
+              </div>
+              <div class="tc-dj-seek-row" style="display:flex;align-items:center;gap:8px;width:100%">
+                <span id="tc-dj-cur" style="font-size:11px;color:var(--tc-text-muted);min-width:36px" data-tc-no-i18n="1">0:00</span>
+                <input id="tc-dj-seek" type="range" min="0" max="300" step="1" value="${Math.round(this.calcDjPos(d))}" ${!canCtrl || !cur ? "disabled" : ""} style="flex:1;accent-color:var(--tc-blurple);cursor:${canCtrl && cur ? "pointer" : "default"}"/>
+                <span id="tc-dj-dur" style="font-size:11px;color:var(--tc-text-muted);min-width:36px;text-align:right" data-tc-no-i18n="1">--:--</span>
               </div>
               <div class="tc-dj-ctrl-row">
                 <button type="button" class="tc-btn tc-btn-ghost" id="tc-dj-prev" ${!canCtrl || !cur ? "disabled" : ""}>⏮</button>
@@ -1691,8 +2213,8 @@
                     <div class="tc-dj-qrow ${i === d.index ? "active" : ""}">
                       <span style="font-size:12px;color:var(--tc-text-muted);width:22px">${i === d.index ? "🔊" : i + 1}</span>
                       <div style="flex:1;min-width:0">
-                        <div style="font-size:13px;font-weight:600;color:#fff" class="tc-ellipsis">${esc(t.title || t.url)}</div>
-                        <div style="font-size:11px;color:var(--tc-text-muted)">${esc(t.addedByName || "")}</div>
+                        <div style="font-size:13px;font-weight:600;color:#fff" class="tc-ellipsis" data-tc-no-i18n="1">${esc(t.title || t.url)}</div>
+                        <div style="font-size:11px;color:var(--tc-text-muted)" data-tc-no-i18n="1">${esc(t.addedByName || "")}</div>
                       </div>
                       ${canCtrl ? `<button type="button" class="tc-icon-btn" data-dj-go="${i}" title="Включить">▶</button>` : ""}
                       ${canCtrl ? `<button type="button" class="tc-icon-btn" data-dj-del="${esc(t.id)}" title="Удалить">✕</button>` : ""}
@@ -1702,38 +2224,66 @@
           </div>
         `;
 
-        const addTrack = (url, title) => {
+        const addTrack = (url, title, fixedId = null) => {
           const clean = String(url || "").trim();
           if (!clean) return;
           const myN = (NS.Sync && NS.Sync.getDisplayName(chatId, NS.Api.getMyGuid())) || "Участник";
           const guessTitle = String(title || "").trim() || clean.split("/").pop().split("?")[0].slice(0, 48) || "Трек";
+          const tid = fixedId || uid();
           this._sendOp(chatId, "dj", {
             a: "add",
-            track: { id: uid(), title: guessTitle, url: clean, addedByGuid: NS.Api.getMyGuid(), addedByName: myN }
+            autoPlay: d.queue.length === 0,
+            track: { id: tid, title: guessTitle, url: clean, addedByGuid: NS.Api.getMyGuid(), addedByName: myN }
           });
           render();
         };
 
-        containerEl.querySelector("#tc-dj-add").onclick = () => {
-          addTrack(containerEl.querySelector("#tc-dj-url").value, containerEl.querySelector("#tc-dj-title").value);
-        };
+        const urlIn = containerEl.querySelector("#tc-dj-url");
+        const titleIn = containerEl.querySelector("#tc-dj-title");
+        containerEl.querySelector("#tc-dj-add").onclick = () => addTrack(urlIn.value, titleIn.value);
+        if (urlIn) urlIn.onkeydown = (ev) => { if (ev.key === "Enter") addTrack(urlIn.value, titleIn.value); };
         containerEl.querySelector("#tc-dj-file-btn").onclick = () => containerEl.querySelector("#tc-dj-file").click();
         containerEl.querySelector("#tc-dj-file").onchange = (e) => {
           const f = e.target.files && e.target.files[0];
           if (!f) return;
-          if (f.size <= 300 * 1024) {
+          if (f.size <= 260 * 1024) {
             const fr = new FileReader();
             fr.onload = () => addTrack(fr.result, f.name);
             fr.readAsDataURL(f);
           } else {
+            const tid = uid();
             const blobUrl = URL.createObjectURL(f);
-            addTrack(blobUrl, f.name + " (лок.)");
+            this._djLocalFiles.set(tid, { file: f, blobUrl });
+            addTrack("tc-local://" + tid, f.name, tid);
           }
           e.target.value = "";
         };
 
+        const seekEl = containerEl.querySelector("#tc-dj-seek");
+        if (seekEl) {
+          seekEl.onmousedown = () => { draggingSeek = true; };
+          seekEl.onpointerdown = () => { draggingSeek = true; };
+          seekEl.oninput = () => {
+            draggingSeek = true;
+            const curEl = containerEl.querySelector("#tc-dj-cur");
+            if (curEl) curEl.textContent = fmtTime(seekEl.value);
+          };
+          seekEl.onchange = () => {
+            draggingSeek = false;
+            const t = Math.max(0, parseInt(seekEl.value, 10) || 0);
+            if (this._djAudio && this._djAudio.readyState >= 1) {
+              try { this._djAudio.currentTime = t; } catch {}
+            }
+            this._sendOp(chatId, "dj", { a: "ctrl", t, playing: d.playing });
+            updateSeekUi();
+          };
+        }
+
         containerEl.querySelector("#tc-dj-play").onclick = () => {
-          this._sendOp(chatId, "dj", { a: "ctrl", playing: !d.playing });
+          const pos = (this._djAudio && this._djAudio.readyState >= 1 && isFinite(this._djAudio.currentTime))
+            ? this._djAudio.currentTime
+            : this.calcDjPos(d);
+          this._sendOp(chatId, "dj", { a: "ctrl", playing: !d.playing, t: Math.max(0, pos) });
           render();
         };
         containerEl.querySelector("#tc-dj-prev").onclick = () => {
@@ -1767,15 +2317,24 @@
         containerEl.querySelectorAll("[data-dj-del]").forEach((b) => {
           b.onclick = () => { this._sendOp(chatId, "dj", { a: "del", tid: b.dataset.djDel }); render(); };
         });
+        updateSeekUi();
+        if (isEn()) NS.I18n.translateSubtree(containerEl);
       };
 
       render();
+      if (this._djUiTick) { clearInterval(this._djUiTick); this._djUiTick = null; }
+      this._djUiTick = setInterval(() => {
+        if (!containerEl.isConnected) { clearInterval(this._djUiTick); this._djUiTick = null; return; }
+        updateSeekUi();
+      }, 250);
       this._mounted = {
         chatId,
         tab: "dj",
         container: containerEl,
         onSync: () => render(),
-        cleanup: () => {}
+        cleanup: () => {
+          if (this._djUiTick) { clearInterval(this._djUiTick); this._djUiTick = null; }
+        }
       };
     }
   }

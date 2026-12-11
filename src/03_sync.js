@@ -14,8 +14,8 @@
   const ACT_PREFIX = "⟪TC:ACT⟫";
   const GICON_PREFIX = "⟪TC:GICON⟫";
   const MAX_ROOMS = 5;
-  const PRESENCE_TTL_MS = 180000;
-  const HEARTBEAT_MS = 30000;
+  const PRESENCE_TTL_MS = 300000;
+  const HEARTBEAT_MS = 20000;
   const LIVE_POLL_MS = 1800;
   const SPEAKING_REMOTE_TTL_MS = 5500;
 
@@ -110,6 +110,15 @@
       this.fetchedMessagesByChat = new Map();
       this.fetchedChats = new Set();
       this._latestPresenceByGuid = new Map();
+      this._peerPresLive = new Map();
+      this._roomStreamPeers = new Map();
+      this._roomStreamSeedKey = "";
+      this._vfxNativeMicMuted = false;
+      this._consoleAddedMembers = new Set();
+      this._lastMainPresMirroredAt = 0;
+      this._lastMainPresMirroredSig = "";
+      this.streamThumbs = new Map();
+      this._hdThumbTimer = null;
       this._serverMutedByChat = new Map();
       this.homeMode = false;
       this.activeDmChatId = null;
@@ -229,7 +238,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.0.9",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.0",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -290,6 +299,9 @@
       if (NS.HdRtc && typeof NS.HdRtc.setSignalSender === "function") {
         NS.HdRtc.setSignalSender(rtcSender);
       }
+      if (NS.Activities && typeof NS.Activities.setSignalSender === "function") {
+        NS.Activities.setSignalSender(rtcSender);
+      }
       if (NS.VoiceFx && typeof NS.VoiceFx.setSignalSender === "function") {
         NS.VoiceFx.setSignalSender(rtcSender);
         if (typeof NS.VoiceFx.setWhisperCallback === "function") {
@@ -305,10 +317,12 @@
             const vCh = this.voiceChannelId || this.activeChannelId;
             if (connected && this._shouldMuteNativeForVoiceFx()) {
               this._lastLocalMuteAt = Date.now();
-              this._applyNativeMicMuted(true).catch(() => {});
+              this._vfxNativeMicMuted = true;
+              this._applyNativeMicMuted(true, true).catch(() => {});
             } else if (!this._shouldMuteNativeForVoiceFx() && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
               this._lastLocalMuteAt = Date.now();
-              this._applyNativeMicMuted(false).catch(() => {});
+              this._vfxNativeMicMuted = false;
+              this._applyNativeMicMuted(false, false).catch(() => {});
             }
           });
         }
@@ -406,9 +420,9 @@
           if (payload.type === "audio") {
             const next = !!payload.value;
             const vCh = this.voiceChannelId || this.activeChannelId;
-            if (!next && this.activeWhisperGuid) {
+            if (!next && (this.activeWhisperGuid || this._vfxNativeMicMuted || this._shouldMuteNativeForVoiceFx())) {
               this._lastLocalMuteAt = Date.now();
-              this._applyNativeMicMuted(true).catch(() => {});
+              this._applyNativeMicMuted(true, true).catch(() => {});
               return;
             }
             if (!next && this.isSelfServerMuted(vCh)) {
@@ -420,7 +434,7 @@
               this.emit();
               return;
             }
-            if (next && this.activeWhisperGuid) return;
+            if (next && (this.activeWhisperGuid || this._vfxNativeMicMuted || this._shouldMuteNativeForVoiceFx())) return;
             if (next !== this.selfMuted) {
               this.selfMuted = next;
               if (this.activeChannelId && this.activeRoomId) {
@@ -523,11 +537,13 @@
             if (NS.HdRtc && NS.HdRtc.isStreaming()) {
               await NS.HdRtc.stopAll().catch(() => {});
             }
+            this._stopHdThumbTimer();
             this.selfStreamMode = null;
             this.selfHdStream = null;
             this.selfStreaming = false;
             changed = true;
             presDirty = true;
+            NS.Sounds.streamStop();
             const errSuffix = hdSt.lastError ? ` (${hdSt.lastError})` : "";
             NS.UI && NS.UI.toast && NS.UI.toast("Захват экрана остановлен" + errSuffix, "error");
           }
@@ -540,6 +556,7 @@
               this.selfStreamMode = "telemost";
               changed = true;
               presDirty = true;
+              NS.Sounds.streamStart();
             }
           } else {
             this._tmShareOnStreak = 0;
@@ -548,6 +565,7 @@
               this.selfStreamMode = null;
               changed = true;
               presDirty = true;
+              NS.Sounds.streamStop();
             }
           }
         }
@@ -563,13 +581,17 @@
               changed = true;
             }
           } else if (this.activeWhisperGuid || this._shouldMuteNativeForVoiceFx()) {
+            this._vfxNativeMicMuted = true;
             if (!nativeMuted) {
-              await this._applyNativeMicMuted(true);
+              await this._applyNativeMicMuted(true, true);
             }
-          } else if (Date.now() - this._lastLocalMuteAt > 2500 && nativeMuted !== this.selfMuted) {
-            this.selfMuted = nativeMuted;
-            changed = true;
-            presDirty = true;
+          } else {
+            this._vfxNativeMicMuted = false;
+            if (Date.now() - this._lastLocalMuteAt > 2500 && nativeMuted !== this.selfMuted) {
+              this.selfMuted = nativeMuted;
+              changed = true;
+              presDirty = true;
+            }
           }
         }
         if (changed) {
@@ -1343,6 +1365,25 @@
         );
         if (alreadyIn) {
           this._joinedConsoles.add(conId);
+          if (view.isAdmin) {
+            if (!view.consoleInviteHash) {
+              try {
+                const url = await NS.Api.getInviteLink(conId, false);
+                const h = url ? NS.Api.extractInviteHash(url) : null;
+                if (h) {
+                  await this._commitState(chatId, (s) => { s.consoleInviteHash = h; }).catch(() => {});
+                }
+              } catch {}
+            }
+            const memList = Array.isArray(view.members) ? view.members : [];
+            for (const mg of memList) {
+              if (!mg || mg === NS.Api.getMyGuid()) continue;
+              const ak = `${conId}:${mg}`;
+              if (this._consoleAddedMembers.has(ak)) continue;
+              this._consoleAddedMembers.add(ak);
+              NS.Api.addMemberToChat(conId, mg).catch(() => {});
+            }
+          }
           if (!this.fetchedChats.has(conId)) {
             this.fetchedChats.add(conId);
             const hCon = await NS.Api.fetchChatHistory(conId, 120).catch(() => null);
@@ -1379,9 +1420,11 @@
         this._consoleCreateBusy.add(chatId);
         try {
           const baseName = (view.chat && view.chat.name) || "Канал";
-          const cChat = await NS.Api.createGroupChannel(`${baseName} console`, `⟪TC:CONSOLE:${chatId}⟫`);
+          const initialMembers = (view.members || []).filter((g) => g && g !== NS.Api.getMyGuid());
+          const cChat = await NS.Api.createGroupChannel(`${baseName} console`, `⟪TC:CONSOLE:${chatId}⟫`, initialMembers);
           if (cChat && cChat.chat_id) {
             const conId = cChat.chat_id;
+            for (const mg of initialMembers) this._consoleAddedMembers.add(`${conId}:${mg}`);
             this._knownConsoleChatIds.add(conId);
             this._consoleByMain.set(chatId, conId);
             this._joinedConsoles.add(conId);
@@ -1689,7 +1732,7 @@
           }
         } else if (txt.startsWith(RTC_PREFIX)) {
           const parsed = safeJsonParse(txt.slice(RTC_PREFIX.length));
-          if (parsed && typeof parsed === "object" && fromGuid && (parsed.t || parsed._c === 1)) {
+          if (parsed && typeof parsed === "object" && fromGuid && (parsed.t || parsed._c === 1 || parsed.kind === "stream-thumb")) {
             rtcMsgs.push({ msg: m, fromGuid, data: parsed });
           }
         } else if (txt.startsWith(ACT_PREFIX)) {
@@ -1836,8 +1879,26 @@
           this._latestPresenceByGuid.set(guid, presRec);
         }
 
+        // Liveness tracking independent of server clock: if this peer's presence record
+        // changed since we last saw it (seq/ts/roomId edit), it is alive right now.
+        let liveAgeMs = ageMs;
+        try {
+          if (!this._peerPresLive) this._peerPresLive = new Map();
+          const sig = String(p.seq || 0) + "|" + String(p.ts || 0) + "|" + String(p.sts || 0) + "|" + String(p.roomId || "") + "|" + String(msgServerMs || 0);
+          const prevLive = this._peerPresLive.get(guid);
+          const nowLocal = Date.now();
+          if (!prevLive) {
+            this._peerPresLive.set(guid, { sig, seenAt: nowLocal - ageMs });
+          } else if (prevLive.sig !== sig) {
+            prevLive.sig = sig;
+            prevLive.seenAt = nowLocal;
+          }
+          const rec = this._peerPresLive.get(guid);
+          liveAgeMs = Math.min(ageMs, Math.max(0, nowLocal - rec.seenAt));
+        } catch (_) {}
+
         if (!presRec.roomId || !presRec.online) continue;
-        if (ageMs > PRESENCE_TTL_MS) continue;
+        if (liveAgeMs > PRESENCE_TTL_MS) continue;
         if (!rooms.some((r) => r.id === presRec.roomId)) continue;
         if (!presenceByRoom.has(presRec.roomId)) presenceByRoom.set(presRec.roomId, []);
         presenceByRoom.get(presRec.roomId).push(presRec);
@@ -1985,6 +2046,30 @@
         this._syncVoiceFxRoomPeers(chatId, presenceByRoom, view);
       }
 
+      // Peer stream start/stop sounds (room-wide audible cue)
+      try {
+        if (this.voiceChannelId === chatId && this.activeRoomId) {
+          const seedKey = chatId + "|" + this.activeRoomId;
+          const nowStreaming = new Set();
+          for (const o of (presenceByRoom.get(this.activeRoomId) || [])) {
+            if (o && o.guid && o.guid !== myGuid && o.stream) nowStreaming.add(o.guid);
+          }
+          const prev = this._roomStreamPeers instanceof Set ? this._roomStreamPeers : new Set();
+          if (this._roomStreamSeedKey === seedKey) {
+            let started = false, stopped = false;
+            for (const g of nowStreaming) if (!prev.has(g) && !this.isUserLocallyMuted(g)) started = true;
+            for (const g of prev) if (!nowStreaming.has(g)) stopped = true;
+            if (started && NS.Sounds && NS.Sounds.streamStart) NS.Sounds.streamStart();
+            else if (stopped && NS.Sounds && NS.Sounds.streamStop) NS.Sounds.streamStop();
+          }
+          this._roomStreamSeedKey = seedKey;
+          this._roomStreamPeers = nowStreaming;
+        } else if (this._roomStreamSeedKey && !this.activeRoomId) {
+          this._roomStreamSeedKey = null;
+          this._roomStreamPeers = new Set();
+        }
+      } catch (_) {}
+
       if (this.voiceChannelId === chatId && this.activeRoomId) {
         const occList = presenceByRoom.get(this.activeRoomId) || [];
         if (this.watchingHdStream) {
@@ -2073,6 +2158,9 @@
         actMsgs.sort((a, b) => (getMsgServerMs(a.msg) || a.data.ts || 0) - (getMsgServerMs(b.msg) || b.data.ts || 0));
         NS.Activities.ingestMessages(chatId, actMsgs, view);
       }
+      if (NS.Activities && typeof NS.Activities.syncRoomPlayback === "function") {
+        try { NS.Activities.syncRoomPlayback(chatId); } catch (_) {}
+      }
 
       // Handle WebRTC HD stream & Voice FX signaling (with chunked SDP reassembly)
       if (rtcMsgs.length > 0) {
@@ -2081,6 +2169,14 @@
         }
         const dispatchRtc = (fromGuid, d) => {
           if (!d || (d.to && d.to !== myGuid)) return;
+          if (d.kind === "stream-thumb") {
+            if (fromGuid && fromGuid !== myGuid && typeof d.thumb === "string" && d.thumb.startsWith("data:image/")) {
+              if (!this.streamThumbs) this.streamThumbs = new Map();
+              this.streamThumbs.set(fromGuid, { thumb: d.thumb, id: d.id || null, res: d.res || "", at: Date.now() });
+              NS.UI && NS.UI.updateStreamsGalleryThumbs && NS.UI.updateStreamsGalleryThumbs();
+            }
+            return;
+          }
           if (fromGuid !== myGuid) this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 18000);
           if ((d.kind === "vfx" || d.kind === "whisper") && NS.VoiceFx) {
             NS.VoiceFx.handleSignal(chatId, fromGuid, d).catch(() => {});
@@ -2917,6 +3013,7 @@
           : null,
         speaking: isInRoom && !effMuted && !this.selfDeafened && !!this.selfSpeaking,
         sts: serverNowMs,
+        seq: Date.now(),
         ts: Date.now()
       };
       const text = PRES_PREFIX + JSON.stringify(payload);
@@ -2925,6 +3022,27 @@
       const protoChatId = this.getProtocolChatId(chatId);
       // Always reuse & edit existing presence message in the target protocol chat
       let canEdit = !!(view.myPresMsg && view.myPresMsg.timestamp && (protoChatId === chatId || view.myPresMsg.chatId === protoChatId));
+      // Rotate old presence messages: edited messages keep their original position in history,
+      // so a very old one can fall out of the history window peers fetch -> "phantom" disappearance.
+      let rotateOld = null;
+      if (canEdit && !goingOffline) {
+        const presAgeMs = Math.max(0, serverNowMs - (getMsgServerMs(view.myPresMsg) || serverNowMs));
+        if (presAgeMs > 180000) {
+          rotateOld = view.myPresMsg;
+          canEdit = false;
+        }
+      }
+
+      // Mirror presence into the main channel chat (if a legacy record exists there) so peers
+      // reading either chat see identical room state.
+      if (protoChatId !== chatId && view.myMainPresMsg && view.myMainPresMsg.timestamp) {
+        const sig = [payload.roomId, payload.stream, payload.muted, payload.deafened, payload.voiceFx, payload.status].join("|");
+        if (sig !== this._lastMainPresMirroredSig || Date.now() - (this._lastMainPresMirroredAt || 0) > 45000) {
+          this._lastMainPresMirroredSig = sig;
+          this._lastMainPresMirroredAt = Date.now();
+          NS.Api.editSilentMessage(chatId, view.myMainPresMsg, text).catch(() => {});
+        }
+      }
 
       try {
         let res = null;
@@ -2932,7 +3050,10 @@
           res = await NS.Api.editSilentMessage(protoChatId, view.myPresMsg, text);
         } else {
           res = await NS.Api.sendSilentMessage(protoChatId, text);
-          if (protoChatId !== chatId && view.myMainPresMsg && view.myMainPresMsg.timestamp) {
+          if (rotateOld && res && res.timestamp) {
+            NS.Api.deleteSilentMessage(protoChatId, rotateOld).catch(() => {});
+          }
+          if (!rotateOld && protoChatId !== chatId && view.myMainPresMsg && view.myMainPresMsg.timestamp) {
             NS.Api.deleteSilentMessage(chatId, view.myMainPresMsg).catch(() => {});
           }
         }
@@ -3077,8 +3198,12 @@
       const allPeersViaWebRtc = (needBoost || anyPeerUsingVfx) && remotes.length > 0 && NS.VoiceFx &&
         typeof NS.VoiceFx.hasConnectedIncomingPeer === "function" &&
         remotes.every((r) => this.isUserLocallyMuted(r.guid) || NS.VoiceFx.hasConnectedIncomingPeer(r.guid));
-      if (allPeersViaWebRtc) {
-        NS.Api.nativeSetAppVolume(0);
+      if (allPeersViaWebRtc || anyPeerUsingVfx) {
+        // IMPORTANT: Telemost call audio and Kimerra's WebRTC <audio> (VoiceFX / boost) are rendered
+        // by the same QtWebEngineProcess audio session. Muting the session (volume 0) would silence
+        // the VoiceFX peers as well, so keep the session at the base level and let per-peer
+        // <audio>/WebAudio gain handle VoiceFX + boost.
+        NS.Api.nativeSetAppVolume(base);
         return;
       }
       if (remotes.length === 1) {
@@ -3497,6 +3622,10 @@
       this.activeWhisperGuid = null;
       this.incomingWhispers.clear();
       this.stopMicVad();
+      this._stopHdThumbTimer();
+      if (this.streamThumbs) this.streamThumbs.clear();
+      this._roomStreamPeers = new Set();
+      this._roomStreamSeedKey = null;
       NS.Api.nativeStreamPreview({ enabled: false });
       if (NS.VoiceFx) NS.VoiceFx.stopAll();
       if (NS.HdRtc) await NS.HdRtc.stopAll();
@@ -3628,18 +3757,45 @@
       this._hdLaunchedAt = Date.now();
       this._fastRtcUntil = Date.now() + 20000;
 
-      const isVdo = !!(opts && (opts.engine === "vdo" || opts.streamMode === "vdo"));
-      const info = isVdo
-        ? await NS.HdRtc.startVdoStream(vCh, NS.Api.getMyGuid(), opts)
-        : await NS.HdRtc.startCapture(vCh, NS.Api.getMyGuid(), opts);
+      // All HD modes (incl. former "VDO Ninja") run through native DXGI capture + WebRTC/WebCodecs,
+      // so the host always gets a live self-preview and viewers never see a black iframe.
+      const info = await NS.HdRtc.startCapture(vCh, NS.Api.getMyGuid(), opts);
       this.selfStreamMode = "hd";
       this.selfStreaming = true;
       this.selfHdStream = info;
       this.showSelfHdInStage = true;
       NS.Sounds.stream();
       await this.publishPresence(vCh, false, false);
+      this._startHdThumbTimer();
       this.emit();
       NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
+    }
+
+    _startHdThumbTimer() {
+      this._stopHdThumbTimer();
+      const tick = async () => {
+        try {
+          const vCh = this.voiceChannelId;
+          if (!vCh || !this.activeRoomId || this.selfStreamMode !== "hd" || !this.selfHdStream) return;
+          const st = await NS.Api.nativeHdStreamStatus();
+          const thumb = st && typeof st.previewThumb === "string" ? st.previewThumb : "";
+          if (!thumb || !thumb.startsWith("data:image/") || thumb.length > 2900) return;
+          const myGuid = NS.Api.getMyGuid();
+          if (!this.streamThumbs) this.streamThumbs = new Map();
+          this.streamThumbs.set(myGuid, { thumb, id: this.selfHdStream.id, at: Date.now() });
+          const pkt = { kind: "stream-thumb", id: this.selfHdStream.id, thumb };
+          await this._sendProtocolMessage(vCh, RTC_PREFIX + JSON.stringify(pkt), 9000);
+        } catch (_) {}
+      };
+      this._hdThumbTimer = setInterval(tick, 3500);
+      setTimeout(tick, 1200);
+    }
+
+    _stopHdThumbTimer() {
+      if (this._hdThumbTimer) {
+        clearInterval(this._hdThumbTimer);
+        this._hdThumbTimer = null;
+      }
     }
 
     async watchHdStream(streamerGuid, hdInfo) {
@@ -3677,6 +3833,9 @@
 
     async stopStream() {
       const vCh = this.voiceChannelId || this.activeChannelId;
+      const wasStreaming = this.selfStreamMode === "hd" || !!this.selfStreaming || !!this.selfHdStream;
+      this._stopHdThumbTimer();
+      if (this.streamThumbs) this.streamThumbs.delete(NS.Api.getMyGuid());
       if (this.selfStreamMode === "hd") {
         await NS.HdRtc.stopAll();
         this.selfHdStream = null;
@@ -3689,6 +3848,7 @@
         NS.Api.nativeStreamPreview({ enabled: false });
         await NS.Api.nativeCallAction("toggle_share");
       }
+      if (wasStreaming && NS.Sounds && NS.Sounds.streamStop) NS.Sounds.streamStop();
       if (NS.UI && NS.UI.stageMode === "fullscreen" && !this.watchingHdStream) {
         NS.UI.setStageMode("embedded");
       }

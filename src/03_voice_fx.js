@@ -873,13 +873,15 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
         if (AC) {
           this._playCtx = new AC();
           this._playCtx.onstatechange = () => {
-            const running = this._playCtx && this._playCtx.state === "running";
-            for (const entry of this._inPeers.values()) {
-              if (entry.audioEl) {
-                entry.audioEl.muted = running ? true : (entry.effVol === 0);
-                if (!running) entry.audioEl.volume = Math.min(1.0, entry.effVol ?? 1.0);
+            // Re-apply element volume + additive boost for every incoming peer (never mute elements).
+            try {
+              const S = NS.Sync;
+              const guids = new Set([...this._inPeers.keys(), ...this._whisperInPeers.keys()]);
+              for (const g of guids) {
+                const uv = S && typeof S.getUserVolume === "function" ? S.getUserVolume(g) : { vol: 100, muted: false };
+                this.applyUserVolume(g, uv.vol, uv.muted, !!(S && S.selfDeafened));
               }
-            }
+            } catch (_) {}
           };
         }
       }
@@ -1475,29 +1477,51 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       return durMs;
     }
 
+    _peerUsesVfx(guid) {
+      try {
+        const S = NS.Sync;
+        const rec = S && S._latestPresenceByGuid && S._latestPresenceByGuid.get(guid);
+        if (!rec) return true;
+        return (rec.voiceFx && rec.voiceFx !== "none") || (rec.voiceProfile && rec.voiceProfile !== "standard");
+      } catch (_) { return true; }
+    }
+
+    // Plays the incoming WebRTC stream through the (never muted) <audio> element at 0..1 and adds
+    // ONLY the >100% boost part through WebAudio. Muting the element while routing via
+    // MediaStreamSource triggers a Chromium bug where the source renders silence -> peers' VoiceFX
+    // voice was never heard.
+    _applyEntryGain(entry, elVol, boost) {
+      if (!entry) return;
+      const ctx = this._playCtx;
+      const ev = Math.max(0, Math.min(1, Number(elVol) || 0));
+      if (entry.audioEl) {
+        try {
+          entry.audioEl.muted = ev === 0;
+          entry.audioEl.volume = ev;
+          if (entry.audioEl.paused && entry.audioEl.srcObject) entry.audioEl.play().catch(() => {});
+        } catch (_) {}
+      }
+      if (entry.gainNode && ctx) {
+        const g = (ctx.state === "running" && boost > 0.01) ? Math.min(1.0, boost) : 0.0;
+        try { entry.gainNode.gain.setValueAtTime(g, ctx.currentTime); } catch (_) {}
+      }
+    }
+
     applyUserVolume(guid, volPercent, muted, globalDeafened) {
       const v02 = (muted || globalDeafened) ? 0 : Math.max(0, Math.min(2.0, (Number(volPercent) ?? 100) / 100));
       const wIn = this._whisperInPeers.get(guid);
       if (wIn) {
-        const ctx = this._playCtx;
-        if (wIn.gainNode && ctx) wIn.gainNode.gain.setValueAtTime(v02, ctx.currentTime);
-        if (wIn.audioEl) {
-          const running = !!(wIn.gainNode && ctx && ctx.state === "running");
-          wIn.audioEl.muted = running ? true : (v02 === 0);
-          if (!running) wIn.audioEl.volume = Math.min(1.0, v02);
-        }
+        this._applyEntryGain(wIn, Math.min(1.0, v02), Math.max(0, v02 - 1.0));
       }
       const entry = this._inPeers.get(guid);
       if (!entry) return;
       entry.effVol = v02;
-      const ctx = this._playCtx;
-      if (entry.gainNode && ctx) {
-        entry.gainNode.gain.setValueAtTime(v02, ctx.currentTime);
-      }
-      if (entry.audioEl) {
-        const running = !!(entry.gainNode && ctx && ctx.state === "running");
-        entry.audioEl.muted = running ? true : (v02 === 0);
-        if (!running) entry.audioEl.volume = Math.min(1.0, v02);
+      if (this._peerUsesVfx(guid)) {
+        // Peer's native Telemost mic is muted -> this stream is the ONLY source of their voice.
+        this._applyEntryGain(entry, Math.min(1.0, v02), Math.max(0, v02 - 1.0));
+      } else {
+        // Boost relay: Telemost already plays the peer at 100%, add only the extra part.
+        this._applyEntryGain(entry, Math.max(0, Math.min(1.0, v02 - 1.0)), 0);
       }
     }
 
@@ -1658,12 +1682,13 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
                 const gainNode = ctx.createGain();
                 const uv = NS.Sync ? NS.Sync.getUserVolume(fromGuid) : { vol: 100, muted: false };
                 const deaf = !!(NS.Sync && NS.Sync.selfDeafened);
-                gainNode.gain.setValueAtTime((uv.muted || deaf) ? 0 : Math.min(2.0, (uv.vol || 100) / 100), ctx.currentTime);
+                gainNode.gain.setValueAtTime(0, ctx.currentTime);
                 srcNode.connect(gainNode);
                 gainNode.connect(ctx.destination);
-                audioEl.muted = ctx.state === "running";
                 entry.srcNode = srcNode;
                 entry.gainNode = gainNode;
+                const v02 = (uv.muted || deaf) ? 0 : Math.min(2.0, (uv.vol ?? 100) / 100);
+                this._applyEntryGain(entry, Math.min(1.0, v02), Math.max(0, v02 - 1.0));
               }
             } catch {}
           };
@@ -1758,6 +1783,16 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
 
         pc.oniceconnectionstatechange = () => {
           this._notifyIncomingRelay();
+          if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected") {
+            const st0 = pc.iceConnectionState;
+            setTimeout(() => {
+              if (this._inPeers.get(fromGuid) !== entry) return;
+              if (pc.iceConnectionState === "failed" || (st0 === "disconnected" && pc.iceConnectionState === "disconnected")) {
+                try { if (typeof pc.restartIce === "function") pc.restartIce(); } catch (_) {}
+                this._notifyIncomingRelay();
+              }
+            }, st0 === "failed" ? 300 : 3500);
+          }
         };
         pc.onconnectionstatechange = () => {
           this._notifyIncomingRelay();

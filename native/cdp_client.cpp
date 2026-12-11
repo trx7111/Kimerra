@@ -137,7 +137,11 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                     sendWsTextSafe(hWs, R"({"id":2,"method":"Runtime.enable"})");
                     sendWsTextSafe(hWs, R"({"id":3,"method":"Runtime.addBinding","params":{"name":"__tcNativeSend"}})");
                     sendWsTextSafe(hWs, std::string(R"({"id":4,"method":"Page.addScriptToEvaluateOnNewDocument","params":{"source":)") + escScript + "}}");
-                    sendWsTextSafe(hWs, std::string(R"({"id":5,"method":"Runtime.evaluate","params":{"expression":)") + escScript + R"(,"awaitPromise":false}})");
+                    if (!initialBypassReloaded_.exchange(true)) {
+                        sendWsTextSafe(hWs, R"({"id":7,"method":"Page.reload","params":{"ignoreCache":false}})");
+                    } else {
+                        sendWsTextSafe(hWs, std::string(R"({"id":5,"method":"Runtime.evaluate","params":{"expression":)") + escScript + R"(,"awaitPromise":false}})");
+                    }
 
                     while (running_.load()) {
                         std::string msg = recvWsMessage(hWs);

@@ -184,7 +184,9 @@
     unmute() { this._tone([392.0, 523.25], 52, 0.07, "sine"); }
     deafen() { this._tone([349.23, 261.63], 58, 0.075, "sine"); }
     undeafen() { this._tone([329.63, 440.0], 58, 0.075, "sine"); }
-    stream() { this._tone([587.33, 880.0], 68, 0.08, "triangle"); }
+    streamStart() { this._tone([523.25, 659.25, 1046.5], 64, 0.085, "triangle"); }
+    streamStop() { this._tone([783.99, 523.25], 68, 0.08, "triangle"); }
+    stream() { this.streamStart(); }
     notify() { this._tone([698.46, 880.0], 70, 0.065, "sine"); }
   }
 

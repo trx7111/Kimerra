@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <regex>
@@ -33,6 +34,9 @@ struct ResolvedMedia {
     std::string altEmbedUrl;
     std::string playUrl;
     std::string directUrl;
+    std::string audioDirectUrl;
+    std::string audioPlayUrl;
+    std::string uaProfile = "web";
     std::string proxyFrameUrl;
     std::string title;
     std::string id;
@@ -211,10 +215,11 @@ public:
         return dir + r;
     }
 
-    static std::string makeProxyUrl(const std::string& proxyBase, const std::string& targetUrl, const std::string& refererUrl) {
+    static std::string makeProxyUrl(const std::string& proxyBase, const std::string& targetUrl, const std::string& refererUrl, const std::string& uaProfile = "web") {
         if (proxyBase.empty() || targetUrl.empty()) return targetUrl;
         std::string out = proxyBase + "/proxy?u=" + urlEncode(targetUrl);
         if (!refererUrl.empty()) out += "&r=" + urlEncode(refererUrl);
+        if (!uaProfile.empty() && uaProfile != "web") out += "&ua=" + urlEncode(uaProfile);
         return out;
     }
 
@@ -223,7 +228,20 @@ public:
         return proxyBase + "/frame?u=" + urlEncode(targetUrl);
     }
 
-    static std::string rewriteHlsPlaylist(const std::string& playlist, const std::string& baseUrl, const std::string& refererUrl, const std::string& proxyBase) {
+    static std::wstring userAgentForProfile(const std::string& uaProfile) {
+        if (uaProfile == "vr") {
+            return L"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        }
+        if (uaProfile == "ios") {
+            return L"com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)";
+        }
+        if (uaProfile == "tv") {
+            return L"Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+        }
+        return L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    }
+
+    static std::string rewriteHlsPlaylist(const std::string& playlist, const std::string& baseUrl, const std::string& refererUrl, const std::string& proxyBase, const std::string& uaProfile = "web") {
         if (proxyBase.empty()) return playlist;
         std::istringstream iss(playlist);
         std::ostringstream oss;
@@ -246,7 +264,7 @@ public:
                     rebuilt.append(line, last, static_cast<size_t>(m.position()) - last);
                     std::string absU = resolveRelativeUrl(baseUrl, m[1].str());
                     if (!absU.empty()) {
-                        rebuilt += "URI=\"" + makeProxyUrl(proxyBase, absU, refererUrl) + "\"";
+                        rebuilt += "URI=\"" + makeProxyUrl(proxyBase, absU, refererUrl, uaProfile) + "\"";
                     } else {
                         rebuilt += m.str();
                     }
@@ -256,7 +274,7 @@ public:
                 oss << rebuilt << "\n";
             } else {
                 std::string absU = resolveRelativeUrl(baseUrl, trimmed);
-                oss << (absU.empty() ? trimmed : makeProxyUrl(proxyBase, absU, refererUrl)) << "\n";
+                oss << (absU.empty() ? trimmed : makeProxyUrl(proxyBase, absU, refererUrl, uaProfile)) << "\n";
             }
         }
         return oss.str();
@@ -588,6 +606,9 @@ public:
         out += ",\"altEmbedUrl\":" + jsonEscape(r.altEmbedUrl);
         out += ",\"playUrl\":" + jsonEscape(r.playUrl);
         out += ",\"directUrl\":" + jsonEscape(r.directUrl);
+        out += ",\"audioDirectUrl\":" + jsonEscape(r.audioDirectUrl);
+        out += ",\"audioPlayUrl\":" + jsonEscape(r.audioPlayUrl);
+        out += ",\"uaProfile\":" + jsonEscape(r.uaProfile);
         out += ",\"proxyFrameUrl\":" + jsonEscape(r.proxyFrameUrl);
         out += ",\"title\":" + jsonEscape(r.title);
         out += ",\"id\":" + jsonEscape(r.id);
@@ -596,7 +617,308 @@ public:
         return out;
     }
 
-    std::string resolveMediaUrlJson(const std::string& rawInput) {
+    static bool extractYouTubeStream(const std::string& videoId, const std::string& proxyBase, ResolvedMedia& res) {
+        if (videoId.empty()) return false;
+        auto tryClient = [&](const std::string& uaProf, const std::string& bodyJson) -> bool {
+            std::string resp;
+            if (!postWinHttpJson(
+                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    bodyJson,
+                    "https://www.youtube.com/",
+                    L"",
+                    userAgentForProfile(uaProf),
+                    resp) || resp.empty()) {
+                return false;
+            }
+            if (res.title.empty()) {
+                size_t vdPos = 0;
+                if (findJsonKeyPos(resp, "videoDetails", vdPos)) {
+                    std::string vd = extractJsonObjectSlice(resp, vdPos);
+                    std::string t = extractJsonString(vd, "title");
+                    if (!t.empty()) res.title = t;
+                }
+            }
+            size_t sdPos = 0;
+            if (!findJsonKeyPos(resp, "streamingData", sdPos)) return false;
+            std::string sd = extractJsonObjectSlice(resp, sdPos);
+            if (sd.empty()) return false;
+
+            std::string hlsUrl = extractJsonString(sd, "hlsManifestUrl");
+            std::string bestVideoUrl;
+            int bestVideoH = -1;
+            std::string bestAudioUrl;
+            int bestAudioScore = -1;
+
+            auto scanFormatArray = [&](const std::string& key, bool isMuxed) {
+                size_t aPos = 0;
+                if (!findJsonKeyPos(sd, key, aPos) || aPos >= sd.size() || sd[aPos] != '[') return;
+                size_t p = aPos + 1;
+                while (p < sd.size()) {
+                    while (p < sd.size() && (sd[p] == ' ' || sd[p] == ',' || sd[p] == '\n' || sd[p] == '\r' || sd[p] == '\t')) ++p;
+                    if (p >= sd.size() || sd[p] == ']') break;
+                    if (sd[p] != '{') { ++p; continue; }
+                    std::string obj = extractJsonObjectSlice(sd, p);
+                    if (obj.empty()) break;
+                    p += obj.size();
+                    std::string u = extractJsonString(obj, "url");
+                    if (u.empty()) continue;
+                    std::string mime = toLowerAscii(extractJsonString(obj, "mimeType"));
+                    int h = extractJsonInt(obj, "height", 0);
+                    int br = extractJsonInt(obj, "bitrate", 0);
+                    if (isMuxed && mime.rfind("video/mp4", 0) == 0) {
+                        if (h > bestVideoH || (h == bestVideoH && bestVideoUrl.empty())) {
+                            bestVideoH = h;
+                            bestVideoUrl = u;
+                        }
+                    } else if (!isMuxed && mime.rfind("audio/", 0) == 0) {
+                        int score = (mime.find("audio/mp4") != std::string::npos ? 10000000 : 5000000) + br;
+                        if (score > bestAudioScore) {
+                            bestAudioScore = score;
+                            bestAudioUrl = u;
+                        }
+                    }
+                }
+            };
+            scanFormatArray("formats", true);
+            scanFormatArray("adaptiveFormats", false);
+
+            if (bestVideoUrl.empty() && hlsUrl.empty() && bestAudioUrl.empty()) return false;
+
+            res.uaProfile = uaProf;
+            if (!bestAudioUrl.empty()) {
+                res.audioDirectUrl = bestAudioUrl;
+                res.audioPlayUrl = makeProxyUrl(proxyBase, bestAudioUrl, "https://www.youtube.com/", uaProf);
+            }
+            if (!bestVideoUrl.empty()) {
+                res.kind = "video";
+                res.provider = "YouTube";
+                res.directUrl = bestVideoUrl;
+                res.playUrl = makeProxyUrl(proxyBase, bestVideoUrl, "https://www.youtube.com/", uaProf);
+                if (!hlsUrl.empty()) {
+                    res.altEmbedUrl = makeProxyUrl(proxyBase, hlsUrl, "https://www.youtube.com/", uaProf);
+                }
+                if (res.audioDirectUrl.empty()) {
+                    res.audioDirectUrl = bestVideoUrl;
+                    res.audioPlayUrl = res.playUrl;
+                }
+                return true;
+            }
+            if (!hlsUrl.empty()) {
+                res.kind = "hls";
+                res.provider = "YouTube";
+                res.directUrl = hlsUrl;
+                res.playUrl = makeProxyUrl(proxyBase, hlsUrl, "https://www.youtube.com/", uaProf);
+                if (res.audioDirectUrl.empty()) {
+                    res.audioDirectUrl = hlsUrl;
+                    res.audioPlayUrl = res.playUrl;
+                }
+                return true;
+            }
+            return false;
+        };
+
+        std::string vrBody =
+            std::string("{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32,\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":") +
+            jsonEscape(videoId) + ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+        if (tryClient("vr", vrBody)) return true;
+
+        std::string iosBody =
+            std::string("{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.03.02\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.2.1.22C161\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":") +
+            jsonEscape(videoId) + ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+        if (tryClient("ios", iosBody)) return true;
+
+        std::string tvBody =
+            std::string("{\"context\":{\"client\":{\"clientName\":\"TVHTML5_SIMPLY_EMBEDDED_PLAYER\",\"clientVersion\":\"2.0\",\"hl\":\"en\",\"gl\":\"US\"},\"thirdParty\":{\"embedUrl\":\"https://www.youtube.com/\"}},\"videoId\":") +
+            jsonEscape(videoId) + ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+        if (tryClient("tv", tvBody)) return true;
+
+        // Fallback via public Piped instance
+        std::string fU, pCt, pBody;
+        if (fetchBoundedHttp("https://pipedapi.kavin.rocks/streams/" + urlEncode(videoId), "https://piped.video/", "", fU, pCt, pBody, 1048576) && !pBody.empty()) {
+            if (res.title.empty()) {
+                std::string t = extractJsonString(pBody, "title");
+                if (!t.empty()) res.title = t;
+            }
+            std::string hls = extractJsonString(pBody, "hls");
+            if (!hls.empty() && hls.rfind("http", 0) == 0) {
+                res.kind = "hls";
+                res.provider = "YouTube";
+                res.uaProfile = "web";
+                res.directUrl = hls;
+                res.playUrl = makeProxyUrl(proxyBase, hls, "https://piped.video/", "web");
+                res.audioDirectUrl = hls;
+                res.audioPlayUrl = res.playUrl;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool extractRutubeStream(const std::string& rutubeId, const std::string& pKey, const std::string& proxyBase, ResolvedMedia& res) {
+        if (rutubeId.empty()) return false;
+        std::string api = "https://rutube.ru/api/play/options/" + urlEncode(rutubeId) + "/?no_404=true&referer=https%3A%2F%2Frutube.ru";
+        if (!pKey.empty()) api += "&p=" + urlEncode(pKey);
+        std::string fU, ct, body;
+        if (!fetchBoundedHttp(api, "https://rutube.ru/", "", fU, ct, body, 1048576) || body.empty()) return false;
+        if (res.title.empty()) {
+            std::string t = extractJsonString(body, "title");
+            if (!t.empty()) res.title = t;
+        }
+        std::string m3u8 = extractJsonString(body, "m3u8");
+        if (m3u8.empty()) {
+            size_t vbPos = 0;
+            if (findJsonKeyPos(body, "video_balancer", vbPos)) {
+                std::string vb = extractJsonObjectSlice(body, vbPos);
+                m3u8 = extractJsonString(vb, "m3u8");
+                if (m3u8.empty()) m3u8 = extractJsonString(vb, "default");
+            }
+        }
+        if (m3u8.empty() || m3u8.rfind("http", 0) != 0) return false;
+        res.kind = (toLowerAscii(m3u8).find(".m3u8") != std::string::npos) ? "hls" : "video";
+        res.provider = "Rutube";
+        res.directUrl = m3u8;
+        res.playUrl = makeProxyUrl(proxyBase, m3u8, "https://rutube.ru/", "web");
+        return true;
+    }
+
+    static bool extractVkStream(const std::string& embedOrPageUrl, const std::string& htmlHint, const std::string& proxyBase, ResolvedMedia& res) {
+        std::string body = htmlHint;
+        std::string srcUrl = embedOrPageUrl;
+        if (body.empty() || (body.find("url720") == std::string::npos && body.find("url480") == std::string::npos && body.find("\"hls\"") == std::string::npos)) {
+            std::string fU, ct, b2;
+            if (fetchBoundedHttp(srcUrl, "https://vk.com/", "", fU, ct, b2, 2097152) && !b2.empty()) {
+                body = b2;
+            }
+        }
+        if (body.empty()) return false;
+        std::string un = unescapeHtmlAndJs(body);
+        const char* keys[] = {"\"url1080\"", "\"url720\"", "\"url480\"", "\"url360\"", "\"url240\""};
+        for (const char* k : keys) {
+            size_t kp = un.find(k);
+            if (kp != std::string::npos) {
+                size_t col = un.find(':', kp);
+                size_t q1 = col != std::string::npos ? un.find('"', col + 1) : std::string::npos;
+                size_t q2 = q1 != std::string::npos ? un.find('"', q1 + 1) : std::string::npos;
+                if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
+                    std::string u = un.substr(q1 + 1, q2 - q1 - 1);
+                    if (u.rfind("http", 0) == 0) {
+                        res.kind = "video";
+                        res.provider = "VK Video";
+                        res.directUrl = u;
+                        res.playUrl = makeProxyUrl(proxyBase, u, "https://vk.com/", "web");
+                        return true;
+                    }
+                }
+            }
+        }
+        std::smatch hm;
+        if (std::regex_search(un, hm, std::regex(R"(["']hls["']\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["'])", std::regex::icase))) {
+            res.kind = "hls";
+            res.provider = "VK Video";
+            res.directUrl = hm[1].str();
+            res.playUrl = makeProxyUrl(proxyBase, res.directUrl, "https://vk.com/", "web");
+            return true;
+        }
+        return false;
+    }
+
+    static bool extractTwitchStream(const std::string& kind, const std::string& id, const std::string& proxyBase, ResolvedMedia& res) {
+        if (id.empty()) return false;
+        std::string resp;
+        if (kind == "clip") {
+            std::string q = "{\"operationName\":\"VideoAccessToken_Clip\",\"variables\":{\"slug\":" + jsonEscape(id) +
+                            "},\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"36b89d2507fce29e5ca551df756d27c1cfe079e2609642b4390aa4c35796eb11\"}}}";
+            if (!postWinHttpJson("https://gql.twitch.tv/gql", q, "https://www.twitch.tv/",
+                                 L"Client-Id: kimne78kx3ncx6brgo4mv6wki5h1ko\r\n", userAgentForProfile("web"), resp)) {
+                return false;
+            }
+            std::string sig = extractJsonString(resp, "signature");
+            std::string tok = extractJsonString(resp, "value");
+            std::string src = extractJsonString(resp, "sourceURL");
+            if (!src.empty()) {
+                if (!sig.empty() && !tok.empty() && src.find("sig=") == std::string::npos) {
+                    src += (src.find('?') == std::string::npos ? "?" : "&") + std::string("sig=") + urlEncode(sig) + "&token=" + urlEncode(tok);
+                }
+                res.kind = "video";
+                res.provider = "Twitch Clip";
+                res.directUrl = src;
+                res.playUrl = makeProxyUrl(proxyBase, src, "https://www.twitch.tv/", "web");
+                return true;
+            }
+            return false;
+        }
+        bool isVod = (kind == "vod");
+        std::string vars = isVod
+            ? ("\"isLive\":false,\"login\":\"\",\"isVod\":true,\"vodID\":" + jsonEscape(id) + ",\"playerType\":\"site\"")
+            : ("\"isLive\":true,\"login\":" + jsonEscape(toLowerAscii(id)) + ",\"isVod\":false,\"vodID\":\"\",\"playerType\":\"site\"");
+        std::string q = "{\"operationName\":\"PlaybackAccessToken_Template\",\"query\":\"query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { streamPlaybackAccessToken(channelName: $login, params: {platform: \\\"web\\\", playerBackend: \\\"mediaplayer\\\", playerType: $playerType}) @include(if: $isLive) { value signature } videoPlaybackAccessToken(id: $vodID, params: {platform: \\\"web\\\", playerBackend: \\\"mediaplayer\\\", playerType: $playerType}) @include(if: $isVod) { value signature } }\",\"variables\":{" + vars + "}}";
+        if (!postWinHttpJson("https://gql.twitch.tv/gql", q, "https://www.twitch.tv/",
+                             L"Client-Id: kimne78kx3ncx6brgo4mv6wki5h1ko\r\n", userAgentForProfile("web"), resp)) {
+            return false;
+        }
+        std::string sig = extractJsonString(resp, "signature");
+        std::string tok = extractJsonString(resp, "value");
+        if (sig.empty() || tok.empty()) return false;
+        std::string usher = isVod
+            ? ("https://usher.ttvnw.net/vod/" + urlEncode(id) + ".m3u8?allow_source=true&sig=" + urlEncode(sig) + "&token=" + urlEncode(tok))
+            : ("https://usher.ttvnw.net/api/channel/hls/" + urlEncode(toLowerAscii(id)) + ".m3u8?allow_source=true&fast_bread=true&sig=" + urlEncode(sig) + "&token=" + urlEncode(tok));
+        res.kind = "hls";
+        res.provider = isVod ? "Twitch VOD" : "Twitch";
+        res.directUrl = usher;
+        res.playUrl = makeProxyUrl(proxyBase, usher, "https://www.twitch.tv/", "web");
+        return true;
+    }
+
+    static bool extractSoundCloudStream(const std::string& html, const std::string& pageUrl, const std::string& proxyBase, ResolvedMedia& res) {
+        if (html.empty()) return false;
+        std::string un = unescapeHtmlAndJs(html);
+        std::smatch sm;
+        std::string transUrl;
+        if (std::regex_search(un, sm, std::regex(R"((https://api-v2\.soundcloud\.com/media/soundcloud:tracks:[^"'\s<>\\]+/stream/(?:progressive|hls)))", std::regex::icase))) {
+            transUrl = sm[1].str();
+        }
+        if (transUrl.empty()) return false;
+        std::string cid;
+        if (std::regex_search(un, sm, std::regex(R"(client_id\s*[:=]\s*["']([A-Za-z0-9]{20,40})["'])"))) {
+            cid = sm[1].str();
+        }
+        if (!cid.empty()) {
+            std::string fU, ct, jBody;
+            std::string reqU = transUrl + (transUrl.find('?') == std::string::npos ? "?" : "&") + "client_id=" + urlEncode(cid);
+            if (fetchBoundedHttp(reqU, "https://soundcloud.com/", "", fU, ct, jBody, 262144) && !jBody.empty()) {
+                std::string audioU = extractJsonString(jBody, "url");
+                if (!audioU.empty() && audioU.rfind("http", 0) == 0) {
+                    res.kind = (toLowerAscii(audioU).find(".m3u8") != std::string::npos) ? "hls" : "audio";
+                    res.provider = "SoundCloud";
+                    res.directUrl = audioU;
+                    res.playUrl = makeProxyUrl(proxyBase, audioU, pageUrl, "web");
+                    res.audioDirectUrl = audioU;
+                    res.audioPlayUrl = res.playUrl;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool extractVimeoStream(const std::string& vimeoId, const std::string& proxyBase, ResolvedMedia& res) {
+        if (vimeoId.empty()) return false;
+        std::string fU, ct, body;
+        if (!fetchBoundedHttp("https://player.vimeo.com/video/" + urlEncode(vimeoId) + "/config", "https://vimeo.com/", "", fU, ct, body, 1048576) || body.empty()) {
+            return false;
+        }
+        std::smatch sm;
+        if (std::regex_search(body, sm, std::regex(R"(["']url["']\s*:\s*["'](https?://[^"']+\.mp4[^"']*)["'])"))) {
+            res.kind = "video";
+            res.provider = "Vimeo";
+            res.directUrl = unescapeHtmlAndJs(sm[1].str());
+            res.playUrl = makeProxyUrl(proxyBase, res.directUrl, "https://vimeo.com/", "web");
+            return true;
+        }
+        return false;
+    }
+
+    std::string resolveMediaUrlJson(const std::string& rawInput, int depth = 0) {
         if (!running_.load()) start();
         std::string url = extractInputUrl(rawInput);
         if (url.empty()) {
@@ -613,10 +935,114 @@ public:
 
         // Fetch initial headers/body (with bounded cap 1.5MB) to inspect Content-Type, redirects, and HTML tags
         fetchBoundedHttp(url, urlOrigin(url) + "/", "", finalUrl, ct, html, 1572864);
-        ResolvedMedia r = resolveFromHtml(finalUrl.empty() ? url : finalUrl, ct, html, pBase);
+        std::string effUrl = finalUrl.empty() ? url : finalUrl;
+        ResolvedMedia r = resolveFromHtml(effUrl, ct, html, pBase);
         r.url = url;
-        r.finalUrl = finalUrl.empty() ? url : finalUrl;
+        r.finalUrl = effUrl;
+
+        // Attempt direct-stream extraction so QWebEngineView plays native <video>/<audio> even when cross-origin iframes are restricted
+        if (r.kind == "youtube" && !r.id.empty()) {
+            extractYouTubeStream(r.id, pBase, r);
+        } else if (r.provider == "Rutube" && !r.id.empty()) {
+            std::string pKey;
+            std::smatch pm;
+            if (std::regex_search(effUrl, pm, std::regex(R"([?&]p=([A-Za-z0-9_-]+))"))) pKey = pm[1].str();
+            else if (std::regex_search(r.embedUrl, pm, std::regex(R"([?&]p=([A-Za-z0-9_-]+))"))) pKey = pm[1].str();
+            extractRutubeStream(r.id, pKey, pBase, r);
+        } else if (r.provider == "VK Video") {
+            extractVkStream(r.embedUrl.empty() ? effUrl : r.embedUrl, html, pBase, r);
+        } else if (r.provider == "Twitch Clip" && !r.id.empty()) {
+            extractTwitchStream("clip", r.id, pBase, r);
+        } else if (r.provider == "Twitch VOD" && !r.id.empty()) {
+            extractTwitchStream("vod", r.id, pBase, r);
+        } else if (r.provider == "Twitch" && !r.id.empty()) {
+            extractTwitchStream("live", r.id, pBase, r);
+        } else if (r.provider == "Vimeo" && !r.id.empty()) {
+            extractVimeoStream(r.id, pBase, r);
+        } else if (toLowerAscii(effUrl).find("soundcloud.com") != std::string::npos) {
+            extractSoundCloudStream(html, effUrl, pBase, r);
+        } else if (depth == 0 && r.kind == "iframe" && r.provider == "Page Embed" && !r.embedUrl.empty() && r.embedUrl != effUrl) {
+            std::string subF, subCt, subHtml;
+            fetchBoundedHttp(r.embedUrl, effUrl, "", subF, subCt, subHtml, 1572864);
+            ResolvedMedia sub = resolveFromHtml(subF.empty() ? r.embedUrl : subF, subCt, subHtml, pBase);
+            if (sub.kind == "video" || sub.kind == "hls" || sub.kind == "audio") {
+                if (sub.title.empty()) sub.title = r.title;
+                sub.url = url;
+                sub.finalUrl = effUrl;
+                return toJson(sub);
+            }
+        }
+
         return toJson(r);
+    }
+
+    std::string fetchMediaChunkJson(const std::string& bodyJson) {
+        std::string url = extractJsonString(bodyJson, "url");
+        std::string ref = extractJsonString(bodyJson, "referer");
+        std::string uaProf = extractJsonString(bodyJson, "ua");
+        if (uaProf.empty()) uaProf = "web";
+        long long start = static_cast<long long>(extractJsonDouble(bodyJson, "start", 0.0));
+        if (start < 0) start = 0;
+        int len = extractJsonInt(bodyJson, "length", 262144);
+        len = std::clamp(len, 1024, 524288);
+
+        std::string uLow = toLowerAscii(url);
+        if (uLow.rfind("http://", 0) != 0 && uLow.rfind("https://", 0) != 0) {
+            return R"({"ok":false,"error":"invalid_url"})";
+        }
+        if (ref.empty()) ref = urlOrigin(url) + "/";
+        std::string rangeHdr = "bytes=" + std::to_string(start) + "-" + std::to_string(start + len - 1);
+
+        HttpOpenResult h;
+        if (!openWinHttpGet(url, ref, rangeHdr, h, userAgentForProfile(uaProf))) {
+            return R"({"ok":false,"error":"http_failed"})";
+        }
+        std::string bytes;
+        bytes.reserve(static_cast<size_t>(len));
+        char buf[32768];
+        DWORD avail = 0;
+        while (bytes.size() < static_cast<size_t>(len) && WinHttpQueryDataAvailable(h.hReq, &avail) && avail > 0) {
+            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
+            if (bytes.size() + toRead > static_cast<size_t>(len)) toRead = static_cast<DWORD>(static_cast<size_t>(len) - bytes.size());
+            DWORD rd = 0;
+            if (!WinHttpReadData(h.hReq, buf, toRead, &rd) || rd == 0) break;
+            bytes.append(buf, rd);
+        }
+        DWORD stCode = h.statusCode;
+        std::string ct = h.contentType;
+        std::string cr = h.contentRange;
+        std::string cl = h.contentLength;
+        closeHttp(h);
+
+        long long totalLen = -1;
+        size_t sl = cr.rfind('/');
+        if (sl != std::string::npos) {
+            std::string tot = cr.substr(sl + 1);
+            if (tot != "*") totalLen = std::strtoll(tot.c_str(), nullptr, 10);
+        } else if (!cl.empty() && stCode == 200) {
+            totalLen = std::strtoll(cl.c_str(), nullptr, 10);
+        }
+        bool eof = bytes.empty() || (stCode == 200 && static_cast<long long>(bytes.size()) < len) ||
+                   (totalLen > 0 && start + static_cast<long long>(bytes.size()) >= totalLen);
+
+        static const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string b64;
+        b64.reserve(((bytes.size() + 2) / 3) * 4);
+        int val = 0, valb = -6;
+        for (unsigned char c : bytes) {
+            val = (val << 8) + c;
+            valb += 8;
+            while (valb >= 0) { b64.push_back(kB64[(val >> valb) & 0x3f]); valb -= 6; }
+        }
+        if (valb > -6) b64.push_back(kB64[((val << 8) >> (valb + 8)) & 0x3f]);
+        while (b64.size() % 4) b64.push_back('=');
+
+        return std::string("{\"ok\":true,\"status\":") + std::to_string(stCode) +
+               ",\"contentType\":" + jsonEscape(ct) +
+               ",\"contentRange\":" + jsonEscape(cr) +
+               ",\"totalLength\":" + std::to_string(totalLen) +
+               ",\"eof\":" + (eof ? "true" : "false") +
+               ",\"dataB64\":" + jsonEscape(b64) + "}";
     }
 
 private:
@@ -637,7 +1063,42 @@ private:
         if (h.hSess) { WinHttpCloseHandle(h.hSess); h.hSess = nullptr; }
     }
 
-    static bool openWinHttpGet(const std::string& url, const std::string& referer, const std::string& rangeHdr, HttpOpenResult& out) {
+    static std::string extractJsonObjectSlice(const std::string& s, size_t startPos) {
+        if (startPos >= s.size() || s[startPos] != '{') return {};
+        int depth = 0;
+        bool inStr = false;
+        size_t i = startPos;
+        while (i < s.size()) {
+            char c = s[i];
+            if (c == '"' && (i == 0 || s[i - 1] != '\\')) inStr = !inStr;
+            else if (!inStr) {
+                if (c == '{') ++depth;
+                else if (c == '}') {
+                    if (--depth == 0) return s.substr(startPos, i - startPos + 1);
+                }
+            }
+            ++i;
+        }
+        return {};
+    }
+
+    static HINTERNET openWinHttpSession(const std::wstring& ua) {
+        const wchar_t* useUa = ua.empty()
+            ? L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            : ua.c_str();
+        HINTERNET s = nullptr;
+#ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        s = WinHttpOpen(useUa, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+#endif
+        if (!s) {
+            s = WinHttpOpen(useUa, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        }
+        return s;
+    }
+
+    static bool postWinHttpJson(const std::string& url, const std::string& bodyJson, const std::string& referer,
+                                const std::wstring& extraHeaders, const std::wstring& ua, std::string& outBody) {
+        outBody.clear();
         std::wstring wUrl = utf8ToWide(url);
         URL_COMPONENTS uc{};
         uc.dwStructSize = sizeof(uc);
@@ -649,9 +1110,52 @@ private:
         uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
         if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc)) return false;
 
-        out.hSess = WinHttpOpen(
-            L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HttpOpenResult h;
+        h.hSess = openWinHttpSession(ua);
+        if (!h.hSess) return false;
+        WinHttpSetTimeouts(h.hSess, 5000, 6000, 8000, 12000);
+        h.hConn = WinHttpConnect(h.hSess, hostBuf, uc.nPort, 0);
+        if (!h.hConn) { closeHttp(h); return false; }
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        h.hReq = WinHttpOpenRequest(h.hConn, L"POST", pathBuf[0] ? pathBuf : L"/", nullptr,
+                                    referer.empty() ? WINHTTP_NO_REFERER : utf8ToWide(referer).c_str(),
+                                    WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (!h.hReq) { closeHttp(h); return false; }
+
+        std::wstring hdrs = L"Content-Type: application/json\r\n" + extraHeaders;
+        WinHttpAddRequestHeaders(h.hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        if (!WinHttpSendRequest(h.hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                const_cast<char*>(bodyJson.data()), static_cast<DWORD>(bodyJson.size()),
+                                static_cast<DWORD>(bodyJson.size()), 0) ||
+            !WinHttpReceiveResponse(h.hReq, nullptr)) {
+            closeHttp(h);
+            return false;
+        }
+        char buf[16384];
+        DWORD avail = 0;
+        while (outBody.size() < 2097152 && WinHttpQueryDataAvailable(h.hReq, &avail) && avail > 0) {
+            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
+            DWORD rd = 0;
+            if (!WinHttpReadData(h.hReq, buf, toRead, &rd) || rd == 0) break;
+            outBody.append(buf, rd);
+        }
+        closeHttp(h);
+        return !outBody.empty();
+    }
+
+    static bool openWinHttpGet(const std::string& url, const std::string& referer, const std::string& rangeHdr, HttpOpenResult& out, const std::wstring& ua = L"") {
+        std::wstring wUrl = utf8ToWide(url);
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t hostBuf[512]{};
+        wchar_t pathBuf[4096]{};
+        uc.lpszHostName = hostBuf;
+        uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+        uc.lpszUrlPath = pathBuf;
+        uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+        if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc)) return false;
+
+        out.hSess = openWinHttpSession(ua);
         if (!out.hSess) return false;
         WinHttpSetTimeouts(out.hSess, 5000, 6000, 8000, 12000);
 
@@ -811,6 +1315,8 @@ private:
                 "Access-Control-Allow-Origin: *\r\n"
                 "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
                 "Access-Control-Allow-Headers: Range\r\n"
+                "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n"
+                "Cross-Origin-Resource-Policy: cross-origin\r\n"
                 "Connection: close\r\n\r\n";
             sendAll(cs, optResp, std::strlen(optResp));
             closesocket(cs);
@@ -839,10 +1345,11 @@ private:
 
         std::string targetUrl = queryParam(qs, "u");
         std::string refUrl = queryParam(qs, "r");
+        std::string uaProf = queryParam(qs, "ua");
         std::string tLow = toLowerAscii(targetUrl);
         if ((tLow.rfind("http://", 0) != 0 && tLow.rfind("https://", 0) != 0) ||
             (route != "/proxy" && route != "/frame")) {
-            const char* badResp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const char* badResp = "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             sendAll(cs, badResp, std::strlen(badResp));
             closesocket(cs);
             return;
@@ -852,7 +1359,7 @@ private:
         if (route == "/frame") {
             std::string finalU, ct, body;
             if (!fetchBoundedHttp(targetUrl, refUrl, "", finalU, ct, body, 4194304)) {
-                const char* errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nFailed to load page";
+                const char* errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nConnection: close\r\n\r\nFailed to load page";
                 sendAll(cs, errResp, std::strlen(errResp));
                 closesocket(cs);
                 return;
@@ -866,6 +1373,7 @@ private:
                 << "Content-Type: " << ct << "\r\n"
                 << "Content-Length: " << body.size() << "\r\n"
                 << "Access-Control-Allow-Origin: *\r\n"
+                << "Cross-Origin-Resource-Policy: cross-origin\r\n"
                 << "Connection: close\r\n\r\n";
             std::string hs = hdr.str();
             sendAll(cs, hs.data(), hs.size());
@@ -876,8 +1384,8 @@ private:
 
         // /proxy: HLS playlist rewriting or streaming byte proxy with Range forwarding
         HttpOpenResult h;
-        if (!openWinHttpGet(targetUrl, refUrl, rangeHdr, h)) {
-            const char* errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        if (!openWinHttpGet(targetUrl, refUrl, rangeHdr, h, userAgentForProfile(uaProf))) {
+            const char* errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nConnection: close\r\n\r\n";
             sendAll(cs, errResp, std::strlen(errResp));
             closesocket(cs);
             return;
@@ -900,12 +1408,14 @@ private:
             }
             std::string baseForPl = h.finalUrl.empty() ? targetUrl : h.finalUrl;
             closeHttp(h);
-            std::string rewritten = rewriteHlsPlaylist(pl, baseForPl, refUrl, proxyBaseUrl());
+            std::string rewritten = rewriteHlsPlaylist(pl, baseForPl, refUrl, proxyBaseUrl(), uaProf);
             std::ostringstream hdr;
             hdr << "HTTP/1.1 200 OK\r\n"
                 << "Content-Type: application/vnd.apple.mpegurl\r\n"
                 << "Content-Length: " << rewritten.size() << "\r\n"
                 << "Access-Control-Allow-Origin: *\r\n"
+                << "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n"
+                << "Cross-Origin-Resource-Policy: cross-origin\r\n"
                 << "Cache-Control: no-cache\r\n"
                 << "Connection: close\r\n\r\n";
             std::string hs = hdr.str();
@@ -920,7 +1430,9 @@ private:
         hdr << "HTTP/1.1 " << stCode << (stCode == 206 ? " Partial Content" : " OK") << "\r\n"
             << "Content-Type: " << (h.contentType.empty() ? "application/octet-stream" : h.contentType) << "\r\n"
             << "Accept-Ranges: bytes\r\n"
-            << "Access-Control-Allow-Origin: *\r\n";
+            << "Access-Control-Allow-Origin: *\r\n"
+            << "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n"
+            << "Cross-Origin-Resource-Policy: cross-origin\r\n";
         if (!h.contentRange.empty()) hdr << "Content-Range: " << h.contentRange << "\r\n";
         if (!h.contentLength.empty()) hdr << "Content-Length: " << h.contentLength << "\r\n";
         hdr << "Connection: close\r\n\r\n";

@@ -338,25 +338,33 @@
           const sps = nals.find((n) => n.type === 7)?.nal;
           const pps = nals.find((n) => n.type === 8)?.nal;
           if (sps && pps) {
+            this._lastKeyframe = { u8: u8.slice ? u8.slice() : new Uint8Array(u8), tsUs, w, h };
             const codec = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
+            const mode = this._decMode || "annexb";
             if (!this.videoDecoder || this.videoDecoder.state === "closed" ||
-                this.curW !== w || this.curH !== h || codec !== this.videoCodec) {
+                this.curW !== w || this.curH !== h || codec !== this.videoCodec || this._cfgMode !== mode) {
               this.curW = w;
               this.curH = h;
               this.videoCodec = codec;
-              this._recreateVideoDecoder(codec, buildAvcC(sps, pps));
+              this._cfgMode = mode;
+              this._recreateVideoDecoder(codec, mode === "avcc" ? buildAvcC(sps, pps) : null);
             }
           }
         }
 
         if (this.videoDecoder && this.videoDecoder.state === "configured") {
-          const avccData = annexBToAvcc(nals);
-          if (!avccData || !avccData.length) return;
+          let data;
+          if (this._cfgMode === "avcc") {
+            data = annexBToAvcc(nals);
+          } else {
+            data = u8;
+          }
+          if (!data || !data.length) return;
           if (isKey) this.needKeyframe = false;
           this.videoDecoder.decode(new EncodedVideoChunk({
             type: isKey ? "key" : "delta",
             timestamp: tsUs,
-            data: avccData
+            data
           }));
         }
       } catch (err) {
@@ -441,25 +449,45 @@
         }
       } catch {}
       this.needKeyframe = true;
+      const decRef = { dec: null };
       this.videoDecoder = new VideoDecoder({
         output: (frame) => {
           this.decodedFrames++;
+          this._decoderOkAt = Date.now();
           if (this.videoWriter && this.streaming) {
             this.videoWriter.write(frame).catch(() => {});
           }
           frame.close();
+          if (this.decodedFrames === 1) {
+            // First decoded frame: make sure the self-preview / stage <video> is attached now.
+            setTimeout(() => {
+              try { this._attachStreamIfMounted(); } catch (_) {}
+              try { this.emit && this.emit(); } catch (_) {}
+            }, 0);
+          }
         },
         error: (e) => {
-          console.warn("[TeleCord HdRtc] VideoDecoder error:", e);
-          if (!this._forceSwDecoder) {
+          console.warn("[Kimerra HdRtc] VideoDecoder error:", e);
+          if (decRef.dec !== this.videoDecoder) return;
+          // Fallback chain: Annex-B -> avcC(description) -> avcC + software decoder.
+          if ((this._decMode || "annexb") === "annexb") {
+            this._decMode = "avcc";
+          } else if (!this._forceSwDecoder) {
             this._forceSwDecoder = true;
-            try { if (this.videoDecoder && this.videoDecoder.state !== "closed") this.videoDecoder.close(); } catch {}
-            this.videoDecoder = null;
           }
+          try { if (this.videoDecoder && this.videoDecoder.state !== "closed") this.videoDecoder.close(); } catch {}
+          this.videoDecoder = null;
           this.needKeyframe = true;
+          const kf = this._lastKeyframe;
+          if (kf && this.streaming) {
+            setTimeout(() => {
+              try { this._handleEncodedVideoChunk(kf.u8, kf.tsUs, true, kf.w, kf.h); } catch (_) {}
+            }, 0);
+          }
           NS.Api.nativeHdKeyframe();
         }
       });
+      decRef.dec = this.videoDecoder;
       const cfg = {
         codec: codec || "avc1.4d401f",
         optimizeForLatency: true,
@@ -613,6 +641,16 @@
     }
 
     async startVdoStream(chatId, myGuid, opts = {}) {
+      // The external vdo.ninja <iframe> push mode cannot capture inside QtWebEngine subframes
+      // (no getDisplayMedia + CSP) and produced a black preview. All HD streams now use the
+      // native DXGI/MediaFoundation pipeline with WebRTC delivery.
+      const o = { ...(opts || {}) };
+      delete o.engine;
+      if (o.streamMode === "vdo") o.streamMode = "hd";
+      return this.startCapture(chatId, myGuid, o);
+    }
+
+    async _legacyStartVdoStream(chatId, myGuid, opts = {}) {
       await this.stopAll();
       const { pr, w, h, fps, vb, codec, hint, audio, meshcast } = this._normalizeVdoOpts(opts);
       this.updatePrefs({ ...(opts || {}), streamMode: "hd", vdoCodec: codec, bitrate: vb, meshcast });

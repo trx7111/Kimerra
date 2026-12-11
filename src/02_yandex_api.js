@@ -405,12 +405,13 @@
     }
 
     updateServerClockFromMessage(msg) {
-      if (!msg) return;
+      // Do not overwrite _serverTimeOffsetMs from historical fetched messages (causes presence TTL skew)
+      if (!msg || !msg.__liveServerResponse) return;
       const rawTs = msg.editTimestamp || msg.timestamp;
       if (typeof rawTs === "number" && rawTs > 1e14) {
         const msgMs = Math.floor(rawTs / 1000);
         const diff = msgMs - Date.now();
-        if (Math.abs(diff) < 86400 * 365 * 1000 && Math.abs(diff) > 1500) {
+        if (Math.abs(diff) < 3600000 && Math.abs(diff) > 1500) {
           this._serverTimeOffsetMs = diff;
         }
       }
@@ -1471,6 +1472,7 @@
     nativeSetDefaultAudioDevice(deviceId) { return this.nativeCall("/api/audio/set-default-device", "POST", { deviceId }); }
     nativeFetchImage(url) { return this.nativeCall("/api/fetch-image", "POST", { url }, 8000); }
     nativeMediaResolve(url) { return this.nativeCall("/api/media/resolve", "POST", { url }, 15000); }
+    nativeMediaChunk(payload) { return this.nativeCall("/api/media/chunk", "POST", payload || {}, 15000); }
     nativeAuthReady() { return this.nativeCall("/api/auth/ready", "POST", {}); }
     nativeGameActivity() { return this.nativeCall("/api/activity/current", "GET"); }
     nativeInteractiveState(cfg) { return this.nativeCall("/api/interactive/state", "POST", cfg || {}); }

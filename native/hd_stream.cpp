@@ -1034,6 +1034,11 @@ void HdStreamManager::start(HICON) {
     managerRunning_.store(true);
 }
 
+void HdStreamManager::setEvalCallback(std::function<void(const std::string&)> fn) {
+    std::lock_guard<std::mutex> lk(evalCbMtx_);
+    evalCallback_ = std::move(fn);
+}
+
 void HdStreamManager::stop() {
     managerRunning_.store(false);
     stopCapture();
@@ -1106,23 +1111,33 @@ std::string HdStreamManager::listSourcesJson(DWORD excludePid) {
 }
 
 bool HdStreamManager::pushJsFast(const std::string& expr) {
-    HINTERNET hWs = nullptr;
     {
         std::lock_guard<std::mutex> lk(wsMtx_);
-        hWs = static_cast<HINTERNET>(wsHandle_);
-        if (!hWs) return false;
-        int id = wsCmdId_.fetch_add(1);
-        std::string cdpCmd = "{\"id\":" + std::to_string(id) +
-                             ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" +
-                             jsonEscape(expr) + ",\"awaitPromise\":false}}";
-        DWORD err = WinHttpWebSocketSend(
-            hWs,
-            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-            const_cast<char*>(cdpCmd.data()),
-            static_cast<DWORD>(cdpCmd.size())
-        );
-        return err == ERROR_SUCCESS;
+        HINTERNET hWs = static_cast<HINTERNET>(wsHandle_);
+        if (hWs) {
+            int id = wsCmdId_.fetch_add(1);
+            std::string cdpCmd = "{\"id\":" + std::to_string(id) +
+                                 ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" +
+                                 jsonEscape(expr) + ",\"awaitPromise\":false}}";
+            DWORD err = WinHttpWebSocketSend(
+                hWs,
+                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                const_cast<char*>(cdpCmd.data()),
+                static_cast<DWORD>(cdpCmd.size())
+            );
+            if (err == ERROR_SUCCESS) return true;
+        }
     }
+    std::function<void(const std::string&)> cb;
+    {
+        std::lock_guard<std::mutex> lk(evalCbMtx_);
+        cb = evalCallback_;
+    }
+    if (cb) {
+        cb(expr);
+        return true;
+    }
+    return false;
 }
 
 bool HdStreamManager::hasBinaryClient() {
@@ -1294,6 +1309,7 @@ std::string HdStreamManager::startCapture(const HdCaptureConfig& cfg, int cdpPor
         actualH_ = 0;
         captureMode_.clear();
         lastError_.clear();
+        lastThumbDataUrl_.clear();
     }
     framesSent_.store(0);
     audioChunksSent_.store(0);
@@ -1380,6 +1396,7 @@ std::string HdStreamManager::getStatusJson() {
            ",\"sourceId\":" + jsonEscape(activeCfg_.sourceId) +
            ",\"captureMode\":" + jsonEscape(captureMode_) +
            ",\"lastError\":" + jsonEscape(lastError_) +
+           ",\"previewThumb\":" + jsonEscape(lastThumbDataUrl_) +
            ",\"width\":" + std::to_string(actualW_) +
            ",\"height\":" + std::to_string(actualH_) +
            ",\"fps\":" + std::to_string(activeCfg_.fps) +
@@ -1412,7 +1429,12 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
         }
     }
 
-    if (!hWs && binWsPort_.load() <= 0) {
+    bool hasEvalCb = false;
+    {
+        std::lock_guard<std::mutex> lk(evalCbMtx_);
+        hasEvalCb = static_cast<bool>(evalCallback_);
+    }
+    if (!hWs && binWsPort_.load() <= 0 && !hasEvalCb) {
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
             lastError_ = "no_transport";
@@ -1564,6 +1586,15 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
     std::vector<uint8_t> nv12Buf(static_cast<size_t>(outW) * outH * 3 / 2);
     std::vector<uint8_t> auBuf;
     DWORD lastDxgiRetryTick = 0;
+    DWORD lastThumbTick = 0;
+    ULONG_PTR gdiLoopToken = 0;
+    Gdiplus::GdiplusStartupInput gdiLoopSi;
+    bool gdiLoopOk = (Gdiplus::GdiplusStartup(&gdiLoopToken, &gdiLoopSi, nullptr) == Gdiplus::Ok);
+    CLSID jpgClsidLoop{};
+    if (gdiLoopOk && getEncoderClsid(L"image/jpeg", &jpgClsidLoop) < 0) {
+        gdiLoopOk = false;
+        Gdiplus::GdiplusShutdown(gdiLoopToken);
+    }
 
     LARGE_INTEGER freq{}, tStart{}, tNow{};
     QueryPerformanceFrequency(&freq);
@@ -1629,6 +1660,58 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
         }
 
         if (framePtr && capW > 0 && capH > 0) {
+            DWORD nowThumbTick = GetTickCount();
+            if (gdiLoopOk && (lastThumbTick == 0 || nowThumbTick - lastThumbTick >= 2500)) {
+                lastThumbTick = nowThumbTick;
+                auto makeCompactThumb = [&](int tw, int th, ULONG q) -> std::string {
+                    std::vector<uint8_t> tb(static_cast<size_t>(tw) * th * 4);
+                    for (int y = 0; y < th; ++y) {
+                        int sy = std::min(capH - 1, (y * capH) / th);
+                        const uint8_t* sr = framePtr + static_cast<size_t>(sy) * (capW * 4);
+                        uint8_t* dr = tb.data() + static_cast<size_t>(y) * (tw * 4);
+                        for (int x = 0; x < tw; ++x) {
+                            int sx = std::min(capW - 1, (x * capW) / tw);
+                            dr[x * 4 + 0] = sr[sx * 4 + 0];
+                            dr[x * 4 + 1] = sr[sx * 4 + 1];
+                            dr[x * 4 + 2] = sr[sx * 4 + 2];
+                            dr[x * 4 + 3] = 255;
+                        }
+                    }
+                    Gdiplus::Bitmap bmp(tw, th, tw * 4, PixelFormat32bppARGB, tb.data());
+                    IStream* istm = nullptr;
+                    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &istm)) || !istm) return {};
+                    Gdiplus::EncoderParameters ep{};
+                    ep.Count = 1;
+                    ep.Parameter[0].Guid = Gdiplus::EncoderQuality;
+                    ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+                    ep.Parameter[0].NumberOfValues = 1;
+                    ep.Parameter[0].Value = &q;
+                    std::string out;
+                    if (bmp.Save(istm, &jpgClsidLoop, &ep) == Gdiplus::Ok) {
+                        STATSTG st{};
+                        if (SUCCEEDED(istm->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 && st.cbSize.QuadPart < 4096) {
+                            HGLOBAL hMem = nullptr;
+                            if (SUCCEEDED(GetHGlobalFromStream(istm, &hMem)) && hMem) {
+                                void* p = GlobalLock(hMem);
+                                if (p) {
+                                    out = "data:image/jpeg;base64," + base64EncodeBytes(static_cast<const uint8_t*>(p), static_cast<size_t>(st.cbSize.QuadPart));
+                                    GlobalUnlock(hMem);
+                                }
+                            }
+                        }
+                    }
+                    istm->Release();
+                    return out;
+                };
+                std::string thumbUrl = makeCompactThumb(192, 108, 36);
+                if (thumbUrl.empty() || thumbUrl.size() > 2800) {
+                    thumbUrl = makeCompactThumb(160, 90, 24);
+                }
+                if (!thumbUrl.empty() && thumbUrl.size() <= 2800) {
+                    std::lock_guard<std::mutex> lk(cfgMtx_);
+                    lastThumbDataUrl_ = std::move(thumbUrl);
+                }
+            }
             scalerPool.scale(framePtr, capW, capH, capW * 4, nv12Buf.data(), outW, outH);
             restoreCursorPatch(framePtr, cursorBkp);
             QueryPerformanceCounter(&tNow);
@@ -1667,6 +1750,7 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
     if (dibBmp) DeleteObject(dibBmp);
     DeleteDC(memDc);
     ReleaseDC(nullptr, scrDc);
+    if (gdiLoopOk) Gdiplus::GdiplusShutdown(gdiLoopToken);
     enc.release();
     dxgi.release();
     encoderOk_.store(false);
