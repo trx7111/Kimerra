@@ -132,6 +132,9 @@
       this._roomPeersSeedKey = "";
       this.mutedChannelNotifs = safeJsonParse(localStorage.getItem("tc_muted_ch_notifs_v1") || "null") || {};
       this._vfxNativeMicMuted = false;
+      this._nativeMicOpUntil = 0;
+      this._tmShareOffStreak = 0;
+      this._switchingRoom = false;
       this._consoleAddedMembers = new Set();
       this._lastMainPresMirroredAt = 0;
       this._lastMainPresMirroredSig = "";
@@ -339,7 +342,7 @@
         }
         if (typeof NS.VoiceFx.setRelayStateCallback === "function") {
           NS.VoiceFx.setRelayStateCallback((connected) => {
-            if (!this.activeRoomId) return;
+            if (!this.activeRoomId || Date.now() < this._nativeMicOpUntil) return;
             const vCh = this.voiceChannelId || this.activeChannelId;
             if (connected && this._shouldMuteNativeForVoiceFx()) {
               this._lastLocalMuteAt = Date.now();
@@ -359,21 +362,8 @@
         }
         if (typeof NS.VoiceFx.setSoundpadStateCallback === "function") {
           NS.VoiceFx.setSoundpadStateCallback((playing) => {
-            if (!this.activeRoomId) {
-              this.emit();
-              return;
-            }
-            const vCh = this.voiceChannelId || this.activeChannelId;
-            const view = vCh ? this.channelCache.get(vCh) : null;
-            const occs = (view && view.presenceByRoom.get(this.activeRoomId)) || [];
-            const myGuid = NS.Api.getMyGuid();
-            const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
-            if (playing) {
+            if (playing && this.activeRoomId) {
               this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 20000);
-              NS.VoiceFx.syncRoomState(vCh, this.activeRoomId, peerGuids, this.isVoiceFxTransmitting()).catch(() => {});
-            } else if (!this._shouldMuteNativeForVoiceFx(peerGuids) && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
-              this._lastLocalMuteAt = Date.now();
-              this._applyNativeMicMuted(false).catch(() => {});
             }
             this.emit();
           });
@@ -446,7 +436,8 @@
           if (payload.type === "audio") {
             const next = !!payload.value;
             const vCh = this.voiceChannelId || this.activeChannelId;
-            if (!next && (this.activeWhisperGuid || this._vfxNativeMicMuted || this._shouldMuteNativeForVoiceFx())) {
+            if (Date.now() < this._nativeMicOpUntil) return;
+            if (!next && (this.activeWhisperGuid || this._shouldMuteNativeForVoiceFx())) {
               this._lastLocalMuteAt = Date.now();
               this._applyNativeMicMuted(true, true).catch(() => {});
               return;
@@ -460,7 +451,7 @@
               this.emit();
               return;
             }
-            if (next && (this.activeWhisperGuid || this._vfxNativeMicMuted || this._shouldMuteNativeForVoiceFx())) return;
+            if (next && (this.activeWhisperGuid || this._shouldMuteNativeForVoiceFx())) return;
             if (next !== this.selfMuted) {
               this.selfMuted = next;
               if (this.activeChannelId && this.activeRoomId) {
@@ -582,6 +573,7 @@
         } else if (this.selfStreamMode !== "hd" && !this.watchingHdStream && typeof st.isScreenSharing === "boolean") {
           const pastJoinGrace = Date.now() - (this.callStartedAt || 0) > 3500;
           if (st.isScreenSharing) {
+            this._tmShareOffStreak = 0;
             if (pastJoinGrace) this._tmShareOnStreak = (this._tmShareOnStreak || 0) + 1;
             if (pastJoinGrace && this._tmShareOnStreak >= 2 && !this.selfStreaming) {
               this.selfStreaming = true;
@@ -593,15 +585,21 @@
           } else {
             this._tmShareOnStreak = 0;
             if (this.selfStreaming && Date.now() - this._lastLocalStreamAt > 10000) {
-              this.selfStreaming = false;
-              this.selfStreamMode = null;
-              changed = true;
-              presDirty = true;
-              if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.streamStop();
+              this._tmShareOffStreak = (this._tmShareOffStreak || 0) + 1;
+              if (this._tmShareOffStreak >= 4) {
+                this._tmShareOffStreak = 0;
+                this.selfStreaming = false;
+                this.selfStreamMode = null;
+                changed = true;
+                presDirty = true;
+                if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.streamStop();
+              }
+            } else {
+              this._tmShareOffStreak = 0;
             }
           }
         }
-        if (st.micToggleOn === 0 || st.micToggleOn === 1) {
+        if ((st.micToggleOn === 0 || st.micToggleOn === 1) && Date.now() >= this._nativeMicOpUntil) {
           const nativeMuted = st.micToggleOn === 1;
           if (this.isSelfServerMuted(vCh)) {
             if (NS.VoiceFx) NS.VoiceFx._closeOutgoingPeers();
@@ -1081,8 +1079,7 @@
     isVoiceFxTransmitting() {
       const fx = this.audioPrefs && this.audioPrefs.voiceEffect;
       const prof = (this.audioPrefs && this.audioPrefs.voiceProfile) || "standard";
-      const sp = !!(NS.VoiceFx && NS.VoiceFx.soundpadPlaying);
-      const needDsp = (fx && fx !== "none") || prof === "voice_isolation" || prof === "studio" || sp;
+      const needDsp = (fx && fx !== "none") || prof === "voice_isolation" || prof === "studio";
       return !!(this.activeRoomId && needDsp && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted());
     }
 
@@ -1093,7 +1090,7 @@
       const view = vCh ? this.channelCache.get(vCh) : null;
       const occs = (view && this.activeRoomId && view.presenceByRoom.get(this.activeRoomId)) || [];
       const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
-      const canTx = !!(this.activeRoomId && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh));
+      const canTx = !!(this.activeRoomId && !this.selfDeafened && !this.isSelfServerMuted(vCh));
       await NS.VoiceFx.playSoundpad(clipId, {
         inRoom: !!this.activeRoomId,
         canTransmit: canTx,
@@ -3326,25 +3323,39 @@
     async _applyNativeMicMuted(wantMuted) {
       if (!this.activeRoomId) return;
       const targetMuted = !!wantMuted;
+      this._vfxNativeMicMuted = targetMuted;
+      this._nativeMicOpUntil = Date.now() + 2800;
+      this._lastLocalMuteAt = Date.now();
       try {
         const st = await NS.Api.nativeStatus();
         if (st && st.ok && (st.micToggleOn === 0 || st.micToggleOn === 1)) {
-          if ((st.micToggleOn === 1) === targetMuted) return;
+          if ((st.micToggleOn === 1) === targetMuted) {
+            this._nativeMicOpUntil = Date.now() + 700;
+            return;
+          }
         }
       } catch {}
       await NS.Api.nativeCallAction("toggle_mic");
       // Poll briefly to ensure Telemost call bar actually transitioned; retry once if UIA missed
       for (let i = 0; i < 3; i++) {
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 140));
         try {
           const st2 = await NS.Api.nativeStatus();
-          if (!st2 || !st2.ok || (st2.micToggleOn !== 0 && st2.micToggleOn !== 1)) return;
-          if ((st2.micToggleOn === 1) === targetMuted) return;
+          if (!st2 || !st2.ok || (st2.micToggleOn !== 0 && st2.micToggleOn !== 1)) {
+            this._nativeMicOpUntil = Date.now() + 700;
+            return;
+          }
+          if ((st2.micToggleOn === 1) === targetMuted) {
+            this._nativeMicOpUntil = Date.now() + 700;
+            return;
+          }
           if (i === 1) await NS.Api.nativeCallAction("toggle_mic");
         } catch {
+          this._nativeMicOpUntil = Date.now() + 700;
           return;
         }
       }
+      this._nativeMicOpUntil = Date.now() + 700;
     }
 
     async _handleAdminCommand(chatId, cmd, msgServerMs = 0) {
@@ -3777,11 +3788,16 @@
         });
         if (this.activeRoomId && vCh) {
           this._lastLocalMuteAt = Date.now();
+          this._nativeMicOpUntil = Date.now() + 2800;
           if (this._shouldMuteNativeForVoiceFx(peerGuids)) {
+            this._vfxNativeMicMuted = true;
             this._fastRtcUntil = Date.now() + 18000;
             await this._applyNativeMicMuted(true);
-          } else if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
-            await this._applyNativeMicMuted(false);
+          } else {
+            this._vfxNativeMicMuted = false;
+            if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
+              await this._applyNativeMicMuted(false);
+            }
           }
           await this.publishPresence(vCh, false, false);
         }
@@ -3812,11 +3828,16 @@
         });
         if (this.activeRoomId && vCh) {
           this._lastLocalMuteAt = Date.now();
+          this._nativeMicOpUntil = Date.now() + 2800;
           if (this._shouldMuteNativeForVoiceFx(peerGuids)) {
+            this._vfxNativeMicMuted = true;
             this._fastRtcUntil = Date.now() + 18000;
             await this._applyNativeMicMuted(true);
-          } else if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
-            await this._applyNativeMicMuted(false);
+          } else {
+            this._vfxNativeMicMuted = false;
+            if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
+              await this._applyNativeMicMuted(false);
+            }
           }
           await this.publishPresence(vCh, false, false);
         }
@@ -4006,65 +4027,71 @@
       }
 
       const prevVoiceCh = this.voiceChannelId;
-      if (NS.Api.callState.inCall || this.liveCallOpen || this.activeRoomId) {
-        await NS.Api.nativeCallAction("leave");
-        for (let i = 0; i < 10; i++) {
-          await new Promise((r) => setTimeout(r, 150));
-          const nSt = await NS.Api.nativeStatus().catch(() => null);
-          if (nSt && nSt.ok && !nSt.callWindowOpen) break;
+      this._switchingRoom = true;
+      try {
+        if (NS.Api.callState.inCall || this.liveCallOpen || this.activeRoomId) {
+          await NS.Api.nativeCallAction("leave");
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 120));
+            const nSt = await NS.Api.nativeStatus().catch(() => null);
+            if (nSt && nSt.ok && !nSt.callWindowOpen) break;
+          }
         }
-      }
-      if (prevVoiceCh && prevVoiceCh !== chatId) {
-        await this.publishPresence(prevVoiceCh, true, false).catch(() => {});
-      }
-      if (NS.VoiceFx) NS.VoiceFx.stopAll();
-      if (NS.HdRtc) await NS.HdRtc.stopAll();
-      else NS.Api.nativeHdStreamStop();
+        if (prevVoiceCh && prevVoiceCh !== chatId) {
+          await this.publishPresence(prevVoiceCh, true, false).catch(() => {});
+        }
+        if (NS.VoiceFx) NS.VoiceFx.stopAll();
+        if (NS.HdRtc) await NS.HdRtc.stopAll();
+        else NS.Api.nativeHdStreamStop();
 
-      this.homeMode = false;
-      this.activeChannelId = chatId;
-      this.voiceChannelId = chatId;
-      this.activeRoomId = roomId;
-      this.callStartedAt = Date.now();
-      this.selfCamera = false;
-      this.selfStreaming = false;
-      this.selfStreamMode = null;
-      this.selfHdStream = null;
-      this._tmShareOnStreak = 0;
-      this.watchingHdStream = null;
-      this._dismissedHdIds.clear();
-      this.selfSpeaking = false;
-      this.liveCallOpen = false;
-      this._wasCallWindowOpen = false;
-      this._callMissingStreak = 0;
-      const srvMuted = !!(view.serverMuted && view.serverMuted[NS.Api.getMyGuid()]);
-      this.selfServerMuted = srvMuted;
-      this.selfMuted = srvMuted || (localStorage.getItem("tc_join_muted") === "1");
-      if (this.shouldPlayChannelNotif(chatId)) NS.Sounds.join();
-      this.publishPresence(chatId, false, false, true).catch(() => {});
-      this.emit();
-      if (NS.UI && typeof NS.UI.forceSyncDockNow === "function") {
-        NS.UI.forceSyncDockNow();
-      }
-      await new Promise((r) => setTimeout(r, 60));
+        this.homeMode = false;
+        this.activeChannelId = chatId;
+        this.voiceChannelId = chatId;
+        this.activeRoomId = roomId;
+        this.callStartedAt = Date.now();
+        this.selfCamera = false;
+        this.selfStreaming = false;
+        this.selfStreamMode = null;
+        this.selfHdStream = null;
+        this._tmShareOnStreak = 0;
+        this._tmShareOffStreak = 0;
+        this.watchingHdStream = null;
+        this._dismissedHdIds.clear();
+        this.selfSpeaking = false;
+        this.liveCallOpen = false;
+        this._wasCallWindowOpen = false;
+        this._callMissingStreak = 0;
+        const srvMuted = !!(view.serverMuted && view.serverMuted[NS.Api.getMyGuid()]);
+        this.selfServerMuted = srvMuted;
+        this.selfMuted = srvMuted || (localStorage.getItem("tc_join_muted") === "1");
+        if (this.shouldPlayChannelNotif(chatId)) NS.Sounds.join();
+        this.publishPresence(chatId, false, false, true).catch(() => {});
+        this.emit();
+        if (NS.UI && typeof NS.UI.forceSyncDockNow === "function") {
+          NS.UI.forceSyncDockNow();
+        }
+        await new Promise((r) => setTimeout(r, 60));
 
-      await this.validateAndSyncAudioDevices().catch(() => {});
+        await this.validateAndSyncAudioDevices().catch(() => {});
 
-      const myGuid = NS.Api.getMyGuid();
-      const occs = (view && view.presenceByRoom.get(roomId)) || [];
-      const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
-      await NS.Api.joinTelemostRoom(room.url, {
-        mic: !this.selfMuted,
-        camera: false
-      });
-      this.startMicVad(false);
-      this._recomputeTelemostSessionVolume();
-      if (this.isVoiceFxTransmitting() && NS.VoiceFx) {
-        this._fastRtcUntil = Date.now() + 15000;
-        NS.VoiceFx.syncRoomState(chatId, roomId, peerGuids, true).catch(() => {});
+        const myGuid = NS.Api.getMyGuid();
+        const occs = (view && view.presenceByRoom.get(roomId)) || [];
+        const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
+        await NS.Api.joinTelemostRoom(room.url, {
+          mic: !this.selfMuted,
+          camera: false
+        });
+        this.startMicVad(false);
+        this._recomputeTelemostSessionVolume();
+        if (this.isVoiceFxTransmitting() && NS.VoiceFx) {
+          this._fastRtcUntil = Date.now() + 15000;
+          NS.VoiceFx.syncRoomState(chatId, roomId, peerGuids, true).catch(() => {});
+        }
+        await this.publishPresence(chatId, false, false, false);
+        this.emit();
+      } finally {
+        this._switchingRoom = false;
       }
-      await this.publishPresence(chatId, false, false, false);
-      this.emit();
     }
 
     async leaveRoom() {

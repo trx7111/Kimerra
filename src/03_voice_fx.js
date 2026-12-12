@@ -324,29 +324,108 @@ class KimerraPitchProcessor extends AudioWorkletProcessor {
   }
 }
 registerProcessor("kimerra-pitch", KimerraPitchProcessor);
+
+class KimerraBitcrushProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: "bits", defaultValue: 7, minValue: 3, maxValue: 12, automationRate: "k-rate" },
+      { name: "hold", defaultValue: 4, minValue: 1, maxValue: 16, automationRate: "k-rate" }
+    ];
+  }
+  constructor() {
+    super();
+    this._h = 0;
+    this._v = 0;
+  }
+  process(inputs, outputs, params) {
+    const inList = inputs[0];
+    const outList = outputs[0];
+    if (!inList || !inList.length || !outList || !outList.length) return true;
+    const in0 = inList[0];
+    const in1 = inList.length > 1 ? inList[1] : null;
+    if (!in0) return true;
+    const step = Math.pow(0.5, Math.max(3, Math.min(12, params.bits[0] || 7)));
+    const holdN = Math.max(1, Math.round(params.hold[0] || 4));
+    for (let i = 0; i < in0.length; i++) {
+      const s = in1 ? (in0[i] + in1[i]) * 0.5 : in0[i];
+      if (this._h <= 0) {
+        this._v = Math.round(s / step) * step;
+        this._h = holdN;
+      }
+      this._h--;
+      for (let c = 0; c < outList.length; c++) {
+        outList[c][i] = this._v;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
 `;
+
+  async function ensureKimerraWorklets(ctx) {
+    if (!ctx || !ctx.audioWorklet) return false;
+    if (ctx.__kimerraWorkletReady) return true;
+    if (!ctx.__kimerraWorkletPromise) {
+      const blob = new Blob([PITCH_WORKLET_CODE], { type: "application/javascript" });
+      const url = URL.createObjectURL(blob);
+      ctx.__kimerraWorkletPromise = ctx.audioWorklet.addModule(url).then(() => {
+        ctx.__kimerraWorkletReady = true;
+        try { URL.revokeObjectURL(url); } catch {}
+        return true;
+      }).catch((e) => {
+        try { URL.revokeObjectURL(url); } catch {}
+        ctx.__kimerraWorkletPromise = null;
+        throw e;
+      });
+    }
+    return ctx.__kimerraWorkletPromise;
+  }
+
+  async function buildBitcrushNode(ctx, bits = 7, crushHold = 4) {
+    if (ctx.audioWorklet && typeof AudioWorkletNode === "function" && typeof Blob === "function") {
+      try {
+        await ensureKimerraWorklets(ctx);
+        const aw = new AudioWorkletNode(ctx, "kimerra-bitcrush", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2]
+        });
+        const bp = aw.parameters.get("bits");
+        const hp = aw.parameters.get("hold");
+        if (bp) bp.value = bits;
+        if (hp) hp.value = crushHold || 4;
+        return aw;
+      } catch {}
+    }
+    return createBitcrusher(ctx, bits, crushHold || 4);
+  }
 
   async function buildPitchNode(ctx, pitchSemitones, formantSemitones = 0, formantBaseHz = 0) {
     if (typeof NS.SignalsmithStretch === "function") {
       try {
-        const stretch = await NS.SignalsmithStretch(ctx, {
-          numberOfInputs: 1,
-          numberOfOutputs: 1,
-          outputChannelCount: [1]
-        });
-        if (typeof stretch.configure === "function") {
-          await stretch.configure({ preset: "cheaper" }).catch(() => {});
-        }
-        await stretch.start();
-        await stretch.schedule({
-          output: ctx.currentTime,
-          active: true,
-          semitones: pitchSemitones,
-          rate: 1.0,
-          formantSemitones: formantSemitones || 0,
-          formantCompensation: Math.abs(formantSemitones || 0) > 0.05,
-          formantBaseHz: formantBaseHz || 0
-        });
+        const stretch = await Promise.race([
+          (async () => {
+            const node = await NS.SignalsmithStretch(ctx, {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [1]
+            });
+            if (typeof node.configure === "function") {
+              await node.configure({ preset: "cheaper" }).catch(() => {});
+            }
+            await node.schedule({
+              active: true,
+              semitones: pitchSemitones,
+              rate: 1.0,
+              formantSemitones: formantSemitones || 0,
+              formantCompensation: Math.abs(formantSemitones || 0) > 0.05,
+              formantBaseHz: formantBaseHz || 0
+            });
+            return node;
+          })(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("Signalsmith timeout")), 1500))
+        ]);
         if (NS.VoiceFx) NS.VoiceFx.engineType = "signalsmith-wasm";
         return stretch;
       } catch (err) {
@@ -355,13 +434,7 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
     }
     if (ctx.audioWorklet && typeof AudioWorkletNode === "function" && typeof Blob === "function") {
       try {
-        if (!ctx.__kimerraWorkletReady) {
-          const blob = new Blob([PITCH_WORKLET_CODE], { type: "application/javascript" });
-          const url = URL.createObjectURL(blob);
-          await ctx.audioWorklet.addModule(url);
-          URL.revokeObjectURL(url);
-          ctx.__kimerraWorkletReady = true;
-        }
+        await ensureKimerraWorklets(ctx);
         const aw = new AudioWorkletNode(ctx, "kimerra-pitch", {
           numberOfInputs: 1,
           numberOfOutputs: 1,
@@ -585,7 +658,7 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
 
     // 3. Bitcrusher (Robot / Phone / Walkie / Radio 1940s)
     if (eff.bits) {
-      const bc = createBitcrusher(ctx, eff.bits, eff.crushHold || 4);
+      const bc = await buildBitcrushNode(ctx, eff.bits, eff.crushHold || 4);
       tail.connect(bc);
       fxNodes.push(bc);
       tail = bc;
@@ -707,6 +780,16 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       tail = sum;
     }
 
+    // 10. Makeup gain for attenuating filter/mod/bitcrush chains so every preset stays balanced
+    const makeup = eff.makeup || (eff.ringHz ? 1.65 : ((eff.hp && eff.hp >= 400) ? 1.5 : (eff.bits ? 1.25 : 1.0)));
+    if (makeup > 1.01) {
+      const mk = ctx.createGain();
+      mk.gain.value = makeup;
+      tail.connect(mk);
+      fxNodes.push(mk);
+      tail = mk;
+    }
+
     return tail;
   }
 
@@ -753,6 +836,16 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       this._soundpadSources = new Set();
       this._soundpadTimer = null;
       this._soundpadCallback = null;
+      this._spCtx = null;
+      this._spDest = null;
+      this._spStream = null;
+      this._spMasterGain = null;
+      this._spKeepOsc = null;
+      this._spOutPeers = new Map();
+      this._spInPeers = new Map();
+      this._spPendingOutIce = new Map();
+      this._spPendingInIce = new Map();
+      this._spPlayedSeqs = new Set();
       this._whisperOutPeers = new Map();
       this._whisperInPeers = new Map();
       this._whisperPendingOutIce = new Map();
@@ -787,8 +880,12 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       return PROFILES;
     }
 
+    needsVoiceFxRelay() {
+      return this.effectId !== "none" || this.profile === "voice_isolation" || this.profile === "studio";
+    }
+
     needsWebRtcRelay() {
-      return this.effectId !== "none" || this.profile === "voice_isolation" || this.profile === "studio" || this.soundpadPlaying;
+      return this.needsVoiceFxRelay();
     }
 
     setSoundpadStateCallback(fn) {
@@ -1062,7 +1159,17 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       comp.connect(mon);
       mon.connect(ctx.destination);
 
-      this.fxNodes.push(comp, dest, mon);
+      // Keep Chromium AudioWorklet/ScriptProcessor clock alive when selfMonitor is off
+      const keepG = ctx.createGain();
+      keepG.gain.value = 1e-5;
+      const keepOsc = ctx.createOscillator();
+      keepOsc.frequency.value = 18;
+      keepOsc.connect(keepG);
+      comp.connect(keepG);
+      keepG.connect(ctx.destination);
+      keepOsc.start();
+
+      this.fxNodes.push(comp, dest, mon, keepG, keepOsc);
       this._compNode = comp;
       this.destNode = dest;
       this.monitorGain = mon;
@@ -1152,6 +1259,11 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       for (const g of Array.from(this._inPeers.keys())) this._closeIncomingPeer(g);
       for (const g of Array.from(this._whisperOutPeers.keys())) this._closeWhisperOutPeer(g);
       for (const g of Array.from(this._whisperInPeers.keys())) this._closeWhisperInPeer(g);
+      for (const g of Array.from(this._spOutPeers.keys())) this._closeSoundpadOutPeer(g);
+      for (const g of Array.from(this._spInPeers.keys())) this._closeSoundpadInPeer(g);
+      this._spPlayedSeqs.clear();
+      if (this._spKeepOsc) { try { this._spKeepOsc.stop(); } catch {} this._spKeepOsc = null; }
+      if (this._spCtx) { try { this._spCtx.close(); } catch {} this._spCtx = null; this._spDest = null; this._spStream = null; this._spMasterGain = null; }
       if (this._whisperCtx) { try { this._whisperCtx.close(); } catch {} this._whisperCtx = null; this._whisperSrc = null; }
       if (this._whisperStream) {
         try { this._whisperStream.getTracks().forEach((t) => t.stop()); } catch {}
@@ -1388,6 +1500,112 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       } catch {}
     }
 
+    _ensureSoundpadGraph() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!this._spCtx || this._spCtx.state === "closed") {
+        const ctx = new AC({ sampleRate: 48000, latencyHint: "interactive" });
+        const master = ctx.createGain();
+        master.gain.value = 1.0;
+        const dest = ctx.createMediaStreamDestination();
+        master.connect(dest);
+        const keepG = ctx.createGain();
+        keepG.gain.value = 1e-5;
+        const keepOsc = ctx.createOscillator();
+        keepOsc.frequency.value = 18;
+        keepOsc.connect(keepG);
+        master.connect(keepG);
+        keepG.connect(ctx.destination);
+        keepOsc.start();
+        this._spCtx = ctx;
+        this._spMasterGain = master;
+        this._spDest = dest;
+        this._spStream = dest.stream;
+        this._spKeepOsc = keepOsc;
+      }
+      if (this._spCtx.state === "suspended") this._spCtx.resume().catch(() => {});
+      return this._spCtx;
+    }
+
+    _closeSoundpadOutPeer(guid) {
+      const e = this._spOutPeers.get(guid);
+      if (!e) return;
+      try { e.pc && e.pc.close(); } catch {}
+      this._spOutPeers.delete(guid);
+      this._spPendingOutIce.delete(guid);
+    }
+
+    _closeSoundpadInPeer(guid) {
+      const e = this._spInPeers.get(guid);
+      if (!e) return;
+      try { e.pc && e.pc.close(); } catch {}
+      try { if (e.srcNode) e.srcNode.disconnect(); } catch {}
+      try { if (e.gainNode) e.gainNode.disconnect(); } catch {}
+      try { if (e.compNode) e.compNode.disconnect(); } catch {}
+      try { if (e.audioEl) { e.audioEl.srcObject = null; e.audioEl.remove(); } } catch {}
+      this._spInPeers.delete(guid);
+      this._spPendingInIce.delete(guid);
+    }
+
+    _hasConnectedSpOutPeer(guid) {
+      const e = this._spOutPeers.get(guid);
+      const pc = e && e.pc;
+      if (!pc) return false;
+      return pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed" || pc.connectionState === "connected";
+    }
+
+    _hasConnectedSpInPeer(guid) {
+      const e = this._spInPeers.get(guid);
+      const pc = e && e.pc;
+      if (!pc) return false;
+      return pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed" || pc.connectionState === "connected";
+    }
+
+    async _createSoundpadOfferForPeer(chatId, targetGuid) {
+      this._ensureSoundpadGraph();
+      const txStream = this._spStream;
+      if (!txStream || !this._signalSender) return;
+      const existing = this._spOutPeers.get(targetGuid);
+      if (existing && existing.pc && existing.pc.connectionState !== "closed" && existing.pc.iceConnectionState !== "failed") {
+        const track = txStream.getAudioTracks()[0];
+        const sender = existing.pc.getSenders().find((s) => s.track && s.track.kind === "audio");
+        if (sender && track) await sender.replaceTrack(track).catch(() => {});
+        return;
+      }
+      this._closeSoundpadOutPeer(targetGuid);
+      const pc = new RTCPeerConnection(this.getIceConfig());
+      this._spOutPeers.set(targetGuid, { pc });
+      this._spPendingOutIce.delete(targetGuid);
+      const track = txStream.getAudioTracks()[0];
+      if (track) pc.addTrack(track, txStream);
+
+      let iceBuf = [];
+      let iceTm = null;
+      pc.onicecandidate = (e) => {
+        if (!e.candidate) return;
+        iceBuf.push(e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+        if (!iceTm) {
+          iceTm = setTimeout(() => {
+            iceTm = null;
+            if (!iceBuf.length || !this._signalSender || this._spOutPeers.get(targetGuid)?.pc !== pc) { iceBuf = []; return; }
+            const batch = iceBuf.splice(0, iceBuf.length);
+            this._signalSender(chatId, { kind: "vfx", t: "sp-ice", id: "sp", to: targetGuid, cs: batch }).catch(() => {});
+          }, 120);
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await this._signalSender(chatId, {
+        kind: "vfx",
+        t: "sp-offer",
+        id: "sp",
+        mode: "soundpad",
+        to: targetGuid,
+        sdp: compactAudioSdp(offer.sdp, 96, true)
+      }).catch(() => {});
+    }
+
     stopSoundpad(notify = true) {
       if (this._soundpadTimer) {
         clearTimeout(this._soundpadTimer);
@@ -1403,10 +1621,6 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       const wasPlaying = this.soundpadPlaying;
       this.soundpadPlaying = false;
       this.activeSoundpadId = null;
-      if (wasPlaying && !this.needsWebRtcRelay() && !this.selfMonitor) {
-        this._teardownGraph();
-        this._closeOutgoingPeers(true);
-      }
       if (notify && wasPlaying && this._soundpadCallback) {
         try { this._soundpadCallback(false, null); } catch {}
       }
@@ -1416,39 +1630,30 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       this.stopSoundpad(false);
       this.soundpadPlaying = true;
       this.activeSoundpadId = clipId;
-      let ctx = this.ctx;
-      let comp = this._compNode;
-      if (!ctx || !comp || ctx.state === "closed") {
-        await this._ensureGraph();
-        ctx = this.ctx;
-        comp = this._compNode;
-      }
+      const ctx = this._ensureSoundpadGraph() || this._ensurePlayCtx();
       if (!ctx || ctx.state === "closed") {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        if (!AC) {
-          this.stopSoundpad(true);
-          throw new Error("WebAudio unavailable");
-        }
-        ctx = this._ensurePlayCtx();
+        this.stopSoundpad(true);
+        throw new Error("WebAudio unavailable");
       }
       if (ctx.state === "suspended") await ctx.resume().catch(() => {});
 
       const spGain = ctx.createGain();
       spGain.gain.value = (this.soundpadVolume / 100) * 0.85;
-      if (comp) {
-        spGain.connect(comp);
-      } else {
-        spGain.connect(ctx.destination);
+      if (this._spMasterGain) {
+        spGain.connect(this._spMasterGain);
       }
-      // Always feed local headphones so user hears the pad immediately even if selfMonitor is off
-      if (comp && !this.selfMonitor) {
-        const locMon = ctx.createGain();
-        locMon.gain.value = 1.0;
-        spGain.connect(locMon);
-        locMon.connect(ctx.destination);
-        this._soundpadSources.add(locMon);
-      }
+      const locMon = ctx.createGain();
+      locMon.gain.value = 1.0;
+      spGain.connect(locMon);
+      locMon.connect(ctx.destination);
+      this._soundpadSources.add(locMon);
       this._spOutGain = spGain;
+
+      if (opts.inRoom && opts.canTransmit && opts.chatId && Array.isArray(opts.peerGuids)) {
+        for (const pg of opts.peerGuids) {
+          this._createSoundpadOfferForPeer(opts.chatId, pg).catch(() => {});
+        }
+      }
 
       let durMs = 1200;
       const reg = (node) => this._soundpadSources.add(node);
@@ -1463,11 +1668,23 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
         durMs = Math.max(250, Math.round(decoded.duration * 1000) + 120);
       } else {
         durMs = playBuiltinSynthPad(ctx, clipId, spGain, reg);
+        if (opts.inRoom && opts.canTransmit && opts.chatId && this._signalSender && Array.isArray(opts.peerGuids)) {
+          const seq = Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+          for (const pg of opts.peerGuids) {
+            if (!this._hasConnectedSpOutPeer(pg)) {
+              this._signalSender(opts.chatId, {
+                kind: "vfx",
+                t: "sp-play",
+                clipId,
+                seq,
+                vol: this.soundpadVolume,
+                to: pg
+              }).catch(() => {});
+            }
+          }
+        }
       }
 
-      if (opts.inRoom && opts.canTransmit && opts.chatId) {
-        await this.syncRoomState(opts.chatId, opts.roomId, opts.peerGuids || [], true);
-      }
       if (this._soundpadCallback) {
         try { this._soundpadCallback(true, clipId); } catch {}
       }
@@ -1513,11 +1730,15 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       if (wIn) {
         this._applyEntryGain(wIn, Math.min(1.0, v02), Math.max(0, v02 - 1.0));
       }
+      const spIn = this._spInPeers.get(guid);
+      if (spIn) {
+        this._applyEntryGain(spIn, Math.min(1.0, v02), Math.max(0, v02 - 1.0));
+      }
       const entry = this._inPeers.get(guid);
       if (!entry) return;
       entry.effVol = v02;
-      if (this._peerUsesVfx(guid)) {
-        // Peer's native Telemost mic is muted -> this stream is the ONLY source of their voice.
+      if (entry.isSoundpad || this._peerUsesVfx(guid)) {
+        // Peer's native Telemost mic is muted (or Soundpad track) -> play full volume via relay.
         this._applyEntryGain(entry, Math.min(1.0, v02), Math.max(0, v02 - 1.0));
       } else {
         // Boost relay: Telemost already plays the peer at 100%, add only the extra part.
@@ -1548,6 +1769,12 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
       }
       for (const g of Array.from(this._inPeers.keys())) {
         if (!activeSet.has(g)) this._closeIncomingPeer(g);
+      }
+      for (const g of Array.from(this._spOutPeers.keys())) {
+        if (!activeSet.has(g)) this._closeSoundpadOutPeer(g);
+      }
+      for (const g of Array.from(this._spInPeers.keys())) {
+        if (!activeSet.has(g)) this._closeSoundpadInPeer(g);
       }
 
       const wantFx = this.needsWebRtcRelay() && canTransmit;
@@ -1747,6 +1974,128 @@ registerProcessor("kimerra-pitch", KimerraPitchProcessor);
         return;
       }
       if (pkt.kind !== "vfx") return;
+      if (pkt.t === "sp-play") {
+        if (pkt.seq && this._spPlayedSeqs.has(pkt.seq)) return;
+        if (pkt.seq) {
+          this._spPlayedSeqs.add(pkt.seq);
+          if (this._spPlayedSeqs.size > 80) {
+            const first = this._spPlayedSeqs.values().next().value;
+            this._spPlayedSeqs.delete(first);
+          }
+        }
+        if (this._hasConnectedSpInPeer(fromGuid)) return;
+        const view = NS.Sync && NS.Sync.channelCache && NS.Sync.channelCache.get(chatId);
+        const isSrvMuted = !!(view && view.serverMuted && view.serverMuted[fromGuid]);
+        const uv = NS.Sync ? NS.Sync.getUserVolume(fromGuid) : { vol: 100, muted: false };
+        const deaf = !!(NS.Sync && NS.Sync.selfDeafened);
+        if (isSrvMuted || uv.muted || deaf) return;
+        const ctx = this._ensurePlayCtx();
+        if (!ctx) return;
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
+        const spG = ctx.createGain();
+        const remoteVol = Math.max(0, Math.min(200, Number(pkt.vol) ?? 100)) / 100;
+        const peerMult = Math.max(0, Math.min(2.0, (uv.vol ?? 100) / 100));
+        spG.gain.value = Math.min(1.8, remoteVol * peerMult * 0.85);
+        spG.connect(ctx.destination);
+        try { playBuiltinSynthPad(ctx, pkt.clipId, spG, () => {}); } catch {}
+        return;
+      }
+      if (pkt.t === "sp-offer") {
+        this._closeSoundpadInPeer(fromGuid);
+        const pc = new RTCPeerConnection(this.getIceConfig());
+        const audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        audioEl.muted = false;
+        audioEl.style.display = "none";
+        document.body.appendChild(audioEl);
+        const entry = { pc, audioEl, srcNode: null, gainNode: null, compNode: null, isSoundpad: true };
+        this._spInPeers.set(fromGuid, entry);
+        pc.ontrack = (ev) => {
+          const st = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+          audioEl.srcObject = st;
+          audioEl.play().catch(() => {});
+          try {
+            const ctx = this._ensurePlayCtx();
+            if (ctx) {
+              const srcNode = ctx.createMediaStreamSource(st);
+              const gainNode = ctx.createGain();
+              const compNode = ctx.createDynamicsCompressor();
+              compNode.threshold.value = -3;
+              compNode.ratio.value = 10;
+              srcNode.connect(gainNode);
+              gainNode.connect(compNode);
+              compNode.connect(ctx.destination);
+              entry.srcNode = srcNode;
+              entry.gainNode = gainNode;
+              entry.compNode = compNode;
+            }
+          } catch {}
+          if (NS.Sync) {
+            const view = NS.Sync.channelCache && NS.Sync.channelCache.get(chatId);
+            const isSrvMuted = !!(view && view.serverMuted && view.serverMuted[fromGuid]);
+            const uv = NS.Sync.getUserVolume(fromGuid);
+            this.applyUserVolume(fromGuid, isSrvMuted ? 0 : uv.vol, isSrvMuted || uv.muted, NS.Sync.selfDeafened);
+          }
+        };
+        let iceBack = [];
+        let iceTm = null;
+        pc.onicecandidate = (e) => {
+          if (!e.candidate) return;
+          iceBack.push(e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+          if (!iceTm) {
+            iceTm = setTimeout(() => {
+              iceTm = null;
+              if (!iceBack.length || !this._signalSender || this._spInPeers.get(fromGuid)?.pc !== pc) { iceBack = []; return; }
+              const batch = iceBack.splice(0, iceBack.length);
+              this._signalSender(chatId, { kind: "vfx", t: "sp-ice-back", id: "sp", to: fromGuid, cs: batch }).catch(() => {});
+            }, 120);
+          }
+        };
+        await pc.setRemoteDescription(new RTCSessionDescription({ type: "offer", sdp: pkt.sdp }));
+        const qIn = this._spPendingInIce.get(fromGuid) || [];
+        this._spPendingInIce.delete(fromGuid);
+        for (const c of qIn) await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        const ans = await pc.createAnswer();
+        await pc.setLocalDescription(ans);
+        if (this._signalSender) {
+          await this._signalSender(chatId, { kind: "vfx", t: "sp-answer", id: "sp", to: fromGuid, sdp: compactAudioSdp(ans.sdp, 96, true) });
+        }
+        return;
+      }
+      if (pkt.t === "sp-answer") {
+        const out = this._spOutPeers.get(fromGuid);
+        if (out && out.pc) {
+          await out.pc.setRemoteDescription(new RTCSessionDescription({ type: "answer", sdp: pkt.sdp })).catch(() => {});
+          const qOut = this._spPendingOutIce.get(fromGuid) || [];
+          this._spPendingOutIce.delete(fromGuid);
+          for (const c of qOut) await out.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        }
+        return;
+      }
+      if (pkt.t === "sp-ice") {
+        const list = Array.isArray(pkt.cs) ? pkt.cs : [];
+        const inc = this._spInPeers.get(fromGuid);
+        if (inc && inc.pc && inc.pc.remoteDescription) {
+          for (const c of list) await inc.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        } else if (list.length) {
+          const q = this._spPendingInIce.get(fromGuid) || [];
+          q.push(...list);
+          this._spPendingInIce.set(fromGuid, q);
+        }
+        return;
+      }
+      if (pkt.t === "sp-ice-back") {
+        const list = Array.isArray(pkt.cs) ? pkt.cs : [];
+        const out = this._spOutPeers.get(fromGuid);
+        if (out && out.pc && out.pc.remoteDescription) {
+          for (const c of list) await out.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        } else if (list.length) {
+          const q = this._spPendingOutIce.get(fromGuid) || [];
+          q.push(...list);
+          this._spPendingOutIce.set(fromGuid, q);
+        }
+        return;
+      }
       if (pkt.t === "boost-req") {
         if (pkt.want) {
           this._boostRequesters.add(fromGuid);

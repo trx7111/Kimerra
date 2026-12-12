@@ -484,8 +484,10 @@
       this.installCustomSelectPortal();
 
       document.addEventListener("click", (e) => {
-        if (this.selectMenuOpen && !selectPortal.contains(e.target) && e.target !== this._activeSelectEl) {
-          this.closeCustomSelect();
+        if (this.selectMenuOpen && !selectPortal.contains(e.target) && e.target !== this._activeSelectEl && !(this._activeSelectEl && this._activeSelectEl.contains(e.target))) {
+          if (Date.now() - (this._selectOpenedAt || 0) >= 300) {
+            this.closeCustomSelect();
+          }
         }
         if (this.ctxOpen && !ctx.contains(e.target)) this.closeContextMenu();
         if (this.popoutOpen && !popout.contains(e.target) && !e.target.closest("[data-tc-popout]")) {
@@ -496,7 +498,9 @@
         }
       });
       document.addEventListener("contextmenu", (e) => {
-        if (this.selectMenuOpen && !selectPortal.contains(e.target)) this.closeCustomSelect();
+        if (this.selectMenuOpen && !selectPortal.contains(e.target) && Date.now() - (this._selectOpenedAt || 0) >= 300) {
+          this.closeCustomSelect();
+        }
         if (!ctx.contains(e.target) && !e.target.closest("[data-tc-ctx]")) {
           this.closeContextMenu();
         }
@@ -596,6 +600,8 @@
 
       document.body.classList.add("tc-initialized");
       document.title = "Kimerra — Яндекс Телемост";
+      this.clampResponsiveLayout();
+      window.addEventListener("resize", () => this.clampResponsiveLayout());
       this.applyThemePrefs();
       this.applyShellClasses();
 
@@ -740,8 +746,36 @@
       if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(b);
     }
 
+    clampResponsiveLayout() {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      const budget = Math.max(360, vw - 360);
+      let sw = this.sidebarWidth || 270;
+      let cw = this.chatWidth || 270;
+      if (sw + cw > budget) {
+        const ratio = budget / Math.max(1, sw + cw);
+        sw = Math.max(180, Math.floor(sw * ratio));
+        cw = Math.max(180, Math.floor(cw * ratio));
+      }
+      document.documentElement.style.setProperty("--tc-sidebar-width", `${sw}px`);
+      document.documentElement.style.setProperty("--tc-chat-width", `${cw}px`);
+      const rawZoom = 1.25 * ((this.uiScale || 100) / 100);
+      const safeZoom = (vw < 1200 || vh < 680)
+        ? Math.min(rawZoom, Math.max(0.85, Math.min(vw / 1200, vh / 680) * 1.15))
+        : rawZoom;
+      document.documentElement.style.setProperty("--tc-ui-scale", String(Math.round(safeZoom * 1000) / 1000));
+      this._positionSettingsPanel();
+      this._positionChatTabs();
+    }
+
     getEffectiveZoom() {
-      return 1.25 * ((this.uiScale || 100) / 100);
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      const rawZoom = 1.25 * ((this.uiScale || 100) / 100);
+      if (vw < 1200 || vh < 680) {
+        return Math.round(Math.min(rawZoom, Math.max(0.85, Math.min(vw / 1200, vh / 680) * 1.15)) * 1000) / 1000;
+      }
+      return rawZoom;
     }
 
     _isBcrZoomed() {
@@ -783,11 +817,7 @@
       document.body.setAttribute("data-tc-theme", this.theme);
       document.documentElement.style.setProperty("--tc-blurple", this.accent);
       document.documentElement.style.setProperty("--tc-blurple-hover", darkenHex(this.accent, 18));
-      document.documentElement.style.setProperty("--tc-sidebar-width", `${this.sidebarWidth}px`);
-      document.documentElement.style.setProperty("--tc-chat-width", `${this.chatWidth}px`);
-      document.documentElement.style.setProperty("--tc-ui-scale", String(this.getEffectiveZoom()));
-      this._positionSettingsPanel();
-      this._positionChatTabs();
+      this.clampResponsiveLayout();
     }
 
     _saveExpandedPrefs() {
@@ -1355,6 +1385,7 @@
       const audioBlocking = this.audioPopoverOpen && this._rectOverlapsVp(this.els.audioPop, r, 4);
       const selectBlocking = this.selectMenuOpen && this._rectOverlapsVp(this.els.selectPortal, r, 4);
       const baseOccluded =
+        !!(NS.Sync && NS.Sync._switchingRoom) ||
         this.modalOpen ||
         this.settingsOpen ||
         popoutBlocking ||
@@ -3500,7 +3531,7 @@
       vidEl.addEventListener("pointermove", (e) => {
         if (!isCtrlReady()) return;
         const now = Date.now();
-        if (now - lastMoveAt < 16) return;
+        if (now - lastMoveAt < 8) return;
         lastMoveAt = now;
         const pt = NS.HdRtc.mapVideoClientToNorm(vidEl, e.clientX, e.clientY);
         if (pt) NS.HdRtc.sendInteractiveInput({ t: "move", nx: pt.nx, ny: pt.ny });
@@ -4331,14 +4362,37 @@
           this.openCustomSelect(sel);
         }
       }, true);
-      window.addEventListener("blur", () => this.closeCustomSelect(false));
-      window.addEventListener("resize", () => this.closeCustomSelect(false));
+      document.addEventListener("click", (e) => {
+        if (this.selectMenuOpen && Date.now() - (this._selectOpenedAt || 0) < 350 &&
+            this._activeSelectEl && (e.target === this._activeSelectEl || this._activeSelectEl.contains(e.target))) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+      window.addEventListener("blur", () => {
+        if (!this.selectMenuOpen) return;
+        if (Date.now() - (this._selectOpenedAt || 0) < 600) return;
+        setTimeout(() => {
+          if (this.selectMenuOpen && !document.hasFocus()) {
+            this.closeCustomSelect(false);
+          }
+        }, 180);
+      });
+      window.addEventListener("resize", () => {
+        if (!this.selectMenuOpen) return;
+        const dw = Math.abs((window.innerWidth || 0) - (this._selectLastWinW || 0));
+        const dh = Math.abs((window.innerHeight || 0) - (this._selectLastWinH || 0));
+        if (dw > 6 || dh > 6) this.closeCustomSelect(false);
+      });
     }
 
     openCustomSelect(sel) {
       const portal = this.els && this.els.selectPortal;
       if (!portal || !sel || sel.tagName !== "SELECT") return;
       this._activeSelectEl = sel;
+      this._selectOpenedAt = Date.now();
+      this._selectLastWinW = window.innerWidth || 0;
+      this._selectLastWinH = window.innerHeight || 0;
       this.selectMenuOpen = true;
       portal.innerHTML = "";
       const scale = this.getEffectiveZoom ? this.getEffectiveZoom() : 1;
@@ -4415,7 +4469,9 @@
 
       const selRow = portal.querySelector(".tc-select-opt.selected");
       if (selRow) setTimeout(() => { try { selRow.scrollIntoView({ block: "nearest" }); } catch {} }, 0);
-      this.forceSyncDockNow();
+      if (NS.Sync && NS.Sync.activeRoomId && !this.modalOpen && !this.settingsOpen) {
+        this.forceSyncDockNow();
+      }
     }
 
     closeCustomSelect(restoreFocus = false) {
@@ -4432,7 +4488,9 @@
       if (restoreFocus && prevSel && document.body.contains(prevSel)) {
         try { prevSel.focus(); } catch {}
       }
-      this.forceSyncDockNow();
+      if (NS.Sync && NS.Sync.activeRoomId && !this.modalOpen && !this.settingsOpen) {
+        this.forceSyncDockNow();
+      }
     }
 
     closeModal() {
@@ -4961,6 +5019,7 @@
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button type="button" id="tc-chs-av-pick" class="tc-btn tc-btn-primary" style="height:30px;padding:0 12px;font-size:12px">Загрузить фото</button>
                 <button type="button" id="tc-chs-av-clear" class="tc-btn tc-btn-ghost" style="height:30px;padding:0 12px;font-size:12px">Сбросить</button>
+                <button type="button" id="tc-chs-open-native" class="tc-btn tc-btn-ghost" style="height:30px;padding:0 10px;font-size:12px">⚙️ Настройки чата</button>
               </div>
               <input id="tc-chs-av-file" type="file" accept="image/*" style="display:none"/>
               <input id="tc-chs-av-url" class="tc-input" style="height:32px;font-size:12px" placeholder="Или вставьте URL картинки (https://...)" value=""/>
@@ -5084,6 +5143,13 @@
           fileIn.value = "";
           renderPreview(prevEl, "");
         };
+        const openNatBtn = root.querySelector("#tc-chs-open-native");
+        if (openNatBtn) {
+          openNatBtn.onclick = () => {
+            this.closeModal();
+            NS.Api.openNativeChatSettings(chatId);
+          };
+        }
 
         const delChBtn = root.querySelector("#tc-chs-delete-ch");
         if (delChBtn) {
@@ -6879,7 +6945,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.3")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.4")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -7006,7 +7072,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.3")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.4")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>

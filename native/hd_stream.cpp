@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 #include "hd_stream.h"
 #include "json_util.h"
+#include "remote_input.h"
 
 #include <bcrypt.h>
 #include <d3d11.h>
@@ -654,7 +655,7 @@ public:
         outH = height_;
         DXGI_OUTDUPL_FRAME_INFO fi{};
         IDXGIResource* res = nullptr;
-        HRESULT hr = dup_->AcquireNextFrame(hasFirst_ ? 10 : 48, &fi, &res);
+        HRESULT hr = dup_->AcquireNextFrame(hasFirst_ ? 4 : 40, &fi, &res);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             if (!hasFirst_) return 0;
             outPtr = frameBuf_.data();
@@ -779,14 +780,19 @@ public:
                     vBFrames.ulVal = 0;
                     api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &vBFrames);
 
+                    VARIANT vRefFrames{};
+                    vRefFrames.vt = VT_UI4;
+                    vRefFrames.ulVal = 1;
+                    api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &vRefFrames);
+
                     VARIANT vQvS{};
                     vQvS.vt = VT_UI4;
-                    vQvS.ulVal = 80;
+                    vQvS.ulVal = 25;
                     api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &vQvS);
 
                     VARIANT vGop{};
                     vGop.vt = VT_UI4;
-                    vGop.ulVal = static_cast<ULONG>((std::max)(30, fps * 2));
+                    vGop.ulVal = static_cast<ULONG>((std::max)(24, fps));
                     api->SetValue(&CODECAPI_AVEncMPVGOPSize, &vGop);
                 }
 
@@ -1039,6 +1045,10 @@ void HdStreamManager::setEvalCallback(std::function<void(const std::string&)> fn
     evalCallback_ = std::move(fn);
 }
 
+void HdStreamManager::setRemoteInput(RemoteInputInjector* ri) {
+    remoteInput_ = ri;
+}
+
 void HdStreamManager::stop() {
     managerRunning_.store(false);
     stopCapture();
@@ -1189,7 +1199,7 @@ void HdStreamManager::binWsAcceptLoop() {
         if (sel <= 0 || !capturing_.load()) continue;
 
         if (curCs != INVALID_SOCKET && FD_ISSET(curCs, &fds)) {
-            uint8_t cbuf[512];
+            uint8_t cbuf[2048];
             int n = recv(curCs, reinterpret_cast<char*>(cbuf), sizeof(cbuf), 0);
             if (n <= 0) {
                 std::lock_guard<std::mutex> lk(binWsMtx_);
@@ -1199,24 +1209,59 @@ void HdStreamManager::binWsAcceptLoop() {
                     binWsHasClient_.store(false);
                 }
             } else {
-                uint8_t opcode = cbuf[0] & 0x0F;
-                if (opcode == 0x8) {
-                    // RFC 6455 Close frame: reply with Close + tear down socket immediately
-                    std::lock_guard<std::mutex> lk(binWsMtx_);
-                    if (static_cast<SOCKET>(binClientSock_) == curCs) {
-                        const uint8_t closeReply[2] = {0x88, 0x00};
-                        send(curCs, reinterpret_cast<const char*>(closeReply), 2, 0);
-                        closesocket(curCs);
-                        binClientSock_ = static_cast<uintptr_t>(INVALID_SOCKET);
-                        binWsHasClient_.store(false);
+                // Parse one or more client-masked RFC 6455 WebSocket frames (binary interactive input, ping, close)
+                size_t pos = 0;
+                while (pos + 2 <= static_cast<size_t>(n)) {
+                    uint8_t b0 = cbuf[pos];
+                    uint8_t b1 = cbuf[pos + 1];
+                    uint8_t opcode = b0 & 0x0F;
+                    bool masked = (b1 & 0x80) != 0;
+                    uint64_t plen = (b1 & 0x7F);
+                    size_t hdrLen = 2;
+                    if (plen == 126) {
+                        if (pos + 4 > static_cast<size_t>(n)) break;
+                        plen = (static_cast<uint64_t>(cbuf[pos + 2]) << 8) | cbuf[pos + 3];
+                        hdrLen = 4;
+                    } else if (plen == 127) {
+                        if (pos + 10 > static_cast<size_t>(n)) break;
+                        plen = 0;
+                        for (int k = 0; k < 8; ++k) plen = (plen << 8) | cbuf[pos + 2 + k];
+                        hdrLen = 10;
                     }
-                } else if (opcode == 0x9) {
-                    // RFC 6455 Ping frame: reply with Pong
-                    std::lock_guard<std::mutex> lk(binWsMtx_);
-                    if (static_cast<SOCKET>(binClientSock_) == curCs) {
-                        const uint8_t pong[2] = {0x8A, 0x00};
-                        send(curCs, reinterpret_cast<const char*>(pong), 2, 0);
+                    size_t maskLen = masked ? 4 : 0;
+                    if (plen > 65536 || pos + hdrLen + maskLen + plen > static_cast<size_t>(n)) break;
+                    const uint8_t* mask = masked ? (cbuf + pos + hdrLen) : nullptr;
+                    uint8_t* payload = cbuf + pos + hdrLen + maskLen;
+                    if (masked) {
+                        for (size_t i = 0; i < plen; ++i) payload[i] ^= mask[i & 3];
                     }
+                    if (opcode == 0x8) {
+                        std::lock_guard<std::mutex> lk(binWsMtx_);
+                        if (static_cast<SOCKET>(binClientSock_) == curCs) {
+                            const uint8_t closeReply[2] = {0x88, 0x00};
+                            send(curCs, reinterpret_cast<const char*>(closeReply), 2, 0);
+                            closesocket(curCs);
+                            binClientSock_ = static_cast<uintptr_t>(INVALID_SOCKET);
+                            binWsHasClient_.store(false);
+                        }
+                        break;
+                    } else if (opcode == 0x9) {
+                        std::lock_guard<std::mutex> lk(binWsMtx_);
+                        if (static_cast<SOCKET>(binClientSock_) == curCs) {
+                            const uint8_t pong[2] = {0x8A, 0x00};
+                            send(curCs, reinterpret_cast<const char*>(pong), 2, 0);
+                        }
+                    } else if (opcode == 0x2 && remoteInput_ && plen >= 17) {
+                        uint8_t pktType = payload[0];
+                        float nx = 0.5f, ny = 0.5f;
+                        int32_t p1 = 0, p2 = 0;
+                        std::memcpy(&nx, payload + 1, 4);
+                        std::memcpy(&ny, payload + 5, 4);
+                        std::memcpy(&p1, payload + 9, 4);
+                        std::memcpy(&p2, payload + 13, 4);
+                        remoteInput_->injectFast(pktType, nx, ny, p1, p2);
+                    }
+                    pos += hdrLen + maskLen + static_cast<size_t>(plen);
                 }
             }
         }
@@ -1608,6 +1653,9 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int /*cdpPort*/, std
                     if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, wr.left, wr.top);
                     framePtr = bgraBuf.data();
                 }
+            }
+            if (!framePtr && !reuseLastNv12 && hasValidNv12) {
+                reuseLastNv12 = true;
             }
         } else {
             if (!useDxgi) {

@@ -235,7 +235,12 @@
       mediaEl.src = next;
       const onMeta = () => {
         mediaEl.removeEventListener("loadedmetadata", onMeta);
-        try { if (resumeAt > 0) mediaEl.currentTime = resumeAt; } catch (_) {}
+        try {
+          if (resumeAt > 0) {
+            mediaEl.__tcSuppressSeek = Date.now() + 2000;
+            mediaEl.currentTime = resumeAt;
+          }
+        } catch (_) {}
         if (wasPlaying || mediaEl.autoplay) mediaEl.play().catch(() => {});
       };
       mediaEl.addEventListener("loadedmetadata", onMeta);
@@ -378,6 +383,8 @@
       this._djGain = null;
       this._djAnalyser = null;
       this._djSrcNode = null;
+      this._djDsp = null;
+      this._djConsoleOpen = localStorage.getItem("tc_dj_console_open") === "1";
       this._djTimer = null;
       this._imgCache = new Map();
       this._danmakuLaneCursor = 0;
@@ -545,8 +552,14 @@
         this._djInPeer = null;
       }
       if (this._djSrcNode) { try { this._djSrcNode.disconnect(); } catch {} this._djSrcNode = null; }
+      if (this._djDsp) {
+        try { this._djDsp.lfo && this._djDsp.lfo.stop(); } catch {}
+        try { this._djDsp.outGain && this._djDsp.outGain.disconnect(); } catch {}
+        this._djDsp = null;
+      }
       if (this._djGain) { try { this._djGain.disconnect(); } catch {} this._djGain = null; }
       if (this._djAnalyser) { try { this._djAnalyser.disconnect(); } catch {} this._djAnalyser = null; }
+      if (this._djCtx) { try { this._djCtx.close(); } catch {} this._djCtx = null; }
     }
 
     unmount() {
@@ -556,15 +569,37 @@
       this._mounted = null;
     }
 
+    _defaultDjFx() {
+      return {
+        bpmPct: 100,
+        keyLock: true,
+        eqLow: 0,
+        eqMid: 0,
+        eqHigh: 0,
+        killLow: false,
+        killMid: false,
+        killHigh: false,
+        filter: 0,
+        reverb: 0,
+        echo: 0,
+        pan8d: false,
+        loopA: null,
+        loopB: null,
+        cues: [null, null, null]
+      };
+    }
+
     getState(chatId) {
       let s = this.states.get(chatId);
       if (!s) {
         s = {
           wb: { items: [], cursors: {}, undoStack: [], redoStack: [] },
           cinema: { url: "", title: "", media: null, playing: false, baseTimeSec: 0, updatedAtMs: 0, rate: 1, byName: "", queue: [] },
-          dj: { queue: [], index: 0, playing: false, baseTimeSec: 0, updatedAtMs: 0, volume: 75, shuffle: false, loop: "all" }
+          dj: { queue: [], index: 0, playing: false, baseTimeSec: 0, updatedAtMs: 0, volume: 100, shuffle: false, loop: "all", fx: this._defaultDjFx() }
         };
         this.states.set(chatId, s);
+      } else if (s.dj && !s.dj.fx) {
+        s.dj.fx = this._defaultDjFx();
       }
       return s;
     }
@@ -687,7 +722,7 @@
       if (tab === "cinema") {
         const c = s.cinema;
         const opMs = Number(op.sts || op.ts || serverNowMs());
-        if (op.a === "load") {
+        if (op.a === "load" || op.a === "set") {
           const media = op.media || resolveMediaSource(op.url);
           if (!media) return false;
           c.url = op.url || media.url || "";
@@ -797,6 +832,27 @@
           if (typeof op.shuffle === "boolean") d.shuffle = op.shuffle;
           if (typeof op.loop === "string") d.loop = op.loop;
           d.updatedAtMs = opMs;
+          return true;
+        } else if (op.a === "fx" && op.fx && typeof op.fx === "object") {
+          const actor = fromGuid || op.from;
+          if (actor && view && !this._canControlDj(chatId, actor, view)) return false;
+          if (!d.fx) d.fx = this._defaultDjFx();
+          const f = op.fx;
+          if (typeof f.bpmPct === "number") d.fx.bpmPct = Math.max(50, Math.min(150, Math.round(f.bpmPct)));
+          if (typeof f.keyLock === "boolean") d.fx.keyLock = f.keyLock;
+          if (typeof f.eqLow === "number") d.fx.eqLow = Math.max(-18, Math.min(12, f.eqLow));
+          if (typeof f.eqMid === "number") d.fx.eqMid = Math.max(-18, Math.min(12, f.eqMid));
+          if (typeof f.eqHigh === "number") d.fx.eqHigh = Math.max(-18, Math.min(12, f.eqHigh));
+          if (typeof f.killLow === "boolean") d.fx.killLow = f.killLow;
+          if (typeof f.killMid === "boolean") d.fx.killMid = f.killMid;
+          if (typeof f.killHigh === "boolean") d.fx.killHigh = f.killHigh;
+          if (typeof f.filter === "number") d.fx.filter = Math.max(-100, Math.min(100, f.filter));
+          if (typeof f.reverb === "number") d.fx.reverb = Math.max(0, Math.min(100, f.reverb));
+          if (typeof f.echo === "number") d.fx.echo = Math.max(0, Math.min(100, f.echo));
+          if (typeof f.pan8d === "boolean") d.fx.pan8d = f.pan8d;
+          if (f.loopA !== undefined) d.fx.loopA = (typeof f.loopA === "number" && isFinite(f.loopA)) ? Math.max(0, f.loopA) : null;
+          if (f.loopB !== undefined) d.fx.loopB = (typeof f.loopB === "number" && isFinite(f.loopB)) ? Math.max(0, f.loopB) : null;
+          if (Array.isArray(f.cues)) d.fx.cues = [0, 1, 2].map((i) => (typeof f.cues[i] === "number" && isFinite(f.cues[i])) ? Math.max(0, f.cues[i]) : null);
           return true;
         } else if (op.a === "del" && op.tid) {
           const actor = fromGuid || op.from;
@@ -2012,13 +2068,14 @@
       if (!rt || !rt.videoEl) return;
       const c = this.getState(rt.chatId).cinema;
       const vid = rt.videoEl;
-      rt.suppressUntil = Date.now() + 450;
+      rt.suppressUntil = Date.now() + 1800;
       this._applyCinemaVolumeToRt(rt);
       const targetT = this.calcCinPos(c);
       const isVod = isFinite(vid.duration) && vid.duration > 0;
       const curT = vid.currentTime || 0;
-      if (isVod && isFinite(targetT) && (forceSeek ? Math.abs(curT - targetT) > 0.35 : Math.abs(curT - targetT) > 1.2)) {
+      if (isVod && isFinite(targetT) && (forceSeek ? Math.abs(curT - targetT) > 0.6 : Math.abs(curT - targetT) > 2.2)) {
         const clamped = Math.max(0, Math.min(vid.duration - 0.1, targetT));
+        rt._programmaticSeek = true;
         try { vid.currentTime = clamped; } catch {}
       }
       try { vid.playbackRate = c.rate || 1; } catch {}
@@ -2122,6 +2179,8 @@
       vid.__tcBlobTried = false;
       vid.__tcBlobFallback = false;
       delete vid.dataset.tcBlobComplete;
+      rt._initialAnchored = false;
+      rt._programmaticSeek = false;
 
       rt.status = "buffering";
       rt.errorMsg = "";
@@ -2241,6 +2300,15 @@
         rt.status = "playing";
         if (rt.stallTimer) { clearTimeout(rt.stallTimer); rt.stallTimer = null; }
         this._applyCinemaVolumeToRt(rt);
+        if (!rt._initialAnchored) {
+          rt._initialAnchored = true;
+          const tTarget = this.calcCinPos(c);
+          if (isFinite(vid.duration) && vid.duration > 0 && isFinite(tTarget) && Math.abs((vid.currentTime || 0) - tTarget) > 1.8) {
+            rt._programmaticSeek = true;
+            rt.suppressUntil = Date.now() + 1800;
+            try { vid.currentTime = Math.max(0, Math.min(vid.duration - 0.1, tTarget)); } catch {}
+          }
+        }
         try { vid.playbackRate = c.rate || 1; } catch {}
         if (c.playing && vid.paused) vid.play().catch(() => {});
         this._syncCinemaPairedAudio(rt, true);
@@ -2283,7 +2351,11 @@
       vid.onseeked = () => {
         if (this._cinRuntime !== rt) return;
         this._syncCinemaPairedAudio(rt, true);
-        if (Date.now() < rt.suppressUntil) return;
+        if (rt._programmaticSeek) {
+          rt._programmaticSeek = false;
+          return;
+        }
+        if ((vid.__tcSuppressSeek && Date.now() < vid.__tcSuppressSeek) || Date.now() < rt.suppressUntil) return;
         const t = Math.round((vid.currentTime || 0) * 10) / 10;
         this._sendOp(chatId, "cinema", { a: "ctrl", playing: c.playing, t, rate: vid.playbackRate || 1 });
       };
@@ -2295,18 +2367,34 @@
           if (!st.url) { this._stopCinemaRuntime(rt.chatId); return; }
           if (rt.videoEl && rt.videoEl.readyState >= 2) {
             const target = this.calcCinPos(st);
-            if (isFinite(rt.videoEl.duration) && rt.videoEl.duration > 0 && Math.abs((rt.videoEl.currentTime || 0) - target) > 1.35) {
-              rt.suppressUntil = Date.now() + 450;
-              try { rt.videoEl.currentTime = Math.max(0, Math.min(rt.videoEl.duration - 0.1, target)); } catch {}
-            }
-            if (Math.abs((rt.videoEl.playbackRate || 1) - (st.rate || 1)) > 0.01) {
-              try { rt.videoEl.playbackRate = st.rate || 1; } catch {}
+            const curT = rt.videoEl.currentTime || 0;
+            const dur = rt.videoEl.duration;
+            const baseRate = st.rate || 1;
+            if (isFinite(dur) && dur > 0) {
+              const drift = target - curT;
+              if (Math.abs(drift) > 2.5) {
+                rt._programmaticSeek = true;
+                rt.suppressUntil = Date.now() + 1800;
+                try { rt.videoEl.currentTime = Math.max(0, Math.min(dur - 0.1, target)); } catch {}
+                if (Math.abs((rt.videoEl.playbackRate || 1) - baseRate) > 0.01) {
+                  try { rt.videoEl.playbackRate = baseRate; } catch {}
+                }
+              } else if (st.playing && Math.abs(drift) > 0.7) {
+                const catchRate = baseRate * (drift > 0 ? 1.05 : 0.95);
+                if (Math.abs((rt.videoEl.playbackRate || 1) - catchRate) > 0.01) {
+                  try { rt.videoEl.playbackRate = catchRate; } catch {}
+                }
+              } else if (Math.abs((rt.videoEl.playbackRate || 1) - baseRate) > 0.01) {
+                try { rt.videoEl.playbackRate = baseRate; } catch {}
+              }
+            } else if (Math.abs((rt.videoEl.playbackRate || 1) - baseRate) > 0.01) {
+              try { rt.videoEl.playbackRate = baseRate; } catch {}
             }
             if (st.playing && rt.videoEl.paused) rt.videoEl.play().catch(() => {});
             else if (!st.playing && !rt.videoEl.paused) rt.videoEl.pause();
             this._syncCinemaPairedAudio(rt, false);
           }
-        }, 1500);
+        }, 2500);
       }
 
       if (rt.uiHook) { try { rt.uiHook(true); } catch {} }
@@ -2399,6 +2487,18 @@
             <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-qadd" style="height:32px;font-size:12px" title="Добавить в очередь">+ Очередь</button>
             <button type="button" class="tc-pill-btn ${this.danmakuEnabled ? "active" : ""}" id="tc-cin-dm-tog" title="Вкл./выкл. летящий чат поверх видео">💬 Danmaku: ${this.danmakuEnabled ? "Вкл" : "Выкл"}</button>
           </div>
+          <div id="tc-cin-selector-bar" class="tc-cin-selector-bar" style="display:none">
+            <div id="tc-cin-player-wrap" style="display:none;align-items:center;gap:6px">
+              <span style="font-size:11px;color:var(--tc-text-muted)">Плеер:</span>
+              <select id="tc-cin-player-sel" class="tc-select" style="height:26px;font-size:11px;max-width:210px"></select>
+            </div>
+            <div id="tc-cin-ep-wrap" style="display:none;align-items:center;gap:6px">
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-ep-prev" style="height:26px;padding:0 7px;font-size:11px">⏮</button>
+              <span style="font-size:11px;color:var(--tc-text-muted)">Серия:</span>
+              <select id="tc-cin-ep-sel" class="tc-select" style="height:26px;font-size:11px;max-width:250px"></select>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-ep-next" style="height:26px;padding:0 7px;font-size:11px">⏭</button>
+            </div>
+          </div>
           <div class="tc-cin-stage" id="tc-cin-stage">
             <div id="tc-cin-player-slot" style="width:100%;height:100%;position:relative;display:flex;align-items:center;justify-content:center"></div>
             <div id="tc-cin-overlay" class="tc-cin-overlay" style="display:none"></div>
@@ -2449,6 +2549,14 @@
       const srcChip = containerEl.querySelector("#tc-cin-src-chip");
       const volIn = containerEl.querySelector("#tc-cin-vol");
       const drawer = containerEl.querySelector("#tc-cin-drawer");
+      const selBar = containerEl.querySelector("#tc-cin-selector-bar");
+      const playerWrap = containerEl.querySelector("#tc-cin-player-wrap");
+      const playerSel = containerEl.querySelector("#tc-cin-player-sel");
+      const epWrap = containerEl.querySelector("#tc-cin-ep-wrap");
+      const epSel = containerEl.querySelector("#tc-cin-ep-sel");
+      const epPrev = containerEl.querySelector("#tc-cin-ep-prev");
+      const epNext = containerEl.querySelector("#tc-cin-ep-next");
+      let lastSelSig = "";
 
       const getRt = () => (this._cinRuntime && this._cinRuntime.chatId === chatId ? this._cinRuntime : null);
 
@@ -2751,6 +2859,35 @@
             srcChip.style.display = "none";
           }
         }
+        if (selBar) {
+          const m = (rt && rt.media) || c.media;
+          const players = (m && Array.isArray(m.players)) ? m.players.filter((x) => x && x.url) : [];
+          const episodes = (m && Array.isArray(m.episodes)) ? m.episodes.filter((x) => x && x.url) : [];
+          const showP = players.length > 1;
+          const showE = episodes.length > 1;
+          selBar.style.display = (showP || showE) ? "flex" : "none";
+          if (playerWrap) playerWrap.style.display = showP ? "flex" : "none";
+          if (epWrap) epWrap.style.display = showE ? "flex" : "none";
+          const sig = `${c.url || ""}|P:${players.map((x) => x.url).join(",")}|E:${episodes.map((x) => x.url).join(",")}`;
+          if ((showP || showE) && sig !== lastSelSig) {
+            lastSelSig = sig;
+            const curU = String(c.url || (m && m.finalUrl) || "");
+            if (showP && playerSel) {
+              playerSel.innerHTML = players.map((p) => `<option value="${esc(p.url)}">${esc(p.label || p.url)}</option>`).join("");
+              const matchP = players.find((p) => p.url === curU);
+              if (matchP) playerSel.value = matchP.url;
+            }
+            if (showE && epSel) {
+              epSel.innerHTML = episodes.map((ep) => `<option value="${esc(ep.url)}">${esc(ep.label || ep.url)}</option>`).join("");
+              const matchE = episodes.find((ep) => ep.url === curU);
+              if (matchE) epSel.value = matchE.url;
+            }
+          }
+          if (showE && epSel) {
+            if (epPrev) epPrev.disabled = epSel.selectedIndex <= 0;
+            if (epNext) epNext.disabled = epSel.selectedIndex < 0 || epSel.selectedIndex >= epSel.options.length - 1;
+          }
+        }
         if (settingsOpen) renderSettingsMenu();
       };
 
@@ -2831,6 +2968,42 @@
 
       loadBtn.onclick = () => loadUrlFn(urlIn.value);
       urlIn.onkeydown = (e) => { if (e.key === "Enter") loadUrlFn(urlIn.value); };
+      if (playerSel) {
+        playerSel.onchange = () => {
+          if (playerSel.value) {
+            urlIn.value = playerSel.value;
+            loadUrlFn(playerSel.value);
+          }
+        };
+      }
+      if (epSel) {
+        epSel.onchange = () => {
+          if (epSel.value) {
+            urlIn.value = epSel.value;
+            loadUrlFn(epSel.value);
+          }
+        };
+      }
+      if (epPrev && epSel) {
+        epPrev.onclick = () => {
+          const i = epSel.selectedIndex;
+          if (i > 0) {
+            const val = epSel.options[i - 1].value;
+            urlIn.value = val;
+            loadUrlFn(val);
+          }
+        };
+      }
+      if (epNext && epSel) {
+        epNext.onclick = () => {
+          const i = epSel.selectedIndex;
+          if (i >= 0 && i < epSel.options.length - 1) {
+            const val = epSel.options[i + 1].value;
+            urlIn.value = val;
+            loadUrlFn(val);
+          }
+        };
+      }
       containerEl.querySelector("#tc-cin-qadd").onclick = () => {
         const u = String(urlIn.value || "").trim();
         if (u) this._sendOp(chatId, "cinema", { a: "qadd", qid: uid(), url: u, byName: myName() });
@@ -3058,7 +3231,7 @@
             const st = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
             audioEl.srcObject = st;
             const d = this.getState(chatId).dj;
-            const vol01 = (NS.Sync && NS.Sync.selfDeafened) ? 0 : Math.max(0, Math.min(1, (((d.volume ?? 75) / 100) * (this.djLocalVol / 100))));
+            const vol01 = (NS.Sync && NS.Sync.selfDeafened) ? 0 : Math.max(0, Math.min(1, Number(this.djLocalVol ?? 75) / 100));
             audioEl.volume = vol01;
             audioEl.muted = vol01 === 0;
             if (d.playing) audioEl.play().catch(() => {});
@@ -3093,6 +3266,149 @@
       } catch (_) {}
     }
 
+    _ensureDjDsp(aud) {
+      if (!aud) return null;
+      if (this._djDsp && this._djSrcNode) {
+        if (this._djCtx && this._djCtx.state === "suspended") this._djCtx.resume().catch(() => {});
+        return this._djDsp;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try {
+        const ctx = new AC();
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
+        const src = ctx.createMediaElementSource(aud);
+        const low = ctx.createBiquadFilter();
+        low.type = "lowshelf";
+        low.frequency.value = 220;
+        const mid = ctx.createBiquadFilter();
+        mid.type = "peaking";
+        mid.frequency.value = 1000;
+        mid.Q.value = 1.0;
+        const high = ctx.createBiquadFilter();
+        high.type = "highshelf";
+        high.frequency.value = 4000;
+        const flt = ctx.createBiquadFilter();
+        flt.type = "allpass";
+        flt.frequency.value = 1000;
+
+        // Echo network
+        const echoDry = ctx.createGain();
+        echoDry.gain.value = 1.0;
+        const echoDelay = ctx.createDelay(1.0);
+        echoDelay.delayTime.value = 0.28;
+        const echoFb = ctx.createGain();
+        echoFb.gain.value = 0.35;
+        const echoWet = ctx.createGain();
+        echoWet.gain.value = 0.0;
+        const echoMix = ctx.createGain();
+        echoMix.gain.value = 1.0;
+        flt.connect(echoDry);
+        flt.connect(echoDelay);
+        echoDelay.connect(echoFb);
+        echoFb.connect(echoDelay);
+        echoDelay.connect(echoWet);
+        echoDry.connect(echoMix);
+        echoWet.connect(echoMix);
+
+        // Reverb network (stereo 1.3s exponential noise)
+        const revDry = ctx.createGain();
+        revDry.gain.value = 1.0;
+        const conv = ctx.createConvolver();
+        const revLen = Math.floor(ctx.sampleRate * 1.3);
+        const revBuf = ctx.createBuffer(2, revLen, ctx.sampleRate);
+        for (let c = 0; c < 2; c++) {
+          const ch = revBuf.getChannelData(c);
+          for (let i = 0; i < revLen; i++) {
+            ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / revLen, 2.5);
+          }
+        }
+        conv.buffer = revBuf;
+        const revWet = ctx.createGain();
+        revWet.gain.value = 0.0;
+        const revMix = ctx.createGain();
+        revMix.gain.value = 1.0;
+        echoMix.connect(revDry);
+        echoMix.connect(conv);
+        conv.connect(revWet);
+        revDry.connect(revMix);
+        revWet.connect(revMix);
+
+        // 8D Stereo Panner + LFO
+        const panner = ctx.createStereoPanner();
+        panner.pan.value = 0;
+        const lfo = ctx.createOscillator();
+        lfo.frequency.value = 0.25;
+        const lfoGain = ctx.createGain();
+        lfoGain.gain.value = 0.0;
+        lfo.connect(lfoGain);
+        lfoGain.connect(panner.pan);
+        lfo.start();
+
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        const outGain = ctx.createGain();
+        outGain.gain.value = 1.0;
+
+        src.connect(low);
+        low.connect(mid);
+        mid.connect(high);
+        high.connect(flt);
+        revMix.connect(panner);
+        panner.connect(analyser);
+        analyser.connect(outGain);
+        outGain.connect(ctx.destination);
+
+        this._djCtx = ctx;
+        this._djSrcNode = src;
+        this._djAnalyser = analyser;
+        this._djGain = outGain;
+        this._djDsp = { low, mid, high, flt, echoWet, revWet, lfo, lfoGain, outGain };
+        return this._djDsp;
+      } catch {
+        return null;
+      }
+    }
+
+    _applyDjDsp(chatId, d) {
+      const fx = (d && d.fx) || this._defaultDjFx();
+      const aud = this._djAudio;
+      if (aud) {
+        const rate = Math.max(0.5, Math.min(1.5, (Number(fx.bpmPct) || 100) / 100));
+        if (Math.abs((aud.playbackRate || 1) - rate) > 0.005) {
+          try { aud.playbackRate = rate; } catch {}
+        }
+        const kl = fx.keyLock !== false;
+        try {
+          if ("preservesPitch" in aud) aud.preservesPitch = kl;
+          if ("mozPreservesPitch" in aud) aud.mozPreservesPitch = kl;
+          if ("webkitPreservesPitch" in aud) aud.webkitPreservesPitch = kl;
+        } catch {}
+      }
+      if (!this._djDsp || !this._djCtx) return;
+      const now = this._djCtx.currentTime;
+      const dsp = this._djDsp;
+      dsp.low.gain.setValueAtTime(fx.killLow ? -40 : (Number(fx.eqLow) || 0), now);
+      dsp.mid.gain.setValueAtTime(fx.killMid ? -40 : (Number(fx.eqMid) || 0), now);
+      dsp.high.gain.setValueAtTime(fx.killHigh ? -40 : (Number(fx.eqHigh) || 0), now);
+      const fv = Number(fx.filter) || 0;
+      if (Math.abs(fv) < 3) {
+        dsp.flt.type = "allpass";
+        dsp.flt.frequency.setValueAtTime(1000, now);
+      } else if (fv < 0) {
+        dsp.flt.type = "lowpass";
+        const hz = 18000 * Math.pow(250 / 18000, Math.abs(fv) / 100);
+        dsp.flt.frequency.setValueAtTime(Math.max(180, hz), now);
+      } else {
+        dsp.flt.type = "highpass";
+        const hz = 40 * Math.pow(6500 / 40, fv / 100);
+        dsp.flt.frequency.setValueAtTime(Math.min(7000, hz), now);
+      }
+      dsp.echoWet.gain.setValueAtTime(Math.max(0, Math.min(0.85, (Number(fx.echo) || 0) / 120)), now);
+      dsp.revWet.gain.setValueAtTime(Math.max(0, Math.min(0.95, (Number(fx.reverb) || 0) / 105)), now);
+      dsp.lfoGain.gain.setValueAtTime(fx.pan8d ? 0.85 : 0.0, now);
+    }
+
     _syncDjAudioElement(chatId, d) {
       if (this.isMuted(chatId, "dj")) {
         this._stopDjAudio();
@@ -3113,7 +3429,7 @@
       this._djActiveChatId = chatId;
       const vol01 = (NS.Sync && NS.Sync.selfDeafened)
         ? 0
-        : Math.max(0, Math.min(1, ((Number(d.volume ?? 75) / 100) * (Number(this.djLocalVol ?? 75) / 100))));
+        : Math.max(0, Math.min(1, Number(this.djLocalVol ?? 75) / 100));
 
       // Peer's large local audio file shared over WebRTC relay (`tc-local://<trackId>`)
       if (cur.url.startsWith("tc-local://")) {
@@ -3269,13 +3585,27 @@
         return;
       }
 
+      const useCors = !!(isLocalUrl(rec.src) || /^(data:|blob:)/i.test(rec.src));
+      if (this._djAudio && !!this._djAudio.__tcCors !== useCors && this._djSrcNode) {
+        try { this._djAudio.pause(); this._djAudio.src = ""; this._djAudio.remove(); } catch {}
+        this._djAudio = null;
+        try { this._djSrcNode.disconnect(); } catch {}
+        this._djSrcNode = null;
+        if (this._djDsp) { try { this._djDsp.lfo && this._djDsp.lfo.stop(); } catch {} this._djDsp = null; }
+        if (this._djCtx) { try { this._djCtx.close(); } catch {} this._djCtx = null; }
+      }
       if (!this._djAudio) {
         this._djAudio = document.createElement("audio");
         this._djAudio.preload = "auto";
         this._djAudio.autoplay = true;
         this._djAudio.style.display = "none";
+        if (useCors) {
+          this._djAudio.crossOrigin = "anonymous";
+          this._djAudio.__tcCors = true;
+        }
         document.body.appendChild(this._djAudio);
       }
+      if (useCors) this._ensureDjDsp(this._djAudio);
 
       const nextKey = `${cur.id}|${rec.src}`;
       if (this._djCurKey !== nextKey) {
@@ -3352,6 +3682,7 @@
 
       this._djAudio.volume = vol01;
       this._djAudio.muted = vol01 === 0;
+      this._applyDjDsp(chatId, d);
       const targetT = this.calcDjPos(d);
       if (isFinite(targetT) && this._djAudio.readyState >= 1 && Math.abs((this._djAudio.currentTime || 0) - targetT) > 2.2) {
         try { this._djAudio.currentTime = targetT; } catch {}
@@ -3370,6 +3701,7 @@
 
     _mountDj(containerEl, chatId) {
       const d = this.getState(chatId).dj;
+      if (!d.fx) d.fx = this._defaultDjFx();
       let draggingSeek = false;
       const isEn = () => !!(NS.I18n && NS.I18n.lang === "en");
 
@@ -3386,13 +3718,32 @@
         } else {
           durEl.textContent = "--:--";
         }
+        const curPos = (aud && aud.readyState >= 1 && isFinite(aud.currentTime) && (d.playing || aud.currentTime > 0))
+          ? aud.currentTime
+          : this.calcDjPos(d);
+        if (aud && d.playing && d.fx && typeof d.fx.loopA === "number" && typeof d.fx.loopB === "number" && d.fx.loopB > d.fx.loopA + 0.3 && curPos >= d.fx.loopB) {
+          try { aud.currentTime = d.fx.loopA; } catch {}
+        }
         if (!draggingSeek) {
-          const pos = (aud && aud.readyState >= 1 && isFinite(aud.currentTime) && (d.playing || aud.currentTime > 0))
-            ? aud.currentTime
-            : this.calcDjPos(d);
-          const pClamped = Math.max(0, Math.floor(pos));
+          const pClamped = Math.max(0, Math.floor(curPos));
           seekEl.value = String(pClamped);
           curEl.textContent = fmtTime(pClamped);
+        }
+        if (this._djAnalyser && d.playing && (!this._djStatus || this._djStatus.state !== "error")) {
+          const bars = containerEl.querySelectorAll(".tc-dj-bar");
+          if (bars.length) {
+            const bins = new Uint8Array(this._djAnalyser.frequencyBinCount);
+            this._djAnalyser.getByteFrequencyData(bins);
+            let sum = 0;
+            for (let k = 0; k < bins.length; k++) sum += bins[k];
+            if (sum > 0) {
+              bars.forEach((b, idx) => {
+                const v = bins[idx % bins.length] || 0;
+                b.classList.remove("anim");
+                b.style.height = `${Math.max(12, Math.round((v / 255) * 100))}%`;
+              });
+            }
+          }
         }
       };
 
@@ -3436,15 +3787,20 @@
       };
 
       const render = () => {
+        const prevQ = containerEl.querySelector(".tc-dj-queue");
+        const prevScroll = prevQ ? prevQ.scrollTop : 0;
         const cur = d.queue[d.index] || null;
+        if (!d.fx) d.fx = this._defaultDjFx();
+        const fx = d.fx;
         const canCtrl = this._canControlDj(chatId, NS.Api.getMyGuid(), NS.Sync ? NS.Sync.getChannelView(chatId) : null);
         this._syncDjAudioElement(chatId, d);
         const stInfo = describeDjStatus(cur);
         const eqAnim = !!(cur && d.playing && (!this._djStatus || this._djStatus.state !== "error"));
-        const bars = Array.from({ length: 20 }, (_, i) => {
+        const bars = Array.from({ length: 16 }, (_, i) => {
           const h = eqAnim ? (22 + ((i * 37) % 68)) : 12;
           return `<div class="tc-dj-bar ${eqAnim ? "anim" : ""}" style="height:${h}%;animation-delay:${(i % 6) * 90}ms"></div>`;
         }).join("");
+        const fCue = (sec) => (typeof sec === "number" ? fmtTime(sec) : "—");
 
         containerEl.innerHTML = `
           <div class="tc-dj-wrap">
@@ -3468,13 +3824,64 @@
                 <button type="button" class="tc-btn tc-btn-primary" id="tc-dj-play" ${!canCtrl || !cur ? "disabled" : ""}>${d.playing ? "⏸ Пауза" : "▶ Играть"}</button>
                 <button type="button" class="tc-btn tc-btn-ghost" id="tc-dj-next" ${!canCtrl || !cur ? "disabled" : ""}>⏭</button>
                 <button type="button" class="tc-pill-btn ${d.shuffle ? "active" : ""}" id="tc-dj-shuf" ${!canCtrl ? "disabled" : ""}>🔀</button>
+                <div class="tc-dj-bpm-box" title="Темп / BPM">
+                  <button type="button" class="tc-dj-mini-btn" id="tc-dj-bpm-dn" ${!canCtrl ? "disabled" : ""}>-</button>
+                  <span style="font-size:11px;font-weight:700;color:#fff;min-width:60px;text-align:center" data-tc-no-i18n="1">BPM ${fx.bpmPct ?? 100}%</span>
+                  <button type="button" class="tc-dj-mini-btn" id="tc-dj-bpm-up" ${!canCtrl ? "disabled" : ""}>+</button>
+                </div>
+                <button type="button" class="tc-pill-btn ${this._djConsoleOpen ? "active" : ""}" id="tc-dj-console-tog">🎛 DJ Пульт</button>
                 <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
-                  <span style="font-size:11px;color:var(--tc-text-muted)">Дека:</span>
-                  <input id="tc-dj-vol" type="range" min="0" max="100" value="${d.volume ?? 75}" ${!canCtrl ? "disabled" : ""} style="width:86px"/>
                   <span style="font-size:11px;color:var(--tc-text-muted)">Мой звук:</span>
-                  <input id="tc-dj-lvol" type="range" min="0" max="100" value="${this.djLocalVol}" style="width:76px"/>
+                  <input id="tc-dj-lvol" type="range" min="0" max="100" value="${this.djLocalVol}" style="width:82px"/>
                 </div>
               </div>
+              ${this._djConsoleOpen ? `
+                <div id="tc-dj-console" class="tc-dj-console">
+                  <div class="tc-dj-console-grid">
+                    <div class="tc-dj-cblock">
+                      <div class="tc-dj-cblock-hdr"><span>Темп & Тональность</span><button type="button" class="tc-dj-mini-btn" id="tc-dj-bpm-rst" ${!canCtrl ? "disabled" : ""}>100%</button></div>
+                      <div class="tc-dj-knob-row"><span>BPM</span><input id="tc-dj-fx-bpm" type="range" min="50" max="150" step="1" value="${fx.bpmPct ?? 100}" ${!canCtrl ? "disabled" : ""}/><span id="tc-dj-fx-bpm-val" style="min-width:34px;text-align:right" data-tc-no-i18n="1">${fx.bpmPct ?? 100}%</span></div>
+                      <div style="display:flex;gap:6px;flex-wrap:wrap">
+                        <button type="button" class="tc-dj-mini-btn ${fx.keyLock !== false ? "active" : ""}" id="tc-dj-fx-keylock" ${!canCtrl ? "disabled" : ""}>🔒 Key Lock</button>
+                        <button type="button" class="tc-dj-mini-btn ${fx.pan8d ? "active" : ""}" id="tc-dj-fx-8d" ${!canCtrl ? "disabled" : ""}>🎧 8D Audio</button>
+                      </div>
+                    </div>
+                    <div class="tc-dj-cblock">
+                      <div class="tc-dj-cblock-hdr"><span>3-Band Эквалайзер</span></div>
+                      <div class="tc-dj-knob-row"><span>Low</span><input id="tc-dj-eq-l" type="range" min="-18" max="12" step="1" value="${fx.eqLow ?? 0}" ${!canCtrl ? "disabled" : ""}/><button type="button" class="tc-dj-mini-btn danger ${fx.killLow ? "active" : ""}" id="tc-dj-kill-l" ${!canCtrl ? "disabled" : ""}>Kill</button></div>
+                      <div class="tc-dj-knob-row"><span>Mid</span><input id="tc-dj-eq-m" type="range" min="-18" max="12" step="1" value="${fx.eqMid ?? 0}" ${!canCtrl ? "disabled" : ""}/><button type="button" class="tc-dj-mini-btn danger ${fx.killMid ? "active" : ""}" id="tc-dj-kill-m" ${!canCtrl ? "disabled" : ""}>Kill</button></div>
+                      <div class="tc-dj-knob-row"><span>High</span><input id="tc-dj-eq-h" type="range" min="-18" max="12" step="1" value="${fx.eqHigh ?? 0}" ${!canCtrl ? "disabled" : ""}/><button type="button" class="tc-dj-mini-btn danger ${fx.killHigh ? "active" : ""}" id="tc-dj-kill-h" ${!canCtrl ? "disabled" : ""}>Kill</button></div>
+                    </div>
+                    <div class="tc-dj-cblock">
+                      <div class="tc-dj-cblock-hdr"><span>Эффекты & Фильтр</span></div>
+                      <div class="tc-dj-knob-row"><span>Filter</span><input id="tc-dj-fx-flt" type="range" min="-100" max="100" step="2" value="${fx.filter ?? 0}" ${!canCtrl ? "disabled" : ""}/><span style="min-width:30px;text-align:right;font-size:10px" data-tc-no-i18n="1">${fx.filter === 0 ? "Off" : (fx.filter < 0 ? "LPF" : "HPF")}</span></div>
+                      <div class="tc-dj-knob-row"><span>Reverb</span><input id="tc-dj-fx-rev" type="range" min="0" max="100" step="2" value="${fx.reverb ?? 0}" ${!canCtrl ? "disabled" : ""}/><span style="min-width:30px;text-align:right;font-size:10px" data-tc-no-i18n="1">${fx.reverb ?? 0}%</span></div>
+                      <div class="tc-dj-knob-row"><span>Echo</span><input id="tc-dj-fx-echo" type="range" min="0" max="100" step="2" value="${fx.echo ?? 0}" ${!canCtrl ? "disabled" : ""}/><span style="min-width:30px;text-align:right;font-size:10px" data-tc-no-i18n="1">${fx.echo ?? 0}%</span></div>
+                    </div>
+                    <div class="tc-dj-cblock">
+                      <div class="tc-dj-cblock-hdr"><span>Loop A-B & Hot Cues</span><button type="button" class="tc-dj-mini-btn" id="tc-dj-loop-clr" ${!canCtrl ? "disabled" : ""}>Сброс A-B</button></div>
+                      <div style="display:flex;gap:4px;flex-wrap:wrap">
+                        <button type="button" class="tc-dj-mini-btn ${typeof fx.loopA === "number" ? "active" : ""}" id="tc-dj-loop-a" ${!canCtrl ? "disabled" : ""} data-tc-no-i18n="1">A: ${fCue(fx.loopA)}</button>
+                        <button type="button" class="tc-dj-mini-btn ${typeof fx.loopB === "number" ? "active" : ""}" id="tc-dj-loop-b" ${!canCtrl ? "disabled" : ""} data-tc-no-i18n="1">B: ${fCue(fx.loopB)}</button>
+                      </div>
+                      <div style="display:flex;gap:4px;flex-wrap:wrap">
+                        ${[0, 1, 2].map((ci) => `<button type="button" class="tc-dj-mini-btn ${typeof fx.cues[ci] === "number" ? "active" : ""}" data-dj-cue="${ci}" ${!canCtrl ? "disabled" : ""} title="Клик: поставить/прыгнуть • ПКМ: очистить" data-tc-no-i18n="1">Cue ${ci + 1}: ${fCue(fx.cues[ci])}</button>`).join("")}
+                      </div>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span style="font-size:10px;font-weight:800;color:var(--tc-text-muted);text-transform:uppercase">Пресеты:</span>
+                    ${[
+                      { id: "flat", label: "Flat" },
+                      { id: "bass", label: "Bass Boost" },
+                      { id: "nightcore", label: "Nightcore" },
+                      { id: "slowed", label: "Slowed+Reverb" },
+                      { id: "radio", label: "Radio" },
+                      { id: "club8d", label: "Club 8D" }
+                    ].map((pr) => `<button type="button" class="tc-dj-mini-btn" data-dj-preset="${pr.id}" ${!canCtrl ? "disabled" : ""}>${pr.label}</button>`).join("")}
+                  </div>
+                </div>
+              ` : ""}
               ${!canCtrl ? `<div style="font-size:11px;color:#fcd34d">Управление декой доступно только админу и модераторам (треки в очередь может добавлять каждый)</div>` : ""}
             </div>
 
@@ -3491,7 +3898,7 @@
               ${d.queue.length === 0
                 ? `<div style="padding:18px;text-align:center;color:var(--tc-text-muted);font-size:12px">Очередь треков пуста</div>`
                 : d.queue.map((t, i) => `
-                    <div class="tc-dj-qrow ${i === d.index ? "active" : ""}">
+                    <div class="tc-dj-qrow ${i === d.index ? "active" : ""}" data-dj-row="${i}">
                       <span style="font-size:12px;color:var(--tc-text-muted);width:22px">${i === d.index ? "🔊" : i + 1}</span>
                       <div style="flex:1;min-width:0">
                         <div style="font-size:13px;font-weight:600;color:#fff" class="tc-ellipsis" data-tc-no-i18n="1">${esc(t.title || t.url)}</div>
@@ -3504,6 +3911,8 @@
             </div>
           </div>
         `;
+        const newQ = containerEl.querySelector(".tc-dj-queue");
+        if (newQ && prevScroll > 0) newQ.scrollTop = prevScroll;
 
         const addTrack = async (url, title, fixedId = null) => {
           let clean = String(url || "").trim();
@@ -3533,9 +3942,9 @@
           // Auto-detect playlists & music platforms (Spotify, Yandex Music, SoundCloud sets, VK Music, YouTube playlists)
           const mayBePlaylist = !isDataOrLocal && (
             /open\.spotify\.com\//i.test(clean) ||
-            /music\.yandex\./i.test(clean) ||
+            /music\.yandex\.|yandex\.[a-z.]+\/music/i.test(clean) ||
             /soundcloud\.com\/.+\/sets\//i.test(clean) ||
-            /vk\.com\/(music\/|audio)/i.test(clean) ||
+            /(?:^|\/\/)(?:m\.)?(?:vk\.com|vk\.ru)\/(?:music\/|audio)/i.test(clean) ||
             /[?&]list=[A-Za-z0-9_-]{8,}/i.test(clean)
           );
           if (mayBePlaylist && NS.Api && typeof NS.Api.nativeMediaResolvePlaylist === "function") {
@@ -3568,7 +3977,12 @@
                 render();
                 return;
               }
-            } catch {} finally {
+              NS.UI && NS.UI.toast && NS.UI.toast("Не удалось загрузить треки по ссылке — проверьте доступность плейлиста", "warn");
+              return;
+            } catch {
+              NS.UI && NS.UI.toast && NS.UI.toast("Ошибка загрузки плейлиста", "error");
+              return;
+            } finally {
               if (addBtn) { addBtn.disabled = false; addBtn.textContent = "+ Добавить"; }
             }
           }
@@ -3652,20 +4066,130 @@
           this._sendOp(chatId, "dj", { a: "ctrl", shuffle: !d.shuffle });
           render();
         };
-        containerEl.querySelector("#tc-dj-vol").onchange = (e) => {
-          this._sendOp(chatId, "dj", { a: "ctrl", volume: parseInt(e.target.value, 10) || 0 });
-          this._syncDjAudioElement(chatId, d);
+        const conTog = containerEl.querySelector("#tc-dj-console-tog");
+        if (conTog) {
+          conTog.onclick = () => {
+            this._djConsoleOpen = !this._djConsoleOpen;
+            try { localStorage.setItem("tc_dj_console_open", this._djConsoleOpen ? "1" : "0"); } catch {}
+            render();
+          };
+        }
+        const sendFx = (patch, doRender = false) => {
+          this._sendOp(chatId, "dj", { a: "fx", fx: patch });
+          if (doRender) render();
         };
+        const bpmDn = containerEl.querySelector("#tc-dj-bpm-dn");
+        if (bpmDn) bpmDn.onclick = () => sendFx({ bpmPct: Math.max(50, (d.fx.bpmPct ?? 100) - 5) }, true);
+        const bpmUp = containerEl.querySelector("#tc-dj-bpm-up");
+        if (bpmUp) bpmUp.onclick = () => sendFx({ bpmPct: Math.min(150, (d.fx.bpmPct ?? 100) + 5) }, true);
+        if (this._djConsoleOpen) {
+          const bindSlider = (sel, key, liveLblSel, suffix = "") => {
+            const el = containerEl.querySelector(sel);
+            if (!el) return;
+            el.oninput = (ev) => {
+              const v = parseInt(ev.target.value, 10) || 0;
+              d.fx[key] = v;
+              this._applyDjDsp(chatId, d);
+              if (liveLblSel) {
+                const l = containerEl.querySelector(liveLblSel);
+                if (l) l.textContent = String(v) + suffix;
+              }
+            };
+            el.onchange = (ev) => sendFx({ [key]: parseInt(ev.target.value, 10) || 0 }, false);
+          };
+          bindSlider("#tc-dj-fx-bpm", "bpmPct", "#tc-dj-fx-bpm-val", "%");
+          bindSlider("#tc-dj-eq-l", "eqLow");
+          bindSlider("#tc-dj-eq-m", "eqMid");
+          bindSlider("#tc-dj-eq-h", "eqHigh");
+          bindSlider("#tc-dj-fx-flt", "filter");
+          bindSlider("#tc-dj-fx-rev", "reverb");
+          bindSlider("#tc-dj-fx-echo", "echo");
+          const rstBpm = containerEl.querySelector("#tc-dj-bpm-rst");
+          if (rstBpm) rstBpm.onclick = () => sendFx({ bpmPct: 100 }, true);
+          const klBtn = containerEl.querySelector("#tc-dj-fx-keylock");
+          if (klBtn) klBtn.onclick = () => sendFx({ keyLock: d.fx.keyLock === false }, true);
+          const d8Btn = containerEl.querySelector("#tc-dj-fx-8d");
+          if (d8Btn) d8Btn.onclick = () => sendFx({ pan8d: !d.fx.pan8d }, true);
+          const kL = containerEl.querySelector("#tc-dj-kill-l");
+          if (kL) kL.onclick = () => sendFx({ killLow: !d.fx.killLow }, true);
+          const kM = containerEl.querySelector("#tc-dj-kill-m");
+          if (kM) kM.onclick = () => sendFx({ killMid: !d.fx.killMid }, true);
+          const kH = containerEl.querySelector("#tc-dj-kill-h");
+          if (kH) kH.onclick = () => sendFx({ killHigh: !d.fx.killHigh }, true);
+          const curTrackPos = () => (this._djAudio && this._djAudio.readyState >= 1 && isFinite(this._djAudio.currentTime)) ? Math.round(this._djAudio.currentTime * 10) / 10 : Math.round(this.calcDjPos(d) * 10) / 10;
+          const la = containerEl.querySelector("#tc-dj-loop-a");
+          if (la) la.onclick = () => sendFx({ loopA: curTrackPos() }, true);
+          const lb = containerEl.querySelector("#tc-dj-loop-b");
+          if (lb) lb.onclick = () => sendFx({ loopB: curTrackPos() }, true);
+          const lclr = containerEl.querySelector("#tc-dj-loop-clr");
+          if (lclr) lclr.onclick = () => sendFx({ loopA: null, loopB: null }, true);
+          containerEl.querySelectorAll("[data-dj-cue]").forEach((cb) => {
+            const ci = parseInt(cb.dataset.djCue, 10) || 0;
+            cb.onclick = (ev) => {
+              if (ev.shiftKey) {
+                const nxt = d.fx.cues.slice(); nxt[ci] = null;
+                sendFx({ cues: nxt }, true);
+                return;
+              }
+              if (typeof d.fx.cues[ci] === "number") {
+                const target = d.fx.cues[ci];
+                if (this._djAudio && this._djAudio.readyState >= 1) {
+                  try { this._djAudio.currentTime = target; } catch {}
+                }
+                this._sendOp(chatId, "dj", { a: "ctrl", t: target, playing: true });
+                updateSeekUi();
+              } else {
+                const nxt = d.fx.cues.slice(); nxt[ci] = curTrackPos();
+                sendFx({ cues: nxt }, true);
+              }
+            };
+            cb.oncontextmenu = (ev) => {
+              ev.preventDefault();
+              const nxt = d.fx.cues.slice(); nxt[ci] = null;
+              sendFx({ cues: nxt }, true);
+            };
+          });
+          containerEl.querySelectorAll("[data-dj-preset]").forEach((pb) => {
+            pb.onclick = () => {
+              const id = pb.dataset.djPreset;
+              const base = { ...this._defaultDjFx(), loopA: d.fx.loopA, loopB: d.fx.loopB, cues: d.fx.cues };
+              if (id === "bass") sendFx({ ...base, eqLow: 10, eqMid: -1, eqHigh: 2 }, true);
+              else if (id === "nightcore") sendFx({ ...base, bpmPct: 122, keyLock: false, eqHigh: 3 }, true);
+              else if (id === "slowed") sendFx({ ...base, bpmPct: 84, keyLock: false, reverb: 62, filter: -20 }, true);
+              else if (id === "radio") sendFx({ ...base, eqLow: -12, eqMid: 6, eqHigh: -8, filter: 32 }, true);
+              else if (id === "club8d") sendFx({ ...base, eqLow: 6, eqHigh: 4, reverb: 35, pan8d: true }, true);
+              else sendFx(base, true);
+            };
+          });
+        }
         containerEl.querySelector("#tc-dj-lvol").oninput = (e) => {
           this.djLocalVol = parseInt(e.target.value, 10) || 0;
           try { localStorage.setItem("tc_dj_local_vol", String(this.djLocalVol)); } catch {}
           this._syncDjAudioElement(chatId, d);
         };
+        if (canCtrl) {
+          containerEl.querySelectorAll(".tc-dj-qrow[data-dj-row]").forEach((row) => {
+            row.onclick = (ev) => {
+              if (ev.target && ev.target.closest("[data-dj-del]")) return;
+              const idx = parseInt(row.dataset.djRow, 10) || 0;
+              this._sendOp(chatId, "dj", { a: "ctrl", index: idx, playing: true, t: 0 });
+              render();
+            };
+          });
+        }
         containerEl.querySelectorAll("[data-dj-go]").forEach((b) => {
-          b.onclick = () => { this._sendOp(chatId, "dj", { a: "ctrl", index: parseInt(b.dataset.djGo, 10) || 0, playing: true, t: 0 }); render(); };
+          b.onclick = (ev) => {
+            ev.stopPropagation();
+            this._sendOp(chatId, "dj", { a: "ctrl", index: parseInt(b.dataset.djGo, 10) || 0, playing: true, t: 0 });
+            render();
+          };
         });
         containerEl.querySelectorAll("[data-dj-del]").forEach((b) => {
-          b.onclick = () => { this._sendOp(chatId, "dj", { a: "del", tid: b.dataset.djDel }); render(); };
+          b.onclick = (ev) => {
+            ev.stopPropagation();
+            this._sendOp(chatId, "dj", { a: "del", tid: b.dataset.djDel });
+            render();
+          };
         });
         updateSeekUi();
         if (isEn()) NS.I18n.translateSubtree(containerEl);

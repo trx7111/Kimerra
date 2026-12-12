@@ -72,6 +72,7 @@ private:
     std::string invokeUiaAction(const std::string& action);
     std::string collectUiaDump();
     void inspectLiveCallState(HWND ch);
+    void clampMainWindowToWorkArea(HWND mh, bool forceClamp);
     void updateTrayIconState();
     void createOwnTrayIcon();
     void destroyOwnTrayIcon();
@@ -102,6 +103,8 @@ private:
     std::atomic<bool> appClosing_{false};
     std::atomic<bool> paused_{false};
     std::atomic<bool> dockDirty_{false};
+    std::atomic<DWORD> leaveDismissUntil_{0};
+    DWORD lastClampTick_ = 0;
     HWND cachedWebChild_ = nullptr;
     DWORD lastWebChildTick_ = 0;
     HWINEVENTHOOK winEventHook_ = nullptr;

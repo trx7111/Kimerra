@@ -915,7 +915,16 @@
     async setChatInfo(chatId, name, description, extra = {}) {
       if (!this.apiClient) throw new Error("apiClient unavailable");
       const st = this.getState();
-      const chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      let chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      if ((!chat || (extra && extra.avatar_id !== undefined)) && typeof this.apiClient.getGroupChatInfo === "function") {
+        try {
+          const fresh = await this.apiClient.getGroupChatInfo({ chatId });
+          if (fresh && fresh.chat_id) {
+            this.extraChats.set(chatId, fresh);
+            chat = fresh;
+          }
+        } catch {}
+      }
       const payload = {
         chat_id: chatId,
         version: (chat && chat.version) || 1
@@ -936,8 +945,23 @@
       const updated = await this.apiClient.setChatInfo(payload);
       if (updated && updated.chat_id) {
         this.extraChats.set(chatId, updated);
+        if (this.store && typeof this.store.dispatch === "function") {
+          try { this.store.dispatch({ type: "chats/updateChat", payload: { chat: updated } }); } catch {}
+        }
       }
       return updated;
+    }
+
+    async openNativeChatSettings(chatId) {
+      if (!chatId) return;
+      this.selectChat(chatId);
+      if (NS.UI && typeof NS.UI.setClassicMode === "function") {
+        NS.UI.setClassicMode(true);
+        setTimeout(() => {
+          const btn = document.querySelector(".yamb-Main .yamb-Header, .yamb-Main header [role='button'], .yamb-Main [data-testid*='header']");
+          if (btn && typeof btn.click === "function") btn.click();
+        }, 260);
+      }
     }
 
     _formatJoinUrl(inviteHash) {
@@ -1149,7 +1173,27 @@
     }
 
     async uploadChatAvatar(chatId, blob) {
-      if (!this.apiClient || typeof this.apiClient.uploadChatAvatar !== "function") {
+      if (!this.apiClient || !chatId) throw new Error("uploadChatAvatar unavailable");
+      const file = (typeof File === "function" && !(blob instanceof File))
+        ? new File([blob], "avatar.jpg", { type: (blob && blob.type) || "image/jpeg" })
+        : blob;
+
+      // Primary path (matches Telemost native chat settings thunk): uploadAvatar -> setChatInfo -> Redux updateChat
+      if (typeof this.apiClient.uploadAvatar === "function") {
+        try {
+          const up = await this.apiClient.uploadAvatar(file);
+          if (up && up.avatar_id) {
+            const extra = { avatar_id: up.avatar_id };
+            if (up.key) extra.key = up.key;
+            const updated = await this.setChatInfo(chatId, undefined, undefined, extra);
+            if (updated && updated.chat_id) return updated;
+          }
+        } catch (err) {
+          console.warn("[Kimerra] uploadAvatar primary flow failed, trying fallback:", err);
+        }
+      }
+
+      if (typeof this.apiClient.uploadChatAvatar !== "function") {
         throw new Error("uploadChatAvatar unavailable");
       }
       const res = await this.apiClient.uploadChatAvatar(chatId, blob);
@@ -1160,6 +1204,9 @@
           if (info && info.chat_id) {
             this.extraChats.set(chatId, info);
             refreshed = info;
+            if (this.store && typeof this.store.dispatch === "function") {
+              try { this.store.dispatch({ type: "chats/updateChat", payload: { chat: info } }); } catch {}
+            }
           }
         } catch {}
       }
@@ -1169,23 +1216,28 @@
       if (storeChat && nextAvId) {
         try { storeChat.avatar_id = nextAvId; } catch {}
         if (!refreshed) {
-          this.extraChats.set(chatId, { ...storeChat, avatar_id: nextAvId, version: (storeChat.version || 1) + 1 });
+          const nextObj = { ...storeChat, avatar_id: nextAvId, version: (storeChat.version || 1) + 1 };
+          this.extraChats.set(chatId, nextObj);
+          if (this.store && typeof this.store.dispatch === "function") {
+            try { this.store.dispatch({ type: "chats/updateChat", payload: { chat: nextObj } }); } catch {}
+          }
         }
       }
-      return res;
+      return refreshed || res;
     }
 
     async removeChatAvatar(chatId) {
       if (!this.apiClient || !chatId) return;
       let removed = false;
-      if (typeof this.apiClient.removeChatAvatar === "function") {
+      try {
+        await this.setChatInfo(chatId, undefined, undefined, { avatar_id: null });
+        removed = true;
+      } catch {}
+      if (!removed && typeof this.apiClient.removeChatAvatar === "function") {
         try { await this.apiClient.removeChatAvatar(chatId); removed = true; } catch {}
       }
       if (!removed && typeof this.apiClient.deleteChatAvatar === "function") {
         try { await this.apiClient.deleteChatAvatar(chatId); removed = true; } catch {}
-      }
-      if (!removed) {
-        try { await this.setChatInfo(chatId, undefined, undefined, { avatar_id: null }); } catch {}
       }
       const st = this.getState();
       const storeChat = st && st.chats && st.chats[chatId];
@@ -1197,12 +1249,19 @@
           const info = await this.apiClient.getGroupChatInfo({ chatId });
           if (info && info.chat_id) {
             this.extraChats.set(chatId, info);
+            if (this.store && typeof this.store.dispatch === "function") {
+              try { this.store.dispatch({ type: "chats/updateChat", payload: { chat: info } }); } catch {}
+            }
             return;
           }
         } catch {}
       }
       if (storeChat) {
-        this.extraChats.set(chatId, { ...storeChat, avatar_id: null, version: (storeChat.version || 1) + 1 });
+        const nextObj = { ...storeChat, avatar_id: null, version: (storeChat.version || 1) + 1 };
+        this.extraChats.set(chatId, nextObj);
+        if (this.store && typeof this.store.dispatch === "function") {
+          try { this.store.dispatch({ type: "chats/updateChat", payload: { chat: nextObj } }); } catch {}
+        }
       }
     }
 

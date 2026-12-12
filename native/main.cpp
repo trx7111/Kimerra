@@ -257,14 +257,17 @@ std::wstring buildChildEnvironment(int cdpPort, bool gpuAccel, const std::wstrin
         vars.push_back(L"TMP=" + tempOverride);
     }
 
-    // Bind CDP strictly to loopback and disable SSDP/mDNS UPnP sockets so Windows Firewall stays silent
+    // Bind CDP strictly to loopback and disable SSDP/mDNS UPnP sockets so Windows Firewall stays silent;
+    // also prevent Chromium window occlusion / background throttling when Kimerra is minimized or occluded
     std::wstring flags =
         L"--remote-debugging-address=127.0.0.1 "
         L"--autoplay-policy=no-user-gesture-required "
-        L"--disable-features=MediaRouter,DialMediaRouteProvider,GlobalMediaControls,WebRtcHideLocalIpsWithMdns "
+        L"--disable-features=MediaRouter,DialMediaRouteProvider,GlobalMediaControls,WebRtcHideLocalIpsWithMdns,CalculateNativeWinOcclusion "
+        L"--disable-renderer-backgrounding --disable-background-timer-throttling "
+        L"--disable-backgrounding-occluded-windows --disable-ipc-flooding-protection "
         L"--disable-component-update --no-pings";
     if (gpuAccel) {
-        flags += L" --enable-gpu-rasterization --ignore-gpu-blocklist --disable-renderer-backgrounding --disable-background-timer-throttling";
+        flags += L" --enable-gpu-rasterization --ignore-gpu-blocklist";
     } else {
         flags += L" --disable-gpu --disable-gpu-compositing --disable-gpu-rasterization";
     }
@@ -478,6 +481,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     tc::HotkeyManager hotkeys;
     tc::GameDetector gameDetector;
     tc::RemoteInputInjector remoteInput;
+    hdStream.setRemoteInput(&remoteInput);
     hdStream.setEvalCallback([&](const std::string& js) { cdp.evalJs(js); });
     hotkeys.start(
         [&](const std::string& action, bool isDown) {

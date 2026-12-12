@@ -100,6 +100,7 @@ CallStatus CallWindowManager::getStatus() {
         camToggleOn_.store(-1);
         participantsBadge_.store(0);
     }
+    // Keep last known isScreenSharing_ when call window exists but is temporarily occluded or mh is minimized
 
     CallStatus st;
     st.mainWindowFound = (mh != nullptr && IsWindow(mh));
@@ -192,8 +193,48 @@ bool CallWindowManager::setMainFullscreen(bool enabled) {
         }
         mainFullscreen_.store(false);
         mainFsSaved_ = false;
+        clampMainWindowToWorkArea(mh, true);
         return true;
     }
+}
+
+void CallWindowManager::clampMainWindowToWorkArea(HWND mh, bool forceClamp) {
+    if (!mh || !IsWindow(mh) || IsIconic(mh) || IsZoomed(mh) || mainFullscreen_.load()) return;
+    if (!forceClamp && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) return;
+    HMONITOR mon = MonitorFromWindow(mh, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+    }
+    const RECT& wa = mi.rcWork;
+    int waW = static_cast<int>(wa.right - wa.left);
+    int waH = static_cast<int>(wa.bottom - wa.top);
+    if (waW < 320 || waH < 240) return;
+
+    RECT cur{};
+    if (!GetWindowRect(mh, &cur)) return;
+    int curW = static_cast<int>(cur.right - cur.left);
+    int curH = static_cast<int>(cur.bottom - cur.top);
+
+    bool oversized = (curW > waW) || (curH > waH);
+    bool topClipped = (cur.top < wa.top - 4) || (cur.top > wa.bottom - 60);
+    bool leftClipped = (cur.right < wa.left + 140) || (cur.left > wa.right - 140);
+    bool rightClipped = (cur.right > wa.right + 16 && curW >= waW - 24);
+    bool bottomClipped = (cur.bottom > wa.bottom + 16 && curH >= waH - 24);
+    if (!forceClamp && !oversized && !topClipped && !leftClipped && !rightClipped && !bottomClipped) {
+        return;
+    }
+
+    int targetW = (std::min)(curW, waW);
+    int targetH = (std::min)(curH, waH);
+    int x = static_cast<int>(cur.left);
+    int y = static_cast<int>(cur.top);
+    if (x + targetW > wa.right) x = wa.right - targetW;
+    if (x < wa.left) x = wa.left;
+    if (y + targetH > wa.bottom) y = wa.bottom - targetH;
+    if (y < wa.top) y = wa.top;
+    SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void CallWindowManager::restoreAndPause() {
@@ -392,17 +433,23 @@ void CallWindowManager::refreshWindows() {
                     GetWindowRect(mh, &cur);
                     int curW = cur.right - cur.left;
                     int curH = cur.bottom - cur.top;
-                    if (curW < 1200 && !IsZoomed(mh)) {
-                        RECT wa{};
-                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-                        int targetW = (std::min)(1360, static_cast<int>(wa.right - wa.left - 32));
-                        int targetH = (std::min)(860, static_cast<int>(wa.bottom - wa.top - 32));
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (!GetMonitorInfoW(MonitorFromWindow(mh, MONITOR_DEFAULTTONEAREST), &mi)) {
+                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+                    }
+                    int waW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+                    int waH = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+                    if (curW < (std::min)(1200, waW - 16) && !IsZoomed(mh)) {
+                        int targetW = (std::min)(1360, waW - 24);
+                        int targetH = (std::min)(860, waH - 24);
                         if (targetW > curW || targetH > curH) {
-                            int x = wa.left + ((wa.right - wa.left) - targetW) / 2;
-                            int y = wa.top + ((wa.bottom - wa.top) - targetH) / 2;
+                            int x = mi.rcWork.left + (waW - targetW) / 2;
+                            int y = mi.rcWork.top + (waH - targetH) / 2;
                             SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
                         }
                     }
+                    clampMainWindowToWorkArea(mh, true);
                 }
             } else if (!loginResized_) {
                 loginResized_ = true;
@@ -451,23 +498,34 @@ void CallWindowManager::refreshWindows() {
         GetWindowRect(mh, &cur);
         int curW = cur.right - cur.left;
         int curH = cur.bottom - cur.top;
-        if (curW < 1200 && !IsZoomed(mh)) {
-            RECT wa{};
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-            int targetW = (std::min)(1360, static_cast<int>(wa.right - wa.left - 32));
-            int targetH = (std::min)(860, static_cast<int>(wa.bottom - wa.top - 32));
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(MonitorFromWindow(mh, MONITOR_DEFAULTTONEAREST), &mi)) {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mi.rcWork, 0);
+        }
+        int waW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+        int waH = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+        if (curW < (std::min)(1200, waW - 16) && !IsZoomed(mh)) {
+            int targetW = (std::min)(1360, waW - 24);
+            int targetH = (std::min)(860, waH - 24);
             if (targetW > curW || targetH > curH) {
-                int x = wa.left + ((wa.right - wa.left) - targetW) / 2;
-                int y = wa.top + ((wa.bottom - wa.top) - targetH) / 2;
+                int x = mi.rcWork.left + (waW - targetW) / 2;
+                int y = mi.rcWork.top + (waH - targetH) / 2;
                 SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
+        clampMainWindowToWorkArea(mh, true);
     } else if (authReady_.load() && mh && IsWindow(mh)) {
         std::wstring curTitle = getWinTextW(mh);
         if (curTitle.find(L"Kimerra") == std::wstring::npos) {
             if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
             if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
             SetWindowTextW(mh, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        }
+        DWORD nowClamp = GetTickCount();
+        if (nowClamp - lastClampTick_ >= 1200) {
+            lastClampTick_ = nowClamp;
+            clampMainWindowToWorkArea(mh, false);
         }
     }
 
@@ -505,11 +563,11 @@ void CallWindowManager::refreshWindows() {
     // Strictly preserve: mainHwnd, callHwnd, trayHwnd, Win32 file dialogs (#32770), login windows,
     // and child dialogs owned by mh or foundCall (such as screen-share picker or file upload dialog).
     if (authReady_.load() && mh) {
+        const bool inLeaveGrace = (GetTickCount() < leaveDismissUntil_.load());
         for (HWND h : ctx.hwnds) {
             if (!h || h == mh || h == foundCall || h == foundTray || h == ownTrayHwnd_) continue;
             if (!IsWindow(h) || !IsWindowVisible(h)) continue;
             HWND owner = GetWindow(h, GW_OWNER);
-            if (owner == mh || (foundCall && owner == foundCall)) continue;
             std::wstring clsLower = toLowerW(getWinClassW(h));
             if (clsLower == L"#32770" || clsLower.find(L"qwindow") == std::wstring::npos) continue;
             if (containsAny(clsLower, {L"tray", L"ime"})) continue;
@@ -518,7 +576,8 @@ void CallWindowManager::refreshWindows() {
             if (containsAny(titleLower, {
                     L"\u0432\u0445\u043e\u0434", L"\u0432\u043e\u0439\u0442\u0438", L"\u0430\u0432\u0442\u043e\u0440\u0438\u0437",
                     L"\u044f\u043d\u0434\u0435\u043a\u0441 id", L"yandex id", L"passport", L"login", L"sign in",
-                    L"\u044d\u043a\u0440\u0430\u043d", L"screen", L"share", L"\u043f\u043e\u043a\u0430\u0437"
+                    L"\u044d\u043a\u0440\u0430\u043d", L"screen", L"share", L"\u043f\u043e\u043a\u0430\u0437",
+                    L"\u043d\u0430\u0441\u0442\u0440\u043e\u0439", L"settings"
                 })) {
                 continue;
             }
@@ -527,14 +586,21 @@ void CallWindowManager::refreshWindows() {
             int rw = rc.right - rc.left;
             int rh = rc.bottom - rc.top;
             bool isStrayPromo = containsAny(titleLower, {
-                L"\u043e\u0446\u0435\u043d",       // оцен (Оцените звонок)
+                L"\u043e\u0446\u0435\u043d",       // оцен (Оцените качество / звонок)
                 L"\u043a\u0430\u0447\u0435\u0441\u0442\u0432", // качеств
+                L"rate", L"feedback",
                 L"\u043e\u0431\u043d\u043e\u0432\u043b", // обновл
                 L"update",
                 L"\u0447\u0442\u043e \u043d\u043e\u0432", // что нов
                 L"whats new"
             });
-            bool isMiniFloatingCallPip = (owner == nullptr && rw > 80 && rw < 340 && rh > 60 && rh < 260 &&
+            // Owned dialogs are preserved normally UNLESS explicitly a rating/promo popup or during leave grace
+            if ((owner == mh || (foundCall && owner == foundCall)) && !isStrayPromo) {
+                if (!(inLeaveGrace && rw > 120 && rw < 560 && rh > 80 && rh < 420 && containsAny(titleLower, {L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost", L"\u0432\u044b\u0439\u0442\u0438", L"\u0432\u0441\u0442\u0440\u0435\u0447"}))) {
+                    continue;
+                }
+            }
+            bool isMiniFloatingCallPip = (!isScreenSharing_.load() && owner == nullptr && rw > 80 && rw < 340 && rh > 60 && rh < 260 &&
                 containsAny(titleLower, {L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost", L"\u0437\u0432\u043e\u043d\u043e\u043a"}));
             if (isStrayPromo || isMiniFloatingCallPip) {
                 ShowWindow(h, SW_HIDE);
@@ -673,6 +739,7 @@ void CallWindowManager::restoreCallWindow() {
                          SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
         }
         if (currentlyHidden_) {
+            EnableWindow(ch, TRUE);
             ShowWindow(ch, SW_SHOWNA);
             currentlyHidden_ = false;
         }
@@ -710,8 +777,19 @@ void CallWindowManager::syncDockGeometry() {
     }
 
     if (cfg.occluded) {
-        if (!hasVisibleOwnedChildDialog(ch) && !currentlyHidden_ && ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) != 0)) {
-            ShowWindow(ch, SW_HIDE);
+        if (!hasVisibleOwnedChildDialog(ch) && !currentlyHidden_) {
+            // Visually hide via empty 0x0 region + disable input rather than SW_HIDE so Qt
+            // never receives QHideEvent and standard Telemost screen-sharing stays alive!
+            HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
+            if (emptyRgn && SetWindowRgn(ch, emptyRgn, TRUE) != 0) {
+                rgnApplied_ = true;
+                lastRgnX_ = 0;
+                lastRgnW_ = 0;
+                lastRgnH_ = 0;
+            } else if (emptyRgn) {
+                DeleteObject(emptyRgn);
+            }
+            EnableWindow(ch, FALSE);
             currentlyHidden_ = true;
         }
         return;
@@ -722,7 +800,10 @@ void CallWindowManager::syncDockGeometry() {
     }
 
     if (currentlyHidden_) {
-        ShowWindow(ch, SW_SHOWNA);
+        EnableWindow(ch, TRUE);
+        if ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) == 0) {
+            ShowWindow(ch, SW_SHOWNA);
+        }
         SetWindowPos(ch, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         RedrawWindow(ch, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         currentlyHidden_ = false;
@@ -1346,6 +1427,20 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
         targetAidSuffix = L".invitebutton";
     }
 
+    if (action == "leave") {
+        leaveDismissUntil_.store(GetTickCount() + 6000);
+        // Hide call window immediately via empty region so confirm/rating popups never flash visibly
+        HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
+        if (emptyRgn && SetWindowRgn(ch, emptyRgn, TRUE) != 0) {
+            rgnApplied_ = true;
+            lastRgnX_ = 0;
+            lastRgnW_ = 0;
+            lastRgnH_ = 0;
+        } else if (emptyRgn) {
+            DeleteObject(emptyRgn);
+        }
+    }
+
     bool clicked = false;
     std::string matchedName;
     if (arr) {
@@ -1405,31 +1500,79 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
         arr->Release();
     }
 
-    // Handle optional leave confirmation popup ("Выйти" / "Покинуть", avoiding "Завершить для всех")
+    // Auto-dismiss leave confirmation ("Выйти из встречи?" -> "Выйти", NEVER "Завершить для всех" or .endcallbutton!)
+    // and any post-call quality rating dialog ("Оцените качество связи" -> "Пропустить" / "Не сейчас" / "Закрыть").
     if (clicked && action == "leave") {
-        Sleep(200);
-        auto tryClickLeaveConfirm = [&](IUIAutomationElement* searchRoot) {
-            if (!searchRoot) return;
+        auto tryDismissLeaveOrRating = [&](IUIAutomationElement* searchRoot, HWND targetHwnd) -> bool {
+            if (!searchRoot) return false;
             IUIAutomationElementArray* arr2 = nullptr;
+            bool acted = false;
             if (SUCCEEDED(searchRoot->FindAll(TreeScope_Descendants, trueCond, &arr2)) && arr2) {
                 int len2 = 0;
                 arr2->get_Length(&len2);
+                bool hasRatingText = false;
+                bool hasConfirmLeaveText = false;
                 for (int i = 0; i < len2; ++i) {
                     IUIAutomationElement* el = nullptr;
                     if (FAILED(arr2->GetElement(i, &el)) || !el) continue;
+                    BSTR bn = nullptr;
+                    el->get_CurrentName(&bn);
+                    if (bn) {
+                        std::wstring lw = toLowerW(std::wstring(bn, SysStringLen(bn)));
+                        SysFreeString(bn);
+                        if (containsAny(lw, {L"\u043e\u0446\u0435\u043d\u0438\u0442\u0435", L"\u043a\u0430\u0447\u0435\u0441\u0442\u0432", L"rate"})) {
+                            hasRatingText = true;
+                        }
+                        if (containsAny(lw, {L"\u0432\u044b\u0439\u0442\u0438 \u0438\u0437 \u0432\u0441\u0442\u0440\u0435\u0447", L"\u043f\u043e\u043a\u0438\u043d\u0443\u0442\u044c \u0432\u0441\u0442\u0440\u0435\u0447", L"leave meeting", L"leave the meeting"})) {
+                            hasConfirmLeaveText = true;
+                        }
+                    }
+                    el->Release();
+                }
+
+                for (int i = 0; i < len2; ++i) {
+                    IUIAutomationElement* el = nullptr;
+                    if (FAILED(arr2->GetElement(i, &el)) || !el) continue;
+
+                    BSTR baid = nullptr;
+                    el->get_CurrentAutomationId(&baid);
+                    std::wstring aidL = baid ? toLowerW(std::wstring(baid, SysStringLen(baid))) : L"";
+                    if (baid) SysFreeString(baid);
+
+                    // Strictly skip control-bar buttons so we NEVER re-click .endcallbutton itself!
+                    if (endsWithW(aidL, L".endcallbutton") || endsWithW(aidL, L".microphonebutton") ||
+                        endsWithW(aidL, L".camerabutton") || endsWithW(aidL, L".screencastbutton") ||
+                        endsWithW(aidL, L".menubutton") || endsWithW(aidL, L".participantsbutton") ||
+                        endsWithW(aidL, L".invitebutton")) {
+                        el->Release();
+                        continue;
+                    }
+
                     CONTROLTYPEID ctype = 0;
                     el->get_CurrentControlType(&ctype);
-                    if (ctype == UIA_ButtonControlTypeId) {
+                    if (ctype == UIA_ButtonControlTypeId || ctype == UIA_CustomControlTypeId ||
+                        ctype == UIA_TextControlTypeId || ctype == UIA_HyperlinkControlTypeId) {
                         BSTR bname = nullptr;
                         el->get_CurrentName(&bname);
                         if (bname) {
                             std::wstring lower = toLowerW(std::wstring(bname, SysStringLen(bname)));
                             SysFreeString(bname);
-                            if (containsAny(lower, {L"\u0432\u044b\u0439\u0442\u0438", L"\u043f\u043e\u043a\u0438\u043d\u0443\u0442\u044c", L"leave"}) &&
-                                !containsAny(lower, {L"\u0434\u043b\u044f \u0432\u0441\u0435\u0445", L"for all"})) {
-                                clickUiaElement(el);
+                            if (containsAny(lower, {L"\u0434\u043b\u044f \u0432\u0441\u0435\u0445", L"for all", L"\u043e\u0442\u043c\u0435\u043d", L"cancel"})) {
                                 el->Release();
-                                break;
+                                continue;
+                            }
+                            bool wantLeaveClick = containsAny(lower, {L"\u0432\u044b\u0439\u0442\u0438", L"\u043f\u043e\u043a\u0438\u043d\u0443\u0442\u044c", L"leave"}) ||
+                                                  (hasConfirmLeaveText && lower == L"\u0434\u0430");
+                            bool wantRatingDismiss = hasRatingText && containsAny(lower, {
+                                L"\u043f\u0440\u043e\u043f\u0443\u0441\u0442", L"\u043d\u0435 \u0441\u0435\u0439\u0447\u0430\u0441", L"\u0437\u0430\u043a\u0440\u044b\u0442\u044c",
+                                L"skip", L"not now", L"close", L"dismiss"
+                            });
+                            if (wantLeaveClick || wantRatingDismiss) {
+                                if (clickUiaElement(el)) {
+                                    acted = true;
+                                    el->Release();
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1437,24 +1580,51 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
                 }
                 arr2->Release();
             }
-        };
-        if (IsWindow(ch)) {
-            tryClickLeaveConfirm(root);
-        }
-        HWND mh = mainHwnd_.load();
-        EnumCtx pctx{targetPid_, {}};
-        EnumWindows(enumAllPidWindowsProc, reinterpret_cast<LPARAM>(&pctx));
-        for (HWND h : pctx.hwnds) {
-            if (h == ch || h == mh || !IsWindowVisible(h)) continue;
-            IUIAutomationElement* pRoot = nullptr;
-            if (SUCCEEDED(uia->ElementFromHandle(h, &pRoot)) && pRoot) {
-                tryClickLeaveConfirm(pRoot);
-                pRoot->Release();
+            if (!acted && targetHwnd && targetHwnd != ch) {
+                std::wstring tLow = toLowerW(getWinTextW(targetHwnd));
+                if (containsAny(tLow, {L"\u043e\u0446\u0435\u043d", L"\u043a\u0430\u0447\u0435\u0441\u0442\u0432", L"rate"})) {
+                    ShowWindow(targetHwnd, SW_HIDE);
+                    PostMessageW(targetHwnd, WM_CLOSE, 0, 0);
+                    acted = true;
+                }
             }
-        }
-        Sleep(250);
-        if (IsWindow(ch) && IsWindowVisible(ch)) {
-            PostMessageW(ch, WM_CLOSE, 0, 0);
+            return acted;
+        };
+
+        HWND mh = mainHwnd_.load();
+        bool postedClose = false;
+        for (int attempt = 0; attempt < 14; ++attempt) {
+            Sleep(85);
+            bool callGone = (!IsWindow(ch) || !IsWindowVisible(ch));
+            if (IsWindow(ch)) {
+                IUIAutomationElement* chRoot = nullptr;
+                if (SUCCEEDED(uia->ElementFromHandle(ch, &chRoot)) && chRoot) {
+                    tryDismissLeaveOrRating(chRoot, ch);
+                    chRoot->Release();
+                }
+            }
+            EnumCtx pctx{targetPid_, {}};
+            EnumWindows(enumAllPidWindowsProc, reinterpret_cast<LPARAM>(&pctx));
+            for (HWND h : pctx.hwnds) {
+                if (h == ch || h == mh || !IsWindowVisible(h)) continue;
+                std::wstring clsL = toLowerW(getWinClassW(h));
+                if (clsL.find(L"qwindow") == std::wstring::npos) continue;
+                IUIAutomationElement* pRoot = nullptr;
+                if (SUCCEEDED(uia->ElementFromHandle(h, &pRoot)) && pRoot) {
+                    tryDismissLeaveOrRating(pRoot, h);
+                    pRoot->Release();
+                }
+            }
+            if (!IsWindow(ch) || !IsWindowVisible(ch)) {
+                if (callGone) break;
+                callGone = true;
+                // Wait briefly after call closes so any trailing rating dialog gets swept once
+                continue;
+            }
+            if (attempt == 5 && !postedClose && IsWindow(ch) && IsWindowVisible(ch)) {
+                postedClose = true;
+                PostMessageW(ch, WM_CLOSE, 0, 0);
+            }
         }
     }
 

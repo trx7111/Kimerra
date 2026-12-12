@@ -199,6 +199,8 @@ function registerWorkletProcessor(Module, audioNodeKey) {
 				this.port.postMessage(['ready', methodArgCounts]);
 				pendingMessages.forEach(this.port.onmessage);
 				pendingMessages = null;
+			}).catch(err => {
+				try { this.port.postMessage(['error', String(err && err.message ? err.message : err)]); } catch {}
 			});
 		}
 		
@@ -206,6 +208,7 @@ function registerWorkletProcessor(Module, audioNodeKey) {
 			preset: 'default'
 		};
 		configure() {
+			if (!this.wasmModule) return;
 			if (this.config.blockMs) {
 				let blockSamples = Math.round(this.config.blockMs/1000*sampleRate);
 				let intervalSamples = Math.round((this.config.intervalMs || this.config.blockMs*0.25)/1000*sampleRate);
@@ -262,7 +265,7 @@ function registerWorkletProcessor(Module, audioNodeKey) {
 			// Check the input/output channel counts
 			if (outputList[0].length != this.channels) {
 				this.channels = outputList[0]?.length || 0;
-				configure();
+				this.configure();
 			}
 			let outputBlockSize = outputList[0][0].length;
 
@@ -399,8 +402,13 @@ SignalsmithStretch = ((Module, audioNodeKey) => {
 				}
 				audioContext[promiseKey] = audioContext.audioWorklet.addModule(moduleUrl);
 			}
-			await audioContext[promiseKey];
-			audioNode = new AudioWorkletNode(audioContext, audioNodeKey, options);
+			try {
+				await audioContext[promiseKey];
+				audioNode = new AudioWorkletNode(audioContext, audioNodeKey, options);
+			} catch (addErr) {
+				delete audioContext[promiseKey];
+				throw addErr;
+			}
 		}
 
 		// messages with Promise responses
@@ -428,8 +436,27 @@ SignalsmithStretch = ((Module, audioNodeKey) => {
 			}
 		};
 		
-		return new Promise(resolve => {
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			const timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				delete requestMap['ready'];
+				delete requestMap['error'];
+				reject(new Error('SignalsmithStretch worklet ready timeout'));
+			}, 2000);
+			requestMap['error'] = errMsg => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				delete requestMap['ready'];
+				reject(new Error(errMsg || 'SignalsmithStretch worklet error'));
+			};
 			requestMap['ready'] = remoteMethodKeys => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				delete requestMap['error'];
 				Object.keys(remoteMethodKeys).forEach(key => {
 					let argCount = remoteMethodKeys[key];
 					audioNode[key] = (...args) => {

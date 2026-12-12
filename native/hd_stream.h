@@ -10,6 +10,8 @@
 
 namespace tc {
 
+class RemoteInputInjector;
+
 struct HdCaptureConfig {
     std::string sourceId; // "mon:0" or "win:123456"
     int width = 1920;
@@ -28,6 +30,7 @@ public:
     void start(HICON appIcon);
     void stop();
     void setEvalCallback(std::function<void(const std::string&)> fn);
+    void setRemoteInput(RemoteInputInjector* ri);
 
     std::string listSourcesJson(DWORD excludePid);
     std::string startCapture(const HdCaptureConfig& cfg, int cdpPort, const std::string& wsUrl);
@@ -73,6 +76,7 @@ private:
 
     std::mutex evalCbMtx_;
     std::function<void(const std::string&)> evalCallback_;
+    RemoteInputInjector* remoteInput_ = nullptr;
 };
 
 std::string fetchUrlAsImageDataUrlJson(const std::string& url);

@@ -22,6 +22,13 @@
 
 namespace tc {
 
+struct SniffedChoice {
+    std::string label;
+    std::string url;
+    std::string group;
+    bool active = false;
+};
+
 struct SniffedMedia {
     bool ok = false;
     std::string mediaUrl;
@@ -33,6 +40,8 @@ struct SniffedMedia {
     std::string title;
     std::string pageHtml;
     std::vector<std::string> candidateUrls;
+    std::vector<SniffedChoice> players;
+    std::vector<SniffedChoice> episodes;
 };
 
 namespace sniffer_detail {
@@ -224,7 +233,7 @@ inline bool wsRecvText(HINTERNET hWs, std::string& outMsg) {
 // Universal 0-byte-footprint Headless Chromium CDP Network Media Sniffer.
 // Launches system Edge/Chrome in headless mode for up to maxWaitMs, attaches to page + nested iframes,
 // triggers player click if needed, captures live HLS/MP4/MP3 URLs + Cookies + Referer, then kills process & wipes temp dir.
-inline SniffedMedia sniffMediaViaHeadlessCdp(const std::string& targetUrl, bool audioOnlyMode = false, int maxWaitMs = 9500) {
+inline SniffedMedia sniffMediaViaHeadlessCdp(const std::string& targetUrl, bool audioOnlyMode = false, int maxWaitMs = 12000) {
     SniffedMedia out;
     if (targetUrl.empty()) return out;
 
@@ -341,36 +350,84 @@ inline SniffedMedia sniffMediaViaHeadlessCdp(const std::string& targetUrl, bool 
                         std::vector<std::string> childSessions;
                         int cookiesReqId = -1;
                         int titleReqId = -1;
+                        int domReqId = -1;
                         bool cookiesDone = false;
+
+                        auto parseDomLines = [&](const std::string& rawLines) {
+                            size_t ls = 0;
+                            while (ls < rawLines.size()) {
+                                size_t le = rawLines.find('\n', ls);
+                                std::string ln = rawLines.substr(ls, le == std::string::npos ? std::string::npos : (le - ls));
+                                ls = (le == std::string::npos) ? rawLines.size() : (le + 1);
+                                if (ln.empty()) continue;
+                                auto splitTabs = [](const std::string& s) {
+                                    std::vector<std::string> parts;
+                                    size_t a = 0;
+                                    while (true) {
+                                        size_t t = s.find('\t', a);
+                                        if (t == std::string::npos) { parts.push_back(s.substr(a)); break; }
+                                        parts.push_back(s.substr(a, t - a));
+                                        a = t + 1;
+                                    }
+                                    return parts;
+                                };
+                                auto cols = splitTabs(ln);
+                                if (cols.size() >= 3 && cols[0] == "P" && out.players.size() < 24) {
+                                    SniffedChoice c;
+                                    c.label = cols[1];
+                                    c.url = cols[2];
+                                    c.active = (cols.size() >= 4 && cols[3] == "1");
+                                    if (!c.url.empty() && std::none_of(out.players.begin(), out.players.end(), [&](const SniffedChoice& x) { return x.url == c.url; })) {
+                                        out.players.push_back(std::move(c));
+                                    }
+                                } else if (cols.size() >= 3 && cols[0] == "E" && out.episodes.size() < 200) {
+                                    SniffedChoice c;
+                                    c.label = cols[1];
+                                    c.url = cols[2];
+                                    if (cols.size() >= 4) c.group = cols[3];
+                                    c.active = (cols.size() >= 5 && cols[4] == "1");
+                                    if (!c.url.empty() && std::none_of(out.episodes.begin(), out.episodes.end(), [&](const SniffedChoice& x) { return x.url == c.url; })) {
+                                        out.episodes.push_back(std::move(c));
+                                    }
+                                } else if (cols.size() >= 2 && cols[0] == "V" && bestScore == 0) {
+                                    std::string dmKind;
+                                    int sc = sniffer_detail::scoreMediaCandidate(cols[1], "", audioOnlyMode, dmKind);
+                                    if (sc > bestScore) {
+                                        bestScore = sc;
+                                        bestUrl = cols[1];
+                                        bestKind = dmKind;
+                                    }
+                                }
+                            }
+                        };
+
+                        const std::string domInspectExpr = R"JS({"expression":"(() => { try { const lines = []; const clean = s => String(s || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80); const bad = u => !u || /^javascript:|^data:|^blob:|^#/i.test(u) || /(doubleclick|googlesyndication|googletagmanager|mc\\.yandex|an\\.yandex|adfox)/i.test(u); const abs = u => { try { return new URL(u, location.href).href; } catch { return ''; } }; const seenP = new Set(); const pushP = (lbl, raw, act) => { const u = abs(raw); if (bad(u) || seenP.has(u)) return; seenP.add(u); lines.push('P\\t' + (clean(lbl) || u.replace(/^https?:\\/\\//,'').split('/')[0]) + '\\t' + u + '\\t' + (act ? '1' : '0')); }; document.querySelectorAll('iframe[src],iframe[data-src]').forEach((f, idx) => { const u = f.getAttribute('src') || f.getAttribute('data-src'); pushP(f.title || ('Плеер #' + (idx+1)), u, idx === 0); }); document.querySelectorAll('[data-player],[data-iframe],[data-embed],[data-src],[data-translator],[data-voice]').forEach((el) => { const u = el.getAttribute('data-player') || el.getAttribute('data-iframe') || el.getAttribute('data-embed') || el.getAttribute('data-src') || ''; if (u && /https?:|^\\/\\//i.test(u)) { const act = /active|selected|current/i.test(el.className || '') || el.getAttribute('aria-selected') === 'true'; pushP(el.textContent || el.title, u, act); } }); const seenE = new Set(); const pushE = (lbl, raw, grp, act) => { const u = abs(raw); if (bad(u) || seenE.has(u)) return; seenE.add(u); lines.push('E\\t' + (clean(lbl) || 'Серия') + '\\t' + u + '\\t' + clean(grp) + '\\t' + (act ? '1' : '0')); }; document.querySelectorAll('select').forEach((sel) => { const ctx = ((sel.name||'') + ' ' + (sel.id||'') + ' ' + (sel.className||'')).toLowerCase(); if (/(episode|ser|season|сез|сер)/i.test(ctx) || sel.options.length >= 2) { Array.from(sel.options).slice(0, 120).forEach((o) => { const v = o.getAttribute('data-url') || o.getAttribute('data-src') || o.value; if (v && (/^https?:|^\\/|^\\?/i.test(v))) pushE(o.textContent, v, sel.getAttribute('aria-label') || '', o.selected); }); } }); document.querySelectorAll('[data-episode] a, [data-series] a, a[href*=\"seriy\"], a[href*=\"episode\"], button[data-url], [data-episode][data-url], [data-series][data-url]').forEach((el) => { const u = el.getAttribute('data-url') || el.getAttribute('href') || ''; const act = /active|selected|current/i.test(el.className || ''); pushE(el.textContent, u, el.getAttribute('data-season') || '', act); }); document.querySelectorAll('video, video source, audio, audio source').forEach((m) => { const s = m.currentSrc || m.getAttribute('src') || ''; if (s && /^https?:/i.test(s)) lines.push('V\\t' + s); }); return lines.slice(0, 220).join('\\n'); } catch { return ''; } })()","returnByValue":true})JS";
 
                         std::string msg;
                         while (true) {
                             ULONGLONG elapsed = GetTickCount64() - t0;
                             if (!cookiesDone && bestScore >= 90 && bestFoundAt > 0 && (GetTickCount64() - bestFoundAt) >= 1200) {
+                                domReqId = sendCmd("Runtime.evaluate", domInspectExpr);
                                 cookiesReqId = sendCmd("Network.getAllCookies", "{}");
                                 titleReqId = sendCmd("Runtime.evaluate", R"({"expression":"document.title || ''","returnByValue":true})");
                                 cookiesDone = true;
                             } else if (!cookiesDone && static_cast<int>(elapsed) >= maxWaitMs) {
-                                if (bestScore > 0) {
-                                    cookiesReqId = sendCmd("Network.getAllCookies", "{}");
-                                    titleReqId = sendCmd("Runtime.evaluate", R"({"expression":"document.title || ''","returnByValue":true})");
-                                    cookiesDone = true;
-                                } else {
-                                    break;
-                                }
+                                domReqId = sendCmd("Runtime.evaluate", domInspectExpr);
+                                cookiesReqId = sendCmd("Network.getAllCookies", "{}");
+                                titleReqId = sendCmd("Runtime.evaluate", R"({"expression":"document.title || ''","returnByValue":true})");
+                                cookiesDone = true;
                             }
-                            if (cookiesDone && static_cast<int>(elapsed) >= maxWaitMs + 1500) break;
+                            if (cookiesDone && static_cast<int>(elapsed) >= maxWaitMs + 1800) break;
 
                             // Trigger player clicks in main frame + child iframes to start lazy-loaded streams
-                            if (!clickedOnce && elapsed >= 2200) {
+                            if (!clickedOnce && elapsed >= 1800) {
                                 clickedOnce = true;
                                 const std::string clickExpr = R"JS({"expression":"(() => { try { document.querySelectorAll('video,audio').forEach(v => { try { v.muted=true; v.play().catch(()=>{}); } catch{} }); const sels = ['.vjs-big-play-button','.ytp-large-play-button','.play-button','[class*=\"play\"]','[aria-label*=\"Play\" i]','[aria-label*=\"Воспроизвести\" i]','button[title*=\"Play\" i]']; for (const s of sels) { const el = document.querySelector(s); if (el && el.offsetWidth > 16) { el.click(); break; } } } catch {} })()"})JS";
                                 sendCmd("Runtime.evaluate", clickExpr);
                                 for (const auto& sid : childSessions) sendCmd("Runtime.evaluate", clickExpr, sid);
-                                // Also synthesize center mouse click on the main viewport
                                 sendCmd("Input.dispatchMouseEvent", R"({"type":"mousePressed","x":640,"y":360,"button":"left","clickCount":1})");
                                 sendCmd("Input.dispatchMouseEvent", R"({"type":"mouseReleased","x":640,"y":360,"button":"left","clickCount":1})");
-                            } else if (!clickedTwice && elapsed >= 4800 && bestScore < 90) {
+                            } else if (!clickedTwice && elapsed >= 4200 && bestScore < 90) {
                                 clickedTwice = true;
                                 const std::string clickExpr2 = R"JS({"expression":"(() => { try { document.querySelectorAll('video,audio').forEach(v => { try { v.muted=true; v.play().catch(()=>{}); } catch{} }); const fr = document.querySelector('iframe[src]'); if (fr) { const r = fr.getBoundingClientRect(); if (r.width > 200 && r.height > 120) return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}); } } catch {} return ''; })()"})JS";
                                 sendCmd("Runtime.evaluate", clickExpr2);
@@ -384,10 +441,13 @@ inline SniffedMedia sniffMediaViaHeadlessCdp(const std::string& targetUrl, bool 
                                 continue;
                             }
 
-                            // Check command responses (cookies + title)
+                            // Check command responses (dom + cookies + title)
                             if (cookiesDone) {
                                 int respId = extractJsonInt(msg, "id", -1);
-                                if (respId == titleReqId) {
+                                if (respId == domReqId) {
+                                    std::string dv = extractJsonString(msg, "value");
+                                    if (!dv.empty()) parseDomLines(dv);
+                                } else if (respId == titleReqId) {
                                     std::string t = extractJsonString(msg, "value");
                                     if (!t.empty()) out.title = t;
                                 } else if (respId == cookiesReqId) {

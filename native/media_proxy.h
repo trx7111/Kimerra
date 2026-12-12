@@ -63,6 +63,14 @@ struct MediaQuality {
     bool muxed = true;
 };
 
+struct MediaChoice {
+    std::string id;
+    std::string label;
+    std::string url;
+    std::string group;
+    bool active = false;
+};
+
 struct ResolvedMedia {
     bool ok = false;
     std::string kind = "iframe"; // video | audio | hls | youtube | iframe
@@ -80,6 +88,8 @@ struct ResolvedMedia {
     std::string id;
     std::string error;
     std::vector<MediaQuality> qualities;
+    std::vector<MediaChoice> players;
+    std::vector<MediaChoice> episodes;
 };
 
 class MediaProxyServer {
@@ -204,6 +214,47 @@ public:
             }
         }
         return trimAscii(s);
+    }
+
+    static bool isValidUtf8Str(const std::string& s) {
+        size_t i = 0;
+        const size_t n = s.size();
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c < 0x80) { ++i; continue; }
+            size_t need = 0;
+            if ((c & 0xE0) == 0xC0 && c >= 0xC2) need = 1;
+            else if ((c & 0xF0) == 0xE0) need = 2;
+            else if ((c & 0xF8) == 0xF0 && c <= 0xF4) need = 3;
+            else return false;
+            if (i + need >= n) return false;
+            for (size_t k = 1; k <= need; ++k) {
+                if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+            }
+            i += need + 1;
+        }
+        return true;
+    }
+
+    static std::string cp1251ToUtf8(const std::string& s) {
+        if (s.empty()) return {};
+        int wlen = MultiByteToWideChar(1251, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (wlen <= 0) return s;
+        std::wstring ws(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(1251, 0, s.data(), static_cast<int>(s.size()), ws.data(), wlen);
+        return wideToUtf8(ws);
+    }
+
+    static std::string ensureUtf8(const std::string& body, const std::string& contentType) {
+        if (body.empty()) return {};
+        std::string ctLow = toLowerAscii(contentType);
+        if (ctLow.find("1251") != std::string::npos || ctLow.find("cp1251") != std::string::npos) {
+            return cp1251ToUtf8(body);
+        }
+        if (!isValidUtf8Str(body)) {
+            return cp1251ToUtf8(body);
+        }
+        return body;
     }
 
     static std::string extractInputUrl(const std::string& rawInput) {
@@ -666,8 +717,117 @@ public:
                    ",\"audioPlayUrl\":" + jsonEscape(q.audioPlayUrl) +
                    ",\"audioDirectUrl\":" + jsonEscape(q.audioDirectUrl) + "}";
         }
-        out += "]}";
+        auto appendChoices = [&](const char* key, const std::vector<MediaChoice>& list) {
+            out += ",\"" + std::string(key) + "\":[";
+            for (size_t i = 0; i < list.size(); ++i) {
+                const auto& c = list[i];
+                if (i > 0) out += ",";
+                out += "{\"id\":" + jsonEscape(c.id) +
+                       ",\"label\":" + jsonEscape(c.label) +
+                       ",\"url\":" + jsonEscape(c.url) +
+                       ",\"group\":" + jsonEscape(c.group) +
+                       ",\"active\":" + (c.active ? "true" : "false") + "}";
+            }
+            out += "]";
+        };
+        out += "]";
+        appendChoices("players", r.players);
+        appendChoices("episodes", r.episodes);
+        out += "}";
         return out;
+    }
+
+    static void extractPlayersAndEpisodesFromHtml(const std::string& baseUrl, const std::string& html, ResolvedMedia& res) {
+        if (html.empty()) return;
+        std::string un = unescapeHtmlAndJs(html);
+        auto stripTags = [](const std::string& raw) {
+            std::string t;
+            t.reserve(raw.size());
+            bool inTag = false;
+            for (char c : raw) {
+                if (c == '<') inTag = true;
+                else if (c == '>') inTag = false;
+                else if (!inTag) t.push_back(c);
+            }
+            return trimAscii(t);
+        };
+        auto isPlayerLike = [&](const std::string& al) {
+            if (al.find("doubleclick") != std::string::npos || al.find("googlesyndication") != std::string::npos ||
+                al.find("mc.yandex") != std::string::npos || al.find("googletagmanager") != std::string::npos ||
+                al.find("adfox") != std::string::npos) return false;
+            return al.find("player") != std::string::npos || al.find("embed") != std::string::npos ||
+                   al.find("kodik") != std::string::npos || al.find("alloha") != std::string::npos ||
+                   al.find("sibnet") != std::string::npos || al.find("ashdi") != std::string::npos ||
+                   al.find("aniboom") != std::string::npos || al.find("collaps") != std::string::npos ||
+                   al.find("videocdn") != std::string::npos || al.find("youtube") != std::string::npos ||
+                   al.find("rutube") != std::string::npos || al.find("vk.com/video") != std::string::npos ||
+                   al.find("vkvideo.ru") != std::string::npos || al.find("kinescope") != std::string::npos ||
+                   al.find("vimeo") != std::string::npos || al.find("dzen.ru/embed") != std::string::npos ||
+                   al.find("ok.ru/videoembed") != std::string::npos || al.find("video_ext") != std::string::npos;
+        };
+        auto addPlayer = [&](const std::string& lbl, const std::string& rawU, bool act) {
+            if (res.players.size() >= 24) return;
+            std::string absU = resolveRelativeUrl(baseUrl, rawU);
+            if (absU.empty() || !isPlayerLike(toLowerAscii(absU))) return;
+            for (const auto& p : res.players) if (p.url == absU) return;
+            std::string cleanLbl = trimAscii(lbl);
+            if (cleanLbl.empty()) {
+                std::string org = urlOrigin(absU);
+                size_t sc = org.find("://");
+                cleanLbl = sc != std::string::npos ? org.substr(sc + 3) : ("Плеер #" + std::to_string(res.players.size() + 1));
+            }
+            MediaChoice mc;
+            mc.id = "p" + std::to_string(res.players.size() + 1);
+            mc.label = cleanLbl.substr(0, 64);
+            mc.url = absU;
+            mc.active = act || res.players.empty();
+            res.players.push_back(std::move(mc));
+        };
+        auto addEpisode = [&](const std::string& lbl, const std::string& rawU, const std::string& grp, bool act) {
+            if (res.episodes.size() >= 200) return;
+            std::string absU = resolveRelativeUrl(baseUrl, rawU);
+            if (absU.empty()) return;
+            for (const auto& ep : res.episodes) if (ep.url == absU) return;
+            std::string cleanLbl = trimAscii(lbl);
+            if (cleanLbl.empty()) cleanLbl = "Серия " + std::to_string(res.episodes.size() + 1);
+            MediaChoice mc;
+            mc.id = "e" + std::to_string(res.episodes.size() + 1);
+            mc.label = cleanLbl.substr(0, 64);
+            mc.url = absU;
+            mc.group = trimAscii(grp).substr(0, 32);
+            mc.active = act;
+            res.episodes.push_back(std::move(mc));
+        };
+
+        try {
+            std::regex reFrame(R"(<iframe[^>]+(?:src|data-src)=["']([^"']+)["'][^>]*>)", std::regex::icase);
+            std::sregex_iterator it(un.begin(), un.end(), reFrame), end;
+            for (; it != end; ++it) {
+                addPlayer("", (*it)[1].str(), false);
+            }
+        } catch (...) {}
+
+        try {
+            std::regex reTab(R"(<(?:button|a|li|div|span|option)[^>]+(?:data-player|data-iframe|data-embed|data-link|data-url|data-src)=["']([^"']+)["'][^>]*>([^<]{1,80})</)", std::regex::icase);
+            std::sregex_iterator it(un.begin(), un.end(), reTab), end;
+            for (; it != end; ++it) {
+                std::string tag = (*it)[0].str();
+                std::string tl = toLowerAscii(tag);
+                std::string u = (*it)[1].str();
+                std::string lbl = stripTags((*it)[2].str());
+                bool act = (tl.find("active") != std::string::npos || tl.find("selected") != std::string::npos);
+                if (isPlayerLike(toLowerAscii(u))) addPlayer(lbl, u, act);
+                else if (tl.find("episode") != std::string::npos || tl.find("seria") != std::string::npos || tl.find("series") != std::string::npos) addEpisode(lbl, u, "", act);
+            }
+        } catch (...) {}
+
+        try {
+            std::regex reEpLink(R"(<a[^>]+href=["']([^"']*(?:seriy|episode|ep[-_/]?\d+)[^"']*)["'][^>]*>([^<]{1,64})</a>)", std::regex::icase);
+            std::sregex_iterator it(un.begin(), un.end(), reEpLink), end;
+            for (; it != end; ++it) {
+                addEpisode(stripTags((*it)[2].str()), (*it)[1].str(), "", false);
+            }
+        } catch (...) {}
     }
 
     static bool extractYouTubeStream(const std::string& videoId, const std::string& proxyBase, ResolvedMedia& res) {
@@ -923,16 +1083,36 @@ public:
     static bool extractVkStream(const std::string& embedOrPageUrl, const std::string& htmlHint, const std::string& proxyBase, ResolvedMedia& res) {
         auto tryParseVkHtml = [&](const std::string& rawBody, const std::string& refOrigin) -> bool {
             if (rawBody.empty()) return false;
-            std::string un = unescapeHtmlAndJs(rawBody);
+            std::string utf = ensureUtf8(rawBody, "");
+            std::string un = unescapeHtmlAndJs(utf);
+            if (res.title.empty() || res.title.find("VK Video") != std::string::npos || res.title.find("VK Видео") != std::string::npos || res.title == "429 Too Many Requests") {
+                std::smatch tm;
+                if (std::regex_search(un, tm, std::regex(R"RE("md_title"\s*:\s*"([^"]{2,220})")RE"))) {
+                    res.title = unescapeHtmlAndJs(tm[1].str());
+                } else if (std::regex_search(un, tm, std::regex(R"RE("title"\s*:\s*"([^"]{2,220})")RE"))) {
+                    std::string candT = unescapeHtmlAndJs(tm[1].str());
+                    if (candT.find("VK Video") == std::string::npos) res.title = candT;
+                }
+            }
+
             struct VkKey { const char* key; int height; const char* label; };
             const VkKey keys[] = {
                 {"\"url2160\"", 2160, "2160p"},
+                {"\"mp4_2160\"", 2160, "2160p"},
                 {"\"url1440\"", 1440, "1440p"},
+                {"\"mp4_1440\"", 1440, "1440p"},
                 {"\"url1080\"", 1080, "1080p"},
+                {"\"mp4_1080\"", 1080, "1080p"},
                 {"\"url720\"", 720, "720p"},
+                {"\"mp4_720\"", 720, "720p"},
                 {"\"url480\"", 480, "480p"},
+                {"\"mp4_480\"", 480, "480p"},
                 {"\"url360\"", 360, "360p"},
-                {"\"url240\"", 240, "240p"}
+                {"\"mp4_360\"", 360, "360p"},
+                {"\"url240\"", 240, "240p"},
+                {"\"mp4_240\"", 240, "240p"},
+                {"\"url144\"", 144, "144p"},
+                {"\"mp4_144\"", 144, "144p"}
             };
             res.qualities.clear();
             for (const auto& vk : keys) {
@@ -943,7 +1123,8 @@ public:
                     size_t q2 = q1 != std::string::npos ? un.find('"', q1 + 1) : std::string::npos;
                     if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
                         std::string u = un.substr(q1 + 1, q2 - q1 - 1);
-                        if (u.rfind("http", 0) == 0) {
+                        if (u.rfind("http", 0) == 0 &&
+                            std::none_of(res.qualities.begin(), res.qualities.end(), [&](const MediaQuality& q) { return q.label == vk.label; })) {
                             MediaQuality mq;
                             mq.label = vk.label;
                             mq.height = vk.height;
@@ -956,26 +1137,54 @@ public:
                     }
                 }
             }
+            std::string hlsCand;
+            {
+                std::smatch hm;
+                if (std::regex_search(un, hm, std::regex(R"(["'](?:hls|hls_fmp4|hls_ondemand|hls_live)["']\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["'])", std::regex::icase))) {
+                    hlsCand = hm[1].str();
+                }
+            }
             if (!res.qualities.empty()) {
                 res.kind = "video";
                 res.provider = "VK Video";
                 res.directUrl = res.qualities.front().directUrl;
                 res.playUrl = res.qualities.front().playUrl;
+                if (!hlsCand.empty()) {
+                    res.altEmbedUrl = makeProxyUrl(proxyBase, hlsCand, refOrigin, "web");
+                }
                 return true;
             }
-            std::smatch hm;
-            if (std::regex_search(un, hm, std::regex(R"(["'](?:hls|hls_ondemand|hls_live|hls_fmp4)["']\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["'])", std::regex::icase))) {
+            if (!hlsCand.empty()) {
                 res.kind = "hls";
                 res.provider = "VK Video";
-                res.directUrl = hm[1].str();
-                res.playUrl = makeProxyUrl(proxyBase, res.directUrl, refOrigin, "web");
+                res.directUrl = hlsCand;
+                res.playUrl = makeProxyUrl(proxyBase, hlsCand, refOrigin, "web");
                 return true;
             }
             return false;
         };
 
-        if (tryParseVkHtml(htmlHint, "https://vk.com/")) return true;
-        // Try both vkvideo.ru and vk.com video_ext endpoints
+        if (tryParseVkHtml(htmlHint, "https://vkvideo.ru/")) return true;
+
+        // Primary VK Video RPC endpoint: POST al_video.php?act=show (returns full MP4 ladder + HLS + CP1251/UTF-8 metadata!)
+        if (!res.id.empty()) {
+            size_t us = res.id.find('_');
+            if (us != std::string::npos) {
+                std::string oid = res.id.substr(0, us);
+                std::string vid = res.id.substr(us + 1);
+                std::string form = "act=show&al=1&autoplay=0&video=" + urlEncode(oid + "_" + vid);
+                for (const char* host : { "https://vkvideo.ru", "https://vk.com" }) {
+                    std::string rCt, rBody;
+                    std::string ref = std::string(host) + "/video" + oid + "_" + vid;
+                    if (postWinHttpForm(std::string(host) + "/al_video.php", form, ref,
+                                        L"X-Requested-With: XMLHttpRequest\r\n", userAgentForProfile("web"), rCt, rBody) && !rBody.empty()) {
+                        if (tryParseVkHtml(ensureUtf8(rBody, rCt), std::string(host) + "/")) return true;
+                    }
+                }
+            }
+        }
+
+        // Secondary fallback: video_ext & mobile VK endpoints
         std::vector<std::string> tryUrls = { embedOrPageUrl };
         if (!res.id.empty()) {
             size_t us = res.id.find('_');
@@ -984,14 +1193,14 @@ public:
                 std::string vid = res.id.substr(us + 1);
                 tryUrls.push_back("https://vkvideo.ru/video_ext.php?oid=" + urlEncode(oid) + "&id=" + urlEncode(vid) + "&hd=4");
                 tryUrls.push_back("https://vk.com/video_ext.php?oid=" + urlEncode(oid) + "&id=" + urlEncode(vid) + "&hd=4");
-                tryUrls.push_back("https://m.vk.com/video" + oid + "_" + vid);
+                tryUrls.push_back("https://m.vkvideo.ru/video" + oid + "_" + vid);
             }
         }
         for (const auto& u : tryUrls) {
             if (u.empty()) continue;
             std::string fU, ct, b2;
             std::string ref = (u.find("vkvideo.ru") != std::string::npos) ? "https://vkvideo.ru/" : "https://vk.com/";
-            if (fetchBoundedHttp(u, ref, "", fU, ct, b2, 2097152) && tryParseVkHtml(b2, ref)) {
+            if (fetchBoundedHttp(u, ref, "", fU, ct, b2, 2097152) && tryParseVkHtml(ensureUtf8(b2, ct), ref)) {
                 return true;
             }
         }
@@ -1304,26 +1513,31 @@ public:
         return false;
     }
 
-    static std::string searchYouTubeFirstVideoId(const std::string& query) {
-        if (query.empty()) return "";
+    static std::vector<std::string> searchYouTubeVideoIds(const std::string& query, size_t maxCount = 3) {
+        std::vector<std::string> ids;
+        if (query.empty()) return ids;
         std::string body =
             std::string("{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250115.01.00\",\"hl\":\"ru\",\"gl\":\"RU\"}},\"query\":") +
             jsonEscape(query) + "}";
         std::string resp;
         if (!postWinHttpJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", body,
                              "https://www.youtube.com/", L"", userAgentForProfile("web"), resp) || resp.empty()) {
-            return "";
+            return ids;
         }
-        try {
-            std::smatch sm;
-            if (std::regex_search(resp, sm, std::regex(R"RE("videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})")RE"))) {
-                return sm[1].str();
+        auto scan = [&](const char* marker) {
+            size_t pos = 0;
+            while ((pos = resp.find(marker, pos)) != std::string::npos && ids.size() < maxCount) {
+                std::string win = resp.substr(pos, (std::min<size_t>)(400, resp.size() - pos));
+                std::string vid = extractJsonString(win, "videoId");
+                if (vid.size() == 11 && std::none_of(ids.begin(), ids.end(), [&](const std::string& x) { return x == vid; })) {
+                    ids.push_back(vid);
+                }
+                pos += std::strlen(marker);
             }
-            if (std::regex_search(resp, sm, std::regex(R"RE("videoId"\s*:\s*"([A-Za-z0-9_-]{11})")RE"))) {
-                return sm[1].str();
-            }
-        } catch (...) {}
-        return "";
+        };
+        scan("\"videoRenderer\"");
+        if (ids.empty()) scan("\"videoId\"");
+        return ids;
     }
 
     static bool searchSoundCloudFirstAudio(const std::string& query, const std::string& proxyBase, ResolvedMedia& res) {
@@ -1436,14 +1650,35 @@ public:
             }
         }
 
-        // 2. Yandex Music (Playlists / Albums / Single Track)
+        // 2. Yandex Music (Playlists / Albums / Artists / Chart / Single Track — ALL URL patterns)
         if (low.find("music.yandex.") != std::string::npos) {
             pl.provider = "Яндекс Музыка";
+            auto extractArtists = [](const std::string& objStr) -> std::string {
+                size_t ap = 0;
+                if (!findJsonKeyPos(objStr, "artists", ap) || ap >= objStr.size() || objStr[ap] != '[') return "";
+                std::string artistsOut;
+                size_t p = ap + 1;
+                while (p < objStr.size()) {
+                    while (p < objStr.size() && (objStr[p] == ' ' || objStr[p] == ',' || objStr[p] == '\n' || objStr[p] == '\r' || objStr[p] == '\t')) ++p;
+                    if (p >= objStr.size() || objStr[p] == ']') break;
+                    if (objStr[p] != '{') { ++p; continue; }
+                    std::string aObj = extractJsonObjectSlice(objStr, p);
+                    if (aObj.empty()) break;
+                    p += aObj.size();
+                    std::string nm = extractJsonString(aObj, "name");
+                    if (!nm.empty()) {
+                        if (!artistsOut.empty()) artistsOut += ", ";
+                        artistsOut += nm;
+                    }
+                }
+                return artistsOut;
+            };
             auto parseYmTracksArray = [&](const std::string& jsonStr) {
                 size_t tp = 0;
                 if (!findJsonKeyPos(jsonStr, "tracks", tp) || tp >= jsonStr.size() || jsonStr[tp] != '[') return;
+                std::vector<std::string> bareIds;
                 size_t p = tp + 1;
-                while (p < jsonStr.size() && pl.tracks.size() < 120) {
+                while (p < jsonStr.size() && (pl.tracks.size() + bareIds.size()) < 150) {
                     while (p < jsonStr.size() && (jsonStr[p] == ' ' || jsonStr[p] == ',' || jsonStr[p] == '\n' || jsonStr[p] == '\r' || jsonStr[p] == '\t')) ++p;
                     if (p >= jsonStr.size() || jsonStr[p] == ']') break;
                     if (jsonStr[p] != '{') { ++p; continue; }
@@ -1457,12 +1692,7 @@ public:
                         if (!sub.empty()) inner = std::move(sub);
                     }
                     std::string tName = extractJsonString(inner, "title");
-                    std::string artist;
-                    size_t ap = 0;
-                    if (findJsonKeyPos(inner, "artists", ap) && ap < inner.size() && inner[ap] == '[') {
-                        std::string aSlice = inner.substr(ap, (std::min<size_t>)(400, inner.size() - ap));
-                        artist = extractJsonString(aSlice, "name");
-                    }
+                    std::string artist = extractArtists(inner);
                     int durMs = extractJsonInt(inner, "durationMs", 0);
                     if (!tName.empty()) {
                         PlaylistTrack tr;
@@ -1472,26 +1702,65 @@ public:
                         tr.url = "search://" + urlEncode(tr.searchQuery);
                         tr.durationSec = durMs / 1000;
                         pl.tracks.push_back(std::move(tr));
+                    } else {
+                        std::string bareId = extractJsonString(inner, "id");
+                        if (bareId.empty()) {
+                            int idNum = extractJsonInt(inner, "id", 0);
+                            if (idNum > 0) bareId = std::to_string(idNum);
+                        }
+                        if (!bareId.empty()) bareIds.push_back(bareId);
+                    }
+                }
+                // Hydrate bare track IDs in batches via POST /tracks
+                for (size_t bi = 0; bi < bareIds.size() && pl.tracks.size() < 150; bi += 50) {
+                    std::string form = "track-ids=";
+                    for (size_t j = bi; j < (std::min)(bi + 50, bareIds.size()); ++j) {
+                        if (j > bi) form += "%2C";
+                        form += urlEncode(bareIds[j]);
+                    }
+                    std::string rCt, rBody;
+                    if (postWinHttpForm("https://api.music.yandex.net/tracks", form, "https://music.yandex.ru/",
+                                        L"", userAgentForProfile("web"), rCt, rBody) && !rBody.empty()) {
+                        size_t rp = 0;
+                        if (findJsonKeyPos(rBody, "result", rp) && rp < rBody.size() && rBody[rp] == '[') {
+                            size_t q = rp + 1;
+                            while (q < rBody.size() && pl.tracks.size() < 150) {
+                                while (q < rBody.size() && (rBody[q] == ' ' || rBody[q] == ',' || rBody[q] == '\n' || rBody[q] == '\r' || rBody[q] == '\t')) ++q;
+                                if (q >= rBody.size() || rBody[q] == ']') break;
+                                if (rBody[q] != '{') { ++q; continue; }
+                                std::string tobj = extractJsonObjectSlice(rBody, q);
+                                if (tobj.empty()) break;
+                                q += tobj.size();
+                                std::string tName = extractJsonString(tobj, "title");
+                                std::string artist = extractArtists(tobj);
+                                int durMs = extractJsonInt(tobj, "durationMs", 0);
+                                if (!tName.empty()) {
+                                    PlaylistTrack tr;
+                                    tr.title = artist.empty() ? tName : (artist + " - " + tName);
+                                    tr.artist = artist;
+                                    tr.searchQuery = tr.title;
+                                    tr.url = "search://" + urlEncode(tr.searchQuery);
+                                    tr.durationSec = durMs / 1000;
+                                    pl.tracks.push_back(std::move(tr));
+                                }
+                            }
+                        }
                     }
                 }
             };
 
             std::string fU, ct, body;
-            if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+/users/([^/]+)/playlists/(\d+))", std::regex::icase))) {
-                std::string api = "https://api.music.yandex.net/users/" + urlEncode(m[1].str()) + "/playlists/" + urlEncode(m[2].str());
-                if (fetchBoundedHttp(api, "https://music.yandex.ru/", "", fU, ct, body, 3145728) && !body.empty()) {
+            if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+(?:/iframe)?/users/([^/?#]+)/playlists/(\d+))", std::regex::icase))) {
+                std::string api = "https://api.music.yandex.net/users/" + urlEncode(m[1].str()) + "/playlists/" + urlEncode(m[2].str()) + "?rich-tracks=true";
+                if (fetchBoundedHttp(api, "https://music.yandex.ru/", "", fU, ct, body, 4194304) && !body.empty()) {
                     pl.title = extractJsonString(body, "title");
                     parseYmTracksArray(body);
                 }
-            } else if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+/(?:album/\d+/)?track/(\d+))", std::regex::icase))) {
+            } else if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+/(?:iframe/)?(?:album/\d+/)?track/(\d+))", std::regex::icase))) {
                 std::string api = "https://api.music.yandex.net/tracks/" + urlEncode(m[1].str());
                 if (fetchBoundedHttp(api, "https://music.yandex.ru/", "", fU, ct, body, 1048576) && !body.empty()) {
                     std::string tName = extractJsonString(body, "title");
-                    std::string artist;
-                    size_t ap = 0;
-                    if (findJsonKeyPos(body, "artists", ap)) {
-                        artist = extractJsonString(body.substr(ap, (std::min<size_t>)(400, body.size() - ap)), "name");
-                    }
+                    std::string artist = extractArtists(body);
                     if (!tName.empty()) {
                         PlaylistTrack tr;
                         tr.title = artist.empty() ? tName : (artist + " - " + tName);
@@ -1502,19 +1771,19 @@ public:
                         pl.tracks.push_back(std::move(tr));
                     }
                 }
-            } else if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+/album/(\d+))", std::regex::icase))) {
+            } else if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+(?:/iframe)?/album/(\d+))", std::regex::icase))) {
                 std::string api = "https://api.music.yandex.net/albums/" + urlEncode(m[1].str()) + "/with-tracks";
-                if (fetchBoundedHttp(api, "https://music.yandex.ru/", "", fU, ct, body, 3145728) && !body.empty()) {
+                if (fetchBoundedHttp(api, "https://music.yandex.ru/", "", fU, ct, body, 4194304) && !body.empty()) {
                     pl.title = extractJsonString(body, "title");
                     size_t vp = 0;
                     if (findJsonKeyPos(body, "volumes", vp) && vp < body.size() && body[vp] == '[') {
                         size_t p = vp + 1;
-                        while (p < body.size() && pl.tracks.size() < 120) {
+                        while (p < body.size() && pl.tracks.size() < 150) {
                             while (p < body.size() && (body[p] == ' ' || body[p] == ',' || body[p] == '\n' || body[p] == '\r' || body[p] == '\t')) ++p;
                             if (p >= body.size() || body[p] == ']') break;
                             if (body[p] == '[') {
                                 ++p;
-                                while (p < body.size() && pl.tracks.size() < 120) {
+                                while (p < body.size() && pl.tracks.size() < 150) {
                                     while (p < body.size() && (body[p] == ' ' || body[p] == ',' || body[p] == '\n' || body[p] == '\r' || body[p] == '\t')) ++p;
                                     if (p >= body.size() || body[p] == ']') { if (p < body.size()) ++p; break; }
                                     if (body[p] != '{') { ++p; continue; }
@@ -1522,9 +1791,7 @@ public:
                                     if (obj.empty()) break;
                                     p += obj.size();
                                     std::string tName = extractJsonString(obj, "title");
-                                    std::string artist;
-                                    size_t ap = 0;
-                                    if (findJsonKeyPos(obj, "artists", ap)) artist = extractJsonString(obj.substr(ap, (std::min<size_t>)(400, obj.size() - ap)), "name");
+                                    std::string artist = extractArtists(obj);
                                     if (!tName.empty()) {
                                         PlaylistTrack tr;
                                         tr.title = artist.empty() ? tName : (artist + " - " + tName);
@@ -1541,16 +1808,26 @@ public:
                         }
                     }
                 }
-            } else if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+/playlists/([A-Za-z0-9._-]+))", std::regex::icase))) {
-                std::string api = "https://api.music.yandex.net/playlist/" + urlEncode(m[1].str());
+            } else if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+(?:/iframe)?/playlists/([A-Za-z0-9._-]+))", std::regex::icase))) {
+                std::string api = "https://api.music.yandex.net/playlist/" + urlEncode(m[1].str()) + "?rich-tracks=true";
+                if (fetchBoundedHttp(api, "https://music.yandex.ru/", "", fU, ct, body, 4194304) && !body.empty()) {
+                    pl.title = extractJsonString(body, "title");
+                    parseYmTracksArray(body);
+                }
+            } else if (std::regex_search(url, m, std::regex(R"(music\.yandex\.[a-z]+/artist/(\d+))", std::regex::icase))) {
+                std::string api = "https://api.music.yandex.net/artists/" + urlEncode(m[1].str()) + "/tracks?page-size=60";
                 if (fetchBoundedHttp(api, "https://music.yandex.ru/", "", fU, ct, body, 3145728) && !body.empty()) {
+                    parseYmTracksArray(body);
+                }
+            } else if (low.find("/chart") != std::string::npos) {
+                if (fetchBoundedHttp("https://api.music.yandex.net/landing3/chart", "https://music.yandex.ru/", "", fU, ct, body, 3145728) && !body.empty()) {
                     pl.title = extractJsonString(body, "title");
                     parseYmTracksArray(body);
                 }
             }
             if (!pl.tracks.empty()) {
                 pl.ok = true;
-                pl.isPlaylist = (pl.tracks.size() > 1 || low.find("/playlists/") != std::string::npos || (low.find("/album/") != std::string::npos && low.find("/track/") == std::string::npos));
+                pl.isPlaylist = (pl.tracks.size() > 1 || low.find("/playlists/") != std::string::npos || low.find("/artist/") != std::string::npos || low.find("/chart") != std::string::npos || (low.find("/album/") != std::string::npos && low.find("/track/") == std::string::npos));
                 return playlistToJson(pl);
             }
         }
@@ -1720,41 +1997,171 @@ public:
             }
         }
 
-        // 5. VK Music Playlists / Albums / Tracks (vk.com/music/playlist/... , vk.com/music/album/...)
-        if ((low.find("vk.com/music/") != std::string::npos || low.find("vk.com/audio") != std::string::npos || low.find("m.vk.com/music/") != std::string::npos)) {
-            pl.provider = "VK Музыка";
-            std::string fU, ct, html;
-            std::string fetchU = url;
-            if (fetchU.find("://vk.com/") != std::string::npos) {
-                fetchU.replace(fetchU.find("://vk.com/"), 10, "://m.vk.com/");
+        // 5. VK Music Playlists / Albums / User Audios / Single Tracks
+        // Supports:
+        //   vk.com/audios116963007?section=all&z=audio_playlist-147845620_2457
+        //   vk.com/music/playlist/-147845620_2457(_accessHash)
+        //   vk.com/music/album/-147845620_2457(_accessHash)
+        //   vk.com/audios116963007
+        //   vk.com/audio-123_456
+        if (low.find("vk.com/") != std::string::npos || low.find("m.vk.com/") != std::string::npos) {
+            std::string vkOid, vkPid, vkHash, singleAid;
+            std::smatch vm;
+            if (std::regex_search(url, vm, std::regex(R"(audio_playlist(-?\d+)_(\d+)(?:(?:%2F|/|_)([A-Za-z0-9]+))?)", std::regex::icase))) {
+                vkOid = vm[1].str(); vkPid = vm[2].str(); vkHash = vm[3].str();
+            } else if (std::regex_search(url, vm, std::regex(R"(/music/(?:playlist|album)/(-?\d+)_(\d+)(?:_([A-Za-z0-9]+))?)", std::regex::icase))) {
+                vkOid = vm[1].str(); vkPid = vm[2].str(); vkHash = vm[3].str();
+            } else if (std::regex_search(url, vm, std::regex(R"(/audio(-?\d+)_(\d+))", std::regex::icase))) {
+                vkOid = vm[1].str(); singleAid = vm[2].str();
+            } else if (std::regex_search(url, vm, std::regex(R"(/audios(-?\d+))", std::regex::icase))) {
+                vkOid = vm[1].str(); vkPid = "-1";
             }
-            fetchBoundedHttp(fetchU, "https://m.vk.com/", "", fU, ct, html, 2097152);
-            if (!html.empty()) {
-                try {
-                    std::smatch tm;
-                    if (std::regex_search(html, tm, std::regex(R"(<title[^>]*>([^<]{1,180})</title>)", std::regex::icase))) {
-                        pl.title = unescapeHtmlAndJs(tm[1].str());
+            if (!vkOid.empty()) {
+                pl.provider = "VK Музыка";
+                auto parseVkAudioArray = [&](const std::string& rawJson) -> bool {
+                    std::string utf = ensureUtf8(rawJson, "");
+                    if (pl.title.empty()) {
+                        size_t tp = 0;
+                        if (findJsonKeyPos(utf, "title", tp)) {
+                            std::string pt = unescapeHtmlAndJs(extractJsonString(utf.substr((std::max<size_t>)(tp, 8) - 8, (std::min<size_t>)(260, utf.size() - ((std::max<size_t>)(tp, 8) - 8))), "title"));
+                            if (!pt.empty()) pl.title = pt;
+                        }
                     }
-                    // Extract VK audio rows: data-audio JSON or ai_artist / ai_title spans
-                    std::regex reRow(R"(class="[^"]*ai_artist[^"]*"[^>]*>([^<]+)</[^>]+>[\s\S]{0,200}?class="[^"]*ai_title[^"]*"[^>]*>([^<]+)</)", std::regex::icase);
-                    std::sregex_iterator it(html.begin(), html.end(), reRow), end;
-                    for (; it != end && pl.tracks.size() < 100; ++it) {
-                        std::string art = unescapeHtmlAndJs((*it)[1].str());
-                        std::string ttl = unescapeHtmlAndJs((*it)[2].str());
-                        if (!ttl.empty()) {
+                    size_t lp = utf.find("\"list\":[");
+                    if (lp == std::string::npos) lp = utf.find("\"list\": [");
+                    if (lp == std::string::npos) return false;
+                    size_t p = utf.find('[', lp + 6);
+                    if (p == std::string::npos) return false;
+                    ++p;
+                    auto skipWsComma = [&](size_t& idx) {
+                        while (idx < utf.size() && (utf[idx] == ' ' || utf[idx] == ',' || utf[idx] == '\n' || utf[idx] == '\r' || utf[idx] == '\t')) ++idx;
+                    };
+                    auto readJsonStrToken = [&](size_t& idx, std::string& outS) -> bool {
+                        if (idx >= utf.size() || utf[idx] != '"') return false;
+                        ++idx;
+                        std::string raw;
+                        while (idx < utf.size()) {
+                            char c = utf[idx++];
+                            if (c == '\\' && idx < utf.size()) {
+                                char esc = utf[idx++];
+                                if (esc == '"') raw.push_back('"');
+                                else if (esc == '\\') raw.push_back('\\');
+                                else if (esc == '/') raw.push_back('/');
+                                else if (esc == 'n') raw.push_back(' ');
+                                else raw.push_back(esc);
+                            } else if (c == '"') {
+                                outS = unescapeHtmlAndJs(raw);
+                                return true;
+                            } else {
+                                raw.push_back(c);
+                            }
+                        }
+                        return false;
+                    };
+                    size_t beforeCount = pl.tracks.size();
+                    while (p < utf.size() && pl.tracks.size() < 200) {
+                        skipWsComma(p);
+                        if (p >= utf.size() || utf[p] == ']') break;
+                        if (utf[p] != '[') { ++p; continue; }
+                        ++p;
+                        int col = 0;
+                        std::string trTitle, trArtist;
+                        int trDur = 0;
+                        while (p < utf.size()) {
+                            skipWsComma(p);
+                            if (p >= utf.size() || utf[p] == ']') { if (p < utf.size()) ++p; break; }
+                            if (utf[p] == '"') {
+                                std::string val;
+                                readJsonStrToken(p, val);
+                                if (col == 3) trTitle = std::move(val);
+                                else if (col == 4) trArtist = std::move(val);
+                            } else if (utf[p] == '{' || utf[p] == '[') {
+                                char openCh = utf[p], closeCh = (openCh == '{') ? '}' : ']';
+                                int depth = 0; bool inS = false;
+                                while (p < utf.size()) {
+                                    char c = utf[p++];
+                                    if (c == '"' && (p < 2 || utf[p - 2] != '\\')) inS = !inS;
+                                    else if (!inS) {
+                                        if (c == openCh) ++depth;
+                                        else if (c == closeCh && --depth == 0) break;
+                                    }
+                                }
+                            } else {
+                                size_t numS = p;
+                                while (p < utf.size() && utf[p] != ',' && utf[p] != ']') ++p;
+                                if (col == 5) trDur = std::atoi(utf.substr(numS, p - numS).c_str());
+                            }
+                            ++col;
+                        }
+                        if (!trTitle.empty()) {
                             PlaylistTrack tr;
-                            tr.artist = art;
-                            tr.title = art.empty() ? ttl : (art + " - " + ttl);
+                            tr.artist = trArtist;
+                            tr.title = trArtist.empty() ? trTitle : (trArtist + " - " + trTitle);
                             tr.searchQuery = tr.title;
                             tr.url = "search://" + urlEncode(tr.searchQuery);
+                            tr.durationSec = trDur;
                             pl.tracks.push_back(std::move(tr));
                         }
                     }
-                } catch (...) {}
-            }
-            if (!pl.tracks.empty()) {
-                pl.ok = true;
-                pl.isPlaylist = (pl.tracks.size() > 1 || low.find("playlist") != std::string::npos || low.find("album") != std::string::npos);
+                    return pl.tracks.size() > beforeCount;
+                };
+
+                if (!singleAid.empty()) {
+                    std::string rCt, rBody;
+                    std::string form = "act=reload_audio&al=1&ids=" + urlEncode(vkOid + "_" + singleAid);
+                    if (postWinHttpForm("https://vk.com/al_audio.php", form, "https://vk.com/audio" + vkOid + "_" + singleAid,
+                                        L"X-Requested-With: XMLHttpRequest\r\n", userAgentForProfile("web"), rCt, rBody)) {
+                        // reload_audio returns "data":[[id, owner, url, title, artist, dur...]]
+                        size_t dp = rBody.find("\"data\":[");
+                        if (dp != std::string::npos) rBody.replace(dp, 8, "\"list\":[");
+                        parseVkAudioArray(ensureUtf8(rBody, rCt));
+                    }
+                } else {
+                    std::string form = "act=load_section&al=1&claim=0&is_loading_all=1&offset=0&owner_id=" + urlEncode(vkOid) +
+                                       "&playlist_id=" + urlEncode(vkPid) + "&type=playlist";
+                    if (!vkHash.empty()) form += "&access_hash=" + urlEncode(vkHash);
+                    std::string ref = "https://vk.com/music/playlist/" + vkOid + "_" + vkPid;
+                    std::string rCt, rBody;
+                    if (postWinHttpForm("https://vk.com/al_audio.php", form, ref,
+                                        L"X-Requested-With: XMLHttpRequest\r\n", userAgentForProfile("web"), rCt, rBody) && !rBody.empty()) {
+                        parseVkAudioArray(ensureUtf8(rBody, rCt));
+                    }
+                }
+                if (pl.tracks.empty()) {
+                    std::string fU, ct, html;
+                    std::string fetchU = url;
+                    if (fetchU.find("://vk.com/") != std::string::npos) fetchU.replace(fetchU.find("://vk.com/"), 10, "://m.vk.com/");
+                    fetchBoundedHttp(fetchU, "https://m.vk.com/", "", fU, ct, html, 2097152);
+                    if (!html.empty()) {
+                        html = ensureUtf8(html, ct);
+                        try {
+                            std::smatch tm;
+                            if (pl.title.empty() && std::regex_search(html, tm, std::regex(R"(<title[^>]*>([^<]{1,180})</title>)", std::regex::icase))) {
+                                pl.title = unescapeHtmlAndJs(tm[1].str());
+                            }
+                            std::regex reRow(R"(class="[^"]*ai_artist[^"]*"[^>]*>([^<]+)</[^>]+>[\s\S]{0,200}?class="[^"]*ai_title[^"]*"[^>]*>([^<]+)</)", std::regex::icase);
+                            std::sregex_iterator it(html.begin(), html.end(), reRow), end;
+                            for (; it != end && pl.tracks.size() < 120; ++it) {
+                                std::string art = unescapeHtmlAndJs((*it)[1].str());
+                                std::string ttl = unescapeHtmlAndJs((*it)[2].str());
+                                if (!ttl.empty()) {
+                                    PlaylistTrack tr;
+                                    tr.artist = art;
+                                    tr.title = art.empty() ? ttl : (art + " - " + ttl);
+                                    tr.searchQuery = tr.title;
+                                    tr.url = "search://" + urlEncode(tr.searchQuery);
+                                    pl.tracks.push_back(std::move(tr));
+                                }
+                            }
+                        } catch (...) {}
+                    }
+                }
+                if (!pl.tracks.empty()) {
+                    pl.ok = true;
+                    pl.isPlaylist = (pl.tracks.size() > 1 || singleAid.empty());
+                    return playlistToJson(pl);
+                }
+                pl.error = "vk_private_or_unavailable";
                 return playlistToJson(pl);
             }
         }
@@ -1776,16 +2183,24 @@ public:
             sr.url = trimmed;
             sr.title = q;
             sr.provider = "Smart Audio";
-            std::string ytId = searchYouTubeFirstVideoId(q);
-            if (!ytId.empty() && extractYouTubeStream(ytId, pBase, sr)) {
-                sr.ok = true;
-                if (!sr.audioPlayUrl.empty()) {
-                    sr.kind = "audio";
-                    sr.playUrl = sr.audioPlayUrl;
-                    sr.directUrl = sr.audioDirectUrl;
+            std::vector<std::string> ytIds = searchYouTubeVideoIds(q, 3);
+            for (const auto& ytId : ytIds) {
+                sr.error.clear();
+                sr.qualities.clear();
+                sr.playUrl.clear();
+                sr.directUrl.clear();
+                sr.audioPlayUrl.clear();
+                sr.audioDirectUrl.clear();
+                if (extractYouTubeStream(ytId, pBase, sr)) {
+                    sr.ok = true;
+                    if (!sr.audioPlayUrl.empty()) {
+                        sr.kind = "audio";
+                        sr.playUrl = sr.audioPlayUrl;
+                        sr.directUrl = sr.audioDirectUrl;
+                    }
+                    sr.title = q;
+                    return toJson(sr);
                 }
-                sr.title = q;
-                return toJson(sr);
             }
             if (searchSoundCloudFirstAudio(q, pBase, sr)) {
                 sr.ok = true;
@@ -1807,11 +2222,11 @@ public:
 
         // Single-track links from Spotify / Yandex Music / VK Music resolve via metadata -> smart full-track audio bridge
         std::string uLowPre = toLowerAscii(url);
-        if (audioOnlyMode && (uLowPre.find("open.spotify.com/") != std::string::npos || uLowPre.find("music.yandex.") != std::string::npos)) {
+        if (audioOnlyMode && (uLowPre.find("open.spotify.com/") != std::string::npos || uLowPre.find("music.yandex.") != std::string::npos ||
+                              uLowPre.find("vk.com/audio") != std::string::npos || uLowPre.find("vk.com/music/") != std::string::npos)) {
             std::string plJson = resolvePlaylistJson(url);
             if (plJson.find("\"ok\":true") != std::string::npos) {
                 std::string firstSearch = extractJsonString(plJson, "searchQuery");
-                std::string firstTitle = extractJsonString(plJson, "title");
                 if (!firstSearch.empty()) {
                     return resolveMediaUrlJson("search://" + urlEncode(firstSearch), depth + 1, true);
                 }
@@ -1824,10 +2239,12 @@ public:
 
         // Fetch initial headers/body (with bounded cap 1.5MB) to inspect Content-Type, redirects, and HTML tags
         fetchBoundedHttp(url, urlOrigin(url) + "/", "", finalUrl, ct, html, 1572864);
+        html = ensureUtf8(html, ct);
         std::string effUrl = finalUrl.empty() ? url : finalUrl;
         ResolvedMedia r = resolveFromHtml(effUrl, ct, html, pBase);
         r.url = url;
         r.finalUrl = effUrl;
+        extractPlayersAndEpisodesFromHtml(effUrl, html, r);
 
         // Layer 1: Fast native VLC/yt-dlp-style platform extractors
         bool resolvedDirect = (r.kind == "video" || r.kind == "hls" || r.kind == "audio") && !r.playUrl.empty();
@@ -1858,7 +2275,10 @@ public:
                 // Recursive nested iframe crawl (up to 2 hops)
                 std::string subF, subCt, subHtml;
                 fetchBoundedHttp(r.embedUrl, effUrl, "", subF, subCt, subHtml, 1572864);
+                subHtml = ensureUtf8(subHtml, subCt);
                 ResolvedMedia sub = resolveFromHtml(subF.empty() ? r.embedUrl : subF, subCt, subHtml, pBase);
+                if (sub.players.empty()) sub.players = r.players;
+                if (sub.episodes.empty()) sub.episodes = r.episodes;
                 if (sub.kind == "video" || sub.kind == "hls" || sub.kind == "audio") {
                     if (sub.title.empty()) sub.title = r.title;
                     sub.url = url;
@@ -1880,8 +2300,28 @@ public:
         // Layer 2: Universal 0-byte Headless Chromium CDP Network Media Sniffer!
         // Handles arbitrary movie/anime/music websites, obfuscated JS players, nested iframes, VK challenges, etc.
         if (!resolvedDirect && depth == 0 && r.error != "twitch_offline" && r.error != "twitch_vod_unavailable") {
-            std::string sniffTarget = (r.provider == "VK Video" && !r.embedUrl.empty()) ? r.embedUrl : effUrl;
-            SniffedMedia sn = sniffMediaViaHeadlessCdp(sniffTarget, audioOnlyMode, 9500);
+            SniffedMedia sn = sniffMediaViaHeadlessCdp(effUrl, audioOnlyMode, 12000);
+            for (const auto& sp : sn.players) {
+                if (std::none_of(r.players.begin(), r.players.end(), [&](const MediaChoice& x) { return x.url == sp.url; })) {
+                    MediaChoice mc;
+                    mc.id = "p" + std::to_string(r.players.size() + 1);
+                    mc.label = sp.label;
+                    mc.url = sp.url;
+                    mc.active = sp.active;
+                    r.players.push_back(std::move(mc));
+                }
+            }
+            for (const auto& se : sn.episodes) {
+                if (std::none_of(r.episodes.begin(), r.episodes.end(), [&](const MediaChoice& x) { return x.url == se.url; })) {
+                    MediaChoice mc;
+                    mc.id = "e" + std::to_string(r.episodes.size() + 1);
+                    mc.label = se.label;
+                    mc.url = se.url;
+                    mc.group = se.group;
+                    mc.active = se.active;
+                    r.episodes.push_back(std::move(mc));
+                }
+            }
             if (sn.ok && !sn.mediaUrl.empty()) {
                 std::string sid = registerProxySession(sn.cookie, sn.referer, sn.origin, sn.userAgent);
                 r.ok = true;
@@ -2062,6 +2502,64 @@ private:
         char buf[16384];
         DWORD avail = 0;
         while (outBody.size() < 2097152 && WinHttpQueryDataAvailable(h.hReq, &avail) && avail > 0) {
+            DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
+            DWORD rd = 0;
+            if (!WinHttpReadData(h.hReq, buf, toRead, &rd) || rd == 0) break;
+            outBody.append(buf, rd);
+        }
+        closeHttp(h);
+        return !outBody.empty();
+    }
+
+    static bool postWinHttpForm(const std::string& url, const std::string& formBody, const std::string& referer,
+                                const std::wstring& extraHeaders, const std::wstring& ua, std::string& outContentType, std::string& outBody) {
+        outBody.clear();
+        outContentType.clear();
+        std::wstring wUrl = utf8ToWide(url);
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t hostBuf[512]{};
+        wchar_t pathBuf[4096]{};
+        uc.lpszHostName = hostBuf;
+        uc.dwHostNameLength = static_cast<DWORD>(std::size(hostBuf));
+        uc.lpszUrlPath = pathBuf;
+        uc.dwUrlPathLength = static_cast<DWORD>(std::size(pathBuf));
+        if (!WinHttpCrackUrl(wUrl.c_str(), static_cast<DWORD>(wUrl.size()), 0, &uc)) return false;
+
+        HttpOpenResult h;
+        h.hSess = openWinHttpSession(ua);
+        if (!h.hSess) return false;
+        WinHttpSetTimeouts(h.hSess, 5000, 6000, 8000, 12000);
+        h.hConn = WinHttpConnect(h.hSess, hostBuf, uc.nPort, 0);
+        if (!h.hConn) { closeHttp(h); return false; }
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        h.hReq = WinHttpOpenRequest(h.hConn, L"POST", pathBuf[0] ? pathBuf : L"/", nullptr,
+                                    referer.empty() ? WINHTTP_NO_REFERER : utf8ToWide(referer).c_str(),
+                                    WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (!h.hReq) { closeHttp(h); return false; }
+
+        std::wstring hdrs = L"Content-Type: application/x-www-form-urlencoded\r\n" + extraHeaders;
+        WinHttpAddRequestHeaders(h.hReq, hdrs.c_str(), static_cast<DWORD>(hdrs.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        if (!WinHttpSendRequest(h.hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                const_cast<char*>(formBody.data()), static_cast<DWORD>(formBody.size()),
+                                static_cast<DWORD>(formBody.size()), 0) ||
+            !WinHttpReceiveResponse(h.hReq, nullptr)) {
+            closeHttp(h);
+            return false;
+        }
+        DWORD ctLen = 0;
+        WinHttpQueryHeaders(h.hReq, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &ctLen, WINHTTP_NO_HEADER_INDEX);
+        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && ctLen > 0) {
+            std::wstring wct(ctLen / sizeof(wchar_t), L'\0');
+            if (WinHttpQueryHeaders(h.hReq, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, wct.data(), &ctLen, WINHTTP_NO_HEADER_INDEX)) {
+                wct.resize(ctLen / sizeof(wchar_t));
+                while (!wct.empty() && wct.back() == L'\0') wct.pop_back();
+                outContentType = wideToUtf8(wct);
+            }
+        }
+        char buf[16384];
+        DWORD avail = 0;
+        while (outBody.size() < 3145728 && WinHttpQueryDataAvailable(h.hReq, &avail) && avail > 0) {
             DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buf)));
             DWORD rd = 0;
             if (!WinHttpReadData(h.hReq, buf, toRead, &rd) || rd == 0) break;
