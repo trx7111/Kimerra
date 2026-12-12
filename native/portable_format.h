@@ -70,10 +70,13 @@ inline bool readFooterFromFile(HANDLE hFile, uint64_t fileSize, PortableFooter& 
            outFooter.profileOffset + outFooter.profileSize <= fileSize - sizeof(PortableFooter);
 }
 
-inline bool compressWithAlgorithm(DWORD alg, const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp) {
+inline bool compressWithAlgorithm(DWORD alg, const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp, DWORD blockSize = 0) {
     outComp.clear();
     COMPRESSOR_HANDLE hComp = nullptr;
     if (!CreateCompressor(alg, nullptr, &hComp)) return false;
+    if (blockSize > 0) {
+        SetCompressorInformation(hComp, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &blockSize, sizeof(blockSize));
+    }
     SIZE_T compCap = 0;
     Compress(hComp, raw, rawLen, nullptr, 0, &compCap);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || compCap == 0) {
@@ -108,7 +111,8 @@ inline bool decompressWithAlgorithm(DWORD alg, const uint8_t* comp, size_t compL
 }
 
 inline bool compressLzmsBuffer(const uint8_t* raw, size_t rawLen, std::vector<uint8_t>& outComp) {
-    return compressWithAlgorithm(COMPRESS_ALGORITHM_LZMS, raw, rawLen, outComp);
+    // 64 MB solid LZMS block size dramatically shrinks Qt6/Chromium x64 PE binaries
+    return compressWithAlgorithm(COMPRESS_ALGORITHM_LZMS, raw, rawLen, outComp, 64u * 1024u * 1024u);
 }
 
 inline bool decompressLzmsBuffer(const uint8_t* comp, size_t compLen, size_t expectedRawLen, std::vector<uint8_t>& outRaw) {

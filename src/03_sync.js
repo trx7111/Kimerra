@@ -18,8 +18,15 @@
   const HEARTBEAT_MS = 20000;
   const LIVE_POLL_MS = 1800;
   const SPEAKING_REMOTE_TTL_MS = 5500;
+  const DEFAULT_CHANNEL_FEATURES = {
+    allowTips: true,
+    allowPokes: true,
+    allowWhisper: true,
+    allowRoles: true,
+    allowNotifications: true
+  };
 
-  NS.PROTOCOL = { STATE_PREFIX, PRES_PREFIX, CMD_PREFIX, AVATAR_PREFIX, MOD_PREFIX, TIP_PREFIX, POKE_PREFIX, RTC_PREFIX, ACT_PREFIX, GICON_PREFIX, MAX_ROOMS };
+  NS.PROTOCOL = { STATE_PREFIX, PRES_PREFIX, CMD_PREFIX, AVATAR_PREFIX, MOD_PREFIX, TIP_PREFIX, POKE_PREFIX, RTC_PREFIX, ACT_PREFIX, GICON_PREFIX, MAX_ROOMS, DEFAULT_CHANNEL_FEATURES };
 
   function safeJsonParse(str) {
     try { return JSON.parse(str); } catch { return null; }
@@ -119,8 +126,11 @@
       this.fetchedChats = new Set();
       this._latestPresenceByGuid = new Map();
       this._peerPresLive = new Map();
-      this._roomStreamPeers = new Map();
+      this._roomStreamPeers = new Set();
       this._roomStreamSeedKey = "";
+      this._roomPeersSet = new Set();
+      this._roomPeersSeedKey = "";
+      this.mutedChannelNotifs = safeJsonParse(localStorage.getItem("tc_muted_ch_notifs_v1") || "null") || {};
       this._vfxNativeMicMuted = false;
       this._consoleAddedMembers = new Set();
       this._lastMainPresMirroredAt = 0;
@@ -131,8 +141,8 @@
       this._peerPresRefByChat = new Map();
       this._consolePrunedChats = new Set();
       this._serverMutedByChat = new Map();
-      this.homeMode = false;
-      this.activeDmChatId = null;
+      this.homeMode = localStorage.getItem("tc_home_mode_v1") === "1";
+      this.activeDmChatId = localStorage.getItem("tc_last_dm_chat_v1") || null;
       this.activeChannelId = null;
       this.voiceChannelId = null;
       this.activeRoomId = null;
@@ -254,7 +264,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.2",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.3",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -562,7 +572,7 @@
               this.selfStreaming = false;
               changed = true;
               presDirty = true;
-              NS.Sounds.streamStop();
+              if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.streamStop();
               const errSuffix = hdSt.lastError ? ` (${hdSt.lastError})` : "";
               NS.UI && NS.UI.toast && NS.UI.toast("Захват экрана остановлен" + errSuffix, "error");
             }
@@ -578,7 +588,7 @@
               this.selfStreamMode = "telemost";
               changed = true;
               presDirty = true;
-              NS.Sounds.streamStart();
+              if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.streamStart();
             }
           } else {
             this._tmShareOnStreak = 0;
@@ -587,7 +597,7 @@
               this.selfStreamMode = null;
               changed = true;
               presDirty = true;
-              NS.Sounds.streamStop();
+              if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.streamStop();
             }
           }
         }
@@ -785,6 +795,7 @@
     async startWhisper(targetGuid) {
       const vCh = this.voiceChannelId || this.activeChannelId;
       if (!this.activeRoomId || !targetGuid || this.selfDeafened || this.isSelfServerMuted(vCh)) return false;
+      if (vCh && this.getChannelFeatures(vCh).allowWhisper === false) return false;
       this.activeWhisperGuid = targetGuid;
       this._lastLocalMuteAt = Date.now();
       this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 15000);
@@ -862,7 +873,7 @@
             hdStreaming: isMe ? !!(this.selfStreamMode === "hd" && this.selfHdStream) : !!(occ.hdStream && occ.hdStream.id),
             speaking: isSpeak,
             isAdmin: !!(view && view.adminGuid === occ.guid),
-            roleName: role && role.id ? role.label : "",
+            roleName: (view && (!view.features || view.features.allowRoles !== false) && role && role.id) ? role.label : "",
             roleColor: (role && role.color) || "",
             voiceFx: vfx !== "none" ? vfx : ""
           };
@@ -1194,20 +1205,29 @@
         this.emit();
         return;
       }
+      let polling = false;
       const poll = setInterval(async () => {
-        const p = await NS.Api.nativeUpdaterProgress();
-        if (p && p.ok) {
-          this.updaterState.progress = p;
-          if (p.state === "error") {
-            this.updaterState.installing = false;
-            this.updaterState.error = p.error || "Ошибка загрузки";
-            clearInterval(poll);
-          } else if (p.state === "applying") {
-            clearInterval(poll);
+        if (polling) return;
+        polling = true;
+        try {
+          const p = await NS.Api.nativeUpdaterProgress();
+          if (p && p.ok) {
+            this.updaterState.progress = p;
+            if (p.state === "error") {
+              this.updaterState.installing = false;
+              this.updaterState.error = p.error || "Ошибка загрузки";
+              clearInterval(poll);
+              this.emit();
+              if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
+            } else {
+              if (p.state === "applying") clearInterval(poll);
+              if (NS.UI && NS.UI.syncUpdateProgressInPlace) NS.UI.syncUpdateProgressInPlace();
+            }
           }
-          this.emit();
+        } finally {
+          polling = false;
         }
-      }, 280);
+      }, 180);
     }
 
     async checkTelemostUpdate(silent = false) {
@@ -1221,6 +1241,7 @@
         this.tmUpdaterState.checked = true;
         if (res && res.ok) {
           this.tmUpdaterState.ok = true;
+          this.tmUpdaterState.isPortable = !!res.isPortable;
           this.tmUpdaterState.currentVersion = res.currentVersion || "";
           this.tmUpdaterState.latestVersion = res.latestVersion || "";
           this.tmUpdaterState.hasUpdate = !!res.hasUpdate;
@@ -1229,6 +1250,7 @@
           this.tmUpdaterState.size = res.size || 0;
         } else {
           this.tmUpdaterState.ok = false;
+          this.tmUpdaterState.currentVersion = (res && res.currentVersion) || this.tmUpdaterState.currentVersion || "";
           this.tmUpdaterState.error = (res && res.error) || "Не удалось проверить версию Яндекс Телемоста";
         }
       } catch (err) {
@@ -1236,6 +1258,7 @@
         this.tmUpdaterState.error = (err && err.message) || "Ошибка проверки Телемоста";
       }
       this.emit();
+      if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
       return this.tmUpdaterState;
     }
 
@@ -1252,20 +1275,29 @@
         this.emit();
         return;
       }
+      let polling = false;
       const poll = setInterval(async () => {
-        const p = await NS.Api.nativeTelemostUpdateProgress();
-        if (p && p.ok) {
-          this.tmUpdaterState.progress = p;
-          if (p.state === "error") {
-            this.tmUpdaterState.installing = false;
-            this.tmUpdaterState.error = p.error || "Ошибка обновления Телемоста";
-            clearInterval(poll);
-          } else if (p.state === "applying") {
-            clearInterval(poll);
+        if (polling) return;
+        polling = true;
+        try {
+          const p = await NS.Api.nativeTelemostUpdateProgress();
+          if (p && p.ok) {
+            this.tmUpdaterState.progress = p;
+            if (p.state === "error") {
+              this.tmUpdaterState.installing = false;
+              this.tmUpdaterState.error = p.error || "Ошибка обновления Телемоста";
+              clearInterval(poll);
+              this.emit();
+              if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
+            } else {
+              if (p.state === "applying") clearInterval(poll);
+              if (NS.UI && NS.UI.syncUpdateProgressInPlace) NS.UI.syncUpdateProgressInPlace();
+            }
           }
-          this.emit();
+        } finally {
+          polling = false;
         }
-      }, 320);
+      }, 180);
     }
 
     _computeViewDigest(view) {
@@ -1296,6 +1328,7 @@
         ca: this.getChannelAvatarUrl(view.chatId) || (view.chat && view.chat.avatar_id) || "",
         cc: view.consoleChatId || "",
         ac: view.activities || [],
+        ft: view.features || null,
         m: view.members,
         o: occs,
         s: statuses,
@@ -1799,9 +1832,20 @@
           const found = visibleChats.find((c) => c.chat_id === saved) || visibleChats[0];
           this.activeChannelId = found.chat_id;
           this.ensureChannelLoaded(this.activeChannelId);
-          NS.Api.navigateToChat(this.activeChannelId);
+          const wantedDm = (NS.UI && NS.UI.activeRightChatKey && NS.UI.activeRightChatKey !== "channel" &&
+            Array.isArray(NS.UI.openDmTabs) && NS.UI.openDmTabs.some((t) => t.chatId === NS.UI.activeRightChatKey))
+            ? NS.UI.activeRightChatKey
+            : null;
+          NS.Api.navigateToChat(wantedDm || this.activeChannelId);
         } else {
           this.homeMode = true;
+        }
+      } else if (this.homeMode && !this._restoredHomeNav) {
+        this._restoredHomeNav = true;
+        const dmTarget = this.activeDmChatId || (dms[0] && dms[0].chat && dms[0].chat.chat_id) || null;
+        if (dmTarget) {
+          this.activeDmChatId = dmTarget;
+          NS.Api.navigateToChat(dmTarget);
         }
       }
       this.emit();
@@ -1809,13 +1853,18 @@
 
     setHomeMode(dmChatId = null) {
       this.homeMode = true;
+      try { localStorage.setItem("tc_home_mode_v1", "1"); } catch {}
       if (dmChatId) {
         this.activeDmChatId = dmChatId;
+        try { localStorage.setItem("tc_last_dm_chat_v1", dmChatId); } catch {}
         NS.Api.navigateToChat(dmChatId);
       } else {
         const dms = NS.Api.getDirectChats();
         if (!this.activeDmChatId && dms[0]) this.activeDmChatId = dms[0].chat.chat_id;
-        if (this.activeDmChatId) NS.Api.navigateToChat(this.activeDmChatId);
+        if (this.activeDmChatId) {
+          try { localStorage.setItem("tc_last_dm_chat_v1", this.activeDmChatId); } catch {}
+          NS.Api.navigateToChat(this.activeDmChatId);
+        }
       }
       this.emit();
     }
@@ -1825,9 +1874,16 @@
       if (NS.Api.isConsoleChat({ chat_id: chatId }) || this._knownConsoleChatIds.has(chatId)) return;
       this.homeMode = false;
       this.activeChannelId = chatId;
-      localStorage.setItem("tc_last_channel", chatId);
+      try {
+        localStorage.setItem("tc_home_mode_v1", "0");
+        localStorage.setItem("tc_last_channel", chatId);
+      } catch {}
       this.ensureChannelLoaded(chatId);
       this.ensureConsoleChat(chatId).catch(() => {});
+      if (NS.UI && NS.UI.activeRightChatKey && NS.UI.activeRightChatKey !== "channel") {
+        NS.UI.activeRightChatKey = "channel";
+        try { localStorage.setItem("tc_active_right_chat_v1", "channel"); } catch {}
+      }
       NS.Api.navigateToChat(chatId);
       this.emit();
     }
@@ -2211,6 +2267,10 @@
         ? (myOwnConsolePresMsgs[0] || null)
         : (myOwnMainPresMsgs[0] || myOwnConsolePresMsgs[0] || null);
       const rawActivities = Array.isArray(rawState.activities) ? rawState.activities.filter((x) => typeof x === "string" && x) : [];
+      const features = {
+        ...DEFAULT_CHANNEL_FEATURES,
+        ...(rawState.features && typeof rawState.features === "object" ? rawState.features : {})
+      };
 
       const memberSet = new Set();
       for (const g of (this.membersByChat.get(chatId) || [])) memberSet.add(g);
@@ -2242,6 +2302,7 @@
         consoleChatId: resolvedConsoleId,
         consoleInviteHash: rawState.consoleInviteHash || null,
         activities: rawActivities,
+        features,
         gameIcons,
         adminGuid: defaultAdmin,
         isAdmin: !!defaultAdmin && defaultAdmin === myGuid,
@@ -2299,27 +2360,61 @@
         this._syncVoiceFxRoomPeers(chatId, presenceByRoom, view);
       }
 
-      // Peer stream start/stop sounds (room-wide audible cue)
+      // Peer stream start/stop sounds + peer room join/leave sounds & tips-style join banner
       try {
         if (this.voiceChannelId === chatId && this.activeRoomId) {
           const seedKey = chatId + "|" + this.activeRoomId;
+          const roomOccs = presenceByRoom.get(this.activeRoomId) || [];
           const nowStreaming = new Set();
-          for (const o of (presenceByRoom.get(this.activeRoomId) || [])) {
-            if (o && o.guid && o.guid !== myGuid && o.stream) nowStreaming.add(o.guid);
+          const nowPeers = new Set();
+          for (const o of roomOccs) {
+            if (o && o.guid && o.guid !== myGuid) {
+              nowPeers.add(o.guid);
+              if (o.stream) nowStreaming.add(o.guid);
+            }
           }
-          const prev = this._roomStreamPeers instanceof Set ? this._roomStreamPeers : new Set();
-          if (this._roomStreamSeedKey === seedKey) {
+          const allowNotif = this.shouldPlayChannelNotif(chatId);
+
+          const prevStream = this._roomStreamPeers instanceof Set ? this._roomStreamPeers : new Set();
+          if (this._roomStreamSeedKey === seedKey && allowNotif) {
             let started = false, stopped = false;
-            for (const g of nowStreaming) if (!prev.has(g) && !this.isUserLocallyMuted(g)) started = true;
-            for (const g of prev) if (!nowStreaming.has(g)) stopped = true;
+            for (const g of nowStreaming) if (!prevStream.has(g) && !this.isUserLocallyMuted(g)) started = true;
+            for (const g of prevStream) if (!nowStreaming.has(g)) stopped = true;
             if (started && NS.Sounds && NS.Sounds.streamStart) NS.Sounds.streamStart();
             else if (stopped && NS.Sounds && NS.Sounds.streamStop) NS.Sounds.streamStop();
           }
           this._roomStreamSeedKey = seedKey;
           this._roomStreamPeers = nowStreaming;
-        } else if (this._roomStreamSeedKey && !this.activeRoomId) {
-          this._roomStreamSeedKey = null;
+
+          const prevPeers = this._roomPeersSet instanceof Set ? this._roomPeersSet : new Set();
+          if (this._roomPeersSeedKey === seedKey) {
+            const curRm = rooms.find((r) => r.id === this.activeRoomId);
+            const curRmName = (curRm && curRm.name) || "Комната";
+            let anyJoined = false;
+            let anyLeft = false;
+            for (const g of nowPeers) {
+              if (!prevPeers.has(g)) {
+                anyJoined = true;
+                if (allowNotif && NS.UI && typeof NS.UI.showRoomJoinBanner === "function") {
+                  NS.UI.showRoomJoinBanner(chatId, g, curRmName);
+                }
+              }
+            }
+            for (const g of prevPeers) {
+              if (!nowPeers.has(g)) anyLeft = true;
+            }
+            if (allowNotif) {
+              if (anyJoined && NS.Sounds && NS.Sounds.join) NS.Sounds.join();
+              else if (anyLeft && NS.Sounds && NS.Sounds.leave) NS.Sounds.leave();
+            }
+          }
+          this._roomPeersSeedKey = seedKey;
+          this._roomPeersSet = nowPeers;
+        } else if (!this.activeRoomId && (this._roomStreamSeedKey || this._roomPeersSeedKey)) {
+          this._roomStreamSeedKey = "";
           this._roomStreamPeers = new Set();
+          this._roomPeersSeedKey = "";
+          this._roomPeersSet = new Set();
         }
       } catch (_) {}
 
@@ -2380,40 +2475,44 @@
       }
 
       // Handle incoming Tips addressed to me
-      for (const tm of tipMsgs) {
-        const d = tm.data;
-        if (!d || d.to !== myGuid || !d.seq || this.executedSeqs.has("tip:" + d.seq)) continue;
-        if (tipBlocked[tm.fromGuid]) continue;
-        const msgMs = getMsgServerMs(tm.msg);
-        if (msgMs > 0 && (serverNow - msgMs > 30000 || (this._bootServerMs && msgMs < this._bootServerMs - 10000))) continue;
-        if (msgMs === 0 && d.ts && Math.abs(Date.now() - d.ts) > 30000) continue;
+      if (view.features.allowTips !== false) {
+        for (const tm of tipMsgs) {
+          const d = tm.data;
+          if (!d || d.to !== myGuid || !d.seq || this.executedSeqs.has("tip:" + d.seq)) continue;
+          if (tipBlocked[tm.fromGuid]) continue;
+          const msgMs = getMsgServerMs(tm.msg);
+          if (msgMs > 0 && (serverNow - msgMs > 30000 || (this._bootServerMs && msgMs < this._bootServerMs - 10000))) continue;
+          if (msgMs === 0 && d.ts && Math.abs(Date.now() - d.ts) > 30000) continue;
 
-        this.executedSeqs.add("tip:" + d.seq);
-        if (!this.isUserLocallyMuted(tm.fromGuid)) {
-          NS.Sounds.playTip();
-          const senderName = this.getDisplayName(chatId, tm.fromGuid);
-          NS.UI && NS.UI.toast && NS.UI.toast(`🔔 ${senderName} типнул(а) вас!`, "info");
-          NS.UI && NS.UI.pulseAvatar && NS.UI.pulseAvatar(tm.fromGuid);
+          this.executedSeqs.add("tip:" + d.seq);
+          if (!this.isUserLocallyMuted(tm.fromGuid)) {
+            NS.Sounds.playTip();
+            const senderName = this.getDisplayName(chatId, tm.fromGuid);
+            NS.UI && NS.UI.toast && NS.UI.toast(`🔔 ${senderName} типнул(а) вас!`, "info");
+            NS.UI && NS.UI.pulseAvatar && NS.UI.pulseAvatar(tm.fromGuid);
+          }
         }
       }
 
       // Handle incoming silent Pokes addressed to me
-      for (const pm of pokeMsgs) {
-        const d = pm.data;
-        if (!d || d.to !== myGuid || !d.seq || this.executedSeqs.has("poke:" + d.seq)) continue;
-        const msgMs = getMsgServerMs(pm.msg);
-        if (msgMs > 0 && (serverNow - msgMs > 30000 || (this._bootServerMs && msgMs < this._bootServerMs - 10000))) continue;
-        if (msgMs === 0 && d.ts && Math.abs(Date.now() - d.ts) > 30000) continue;
+      if (view.features.allowPokes !== false) {
+        for (const pm of pokeMsgs) {
+          const d = pm.data;
+          if (!d || d.to !== myGuid || !d.seq || this.executedSeqs.has("poke:" + d.seq)) continue;
+          const msgMs = getMsgServerMs(pm.msg);
+          if (msgMs > 0 && (serverNow - msgMs > 30000 || (this._bootServerMs && msgMs < this._bootServerMs - 10000))) continue;
+          if (msgMs === 0 && d.ts && Math.abs(Date.now() - d.ts) > 30000) continue;
 
-        this.executedSeqs.add("poke:" + d.seq);
-        if (!this.pokePrefs.blockIncoming && !this.isUserLocallyMuted(pm.fromGuid)) {
-          const senderName = this.getDisplayName(chatId, pm.fromGuid);
-          NS.UI && NS.UI.showPokeFlash && NS.UI.showPokeFlash({
-            fromGuid: pm.fromGuid,
-            senderName,
-            text: String(d.text || ""),
-            emoji: String(d.emoji || "👉")
-          });
+          this.executedSeqs.add("poke:" + d.seq);
+          if (!this.pokePrefs.blockIncoming && !this.isUserLocallyMuted(pm.fromGuid)) {
+            const senderName = this.getDisplayName(chatId, pm.fromGuid);
+            NS.UI && NS.UI.showPokeFlash && NS.UI.showPokeFlash({
+              fromGuid: pm.fromGuid,
+              senderName,
+              text: String(d.text || ""),
+              emoji: String(d.emoji || "👉")
+            });
+          }
         }
       }
 
@@ -2744,10 +2843,69 @@
       return res;
     }
 
+    getChannelFeatures(chatId) {
+      const view = chatId ? this.channelCache.get(chatId) : null;
+      return {
+        ...DEFAULT_CHANNEL_FEATURES,
+        ...(view && view.features && typeof view.features === "object" ? view.features : {})
+      };
+    }
+
+    async setChannelFeatures(chatId, patch, activities = null) {
+      if (!chatId) return;
+      const cleanActs = Array.isArray(activities)
+        ? Array.from(new Set(activities.map((x) => String(x || "").trim()).filter(Boolean)))
+        : null;
+      await this._commitState(chatId, (s) => {
+        s.features = {
+          ...DEFAULT_CHANNEL_FEATURES,
+          ...(s.features && typeof s.features === "object" ? s.features : {}),
+          ...(patch && typeof patch === "object" ? patch : {})
+        };
+        if (cleanActs !== null) {
+          s.activities = cleanActs;
+        }
+      });
+      if (cleanActs !== null && NS.Activities && typeof NS.Activities.stopChannelMedia === "function") {
+        if (!cleanActs.includes("cinema") && !cleanActs.includes("dj")) {
+          NS.Activities.stopChannelMedia(chatId);
+        }
+      }
+      if (patch && patch.allowWhisper === false && this.activeWhisperGuid && (this.voiceChannelId === chatId || this.activeChannelId === chatId)) {
+        this.stopWhisper().catch(() => {});
+      }
+    }
+
+    isChannelNotifsMuted(chatId) {
+      return !!(chatId && this.mutedChannelNotifs && this.mutedChannelNotifs[chatId]);
+    }
+
+    toggleChannelNotifsMuted(chatId, forceVal = null) {
+      if (!chatId) return false;
+      const next = forceVal === null ? !this.isChannelNotifsMuted(chatId) : !!forceVal;
+      if (next) this.mutedChannelNotifs[chatId] = true;
+      else delete this.mutedChannelNotifs[chatId];
+      try { localStorage.setItem("tc_muted_ch_notifs_v1", JSON.stringify(this.mutedChannelNotifs)); } catch {}
+      this.emit();
+      return next;
+    }
+
+    shouldPlayChannelNotif(chatId = null) {
+      if (this.selfDeafened) return false;
+      const cid = chatId || this.voiceChannelId || this.activeChannelId;
+      if (!cid) return true;
+      if (this.getChannelFeatures(cid).allowNotifications === false) return false;
+      if (this.isChannelNotifsMuted(cid)) return false;
+      return true;
+    }
+
     async sendTip(chatId, targetGuid) {
       const view = this.getChannelView(chatId);
       const myGuid = NS.Api.getMyGuid();
       if (!myGuid || !targetGuid || targetGuid === myGuid) return;
+      if (this.getChannelFeatures(chatId).allowTips === false) {
+        throw new Error("Типы отключены в настройках канала");
+      }
       if (view.tipBlocked && view.tipBlocked[myGuid]) {
         throw new Error("Администратор ограничил вам возможность типать");
       }
@@ -2764,6 +2922,9 @@
     async sendPoke(chatId, targetGuid, overrideText = null, overrideEmoji = null) {
       const myGuid = NS.Api.getMyGuid();
       if (!myGuid || !targetGuid || targetGuid === myGuid) return;
+      if (this.getChannelFeatures(chatId).allowPokes === false) {
+        throw new Error("Тычки отключены в настройках канала");
+      }
       const lastAt = this._lastPokeSentAt.get(targetGuid) || 0;
       if (Date.now() - lastAt < 2000) {
         throw new Error("Подождите пару секунд перед следующей тычкой");
@@ -2855,6 +3016,7 @@
         consoleChatId: view.consoleChatId || undefined,
         consoleInviteHash: view.consoleInviteHash || undefined,
         activities: Array.isArray(view.activities) ? view.activities.slice(0, 12) : [],
+        features: { ...DEFAULT_CHANNEL_FEATURES, ...(view.features && typeof view.features === "object" ? view.features : {}) },
         icon: undefined,
         color: view.color || undefined,
         rooms: view.rooms.slice(0, MAX_ROOMS),
@@ -3878,7 +4040,7 @@
       const srvMuted = !!(view.serverMuted && view.serverMuted[NS.Api.getMyGuid()]);
       this.selfServerMuted = srvMuted;
       this.selfMuted = srvMuted || (localStorage.getItem("tc_join_muted") === "1");
-      NS.Sounds.join();
+      if (this.shouldPlayChannelNotif(chatId)) NS.Sounds.join();
       this.publishPresence(chatId, false, false, true).catch(() => {});
       this.emit();
       if (NS.UI && typeof NS.UI.forceSyncDockNow === "function") {
@@ -3913,7 +4075,9 @@
       this._stopHdThumbTimer();
       if (this.streamThumbs) this.streamThumbs.clear();
       this._roomStreamPeers = new Set();
-      this._roomStreamSeedKey = null;
+      this._roomStreamSeedKey = "";
+      this._roomPeersSet = new Set();
+      this._roomPeersSeedKey = "";
       NS.Api.nativeStreamPreview({ enabled: false });
       if (NS.VoiceFx) NS.VoiceFx.stopAll();
       if (NS.HdRtc) await NS.HdRtc.stopAll();
@@ -3935,7 +4099,7 @@
       if (NS.UI && NS.UI.stageMode === "fullscreen") {
         NS.UI.setStageMode("embedded");
       }
-      NS.Sounds.leave();
+      if (this.shouldPlayChannelNotif(prevCh)) NS.Sounds.leave();
       await NS.Api.nativeCallAction("leave");
       if (prevCh) await this.publishPresence(prevCh, true, false);
       this.emit();
@@ -4032,7 +4196,7 @@
       this._lastLocalStreamAt = Date.now();
       this.selfStreamMode = "telemost";
       this.selfStreaming = true;
-      NS.Sounds.stream();
+      if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.stream();
       await NS.Api.nativeCallAction("toggle_share");
       if (vCh) this.publishPresence(vCh, false, false);
       this.emit();
@@ -4055,7 +4219,7 @@
       this.selfStreaming = true;
       this.selfHdStream = info;
       this.showSelfHdInStage = true;
-      NS.Sounds.stream();
+      if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.stream();
       await this.publishPresence(vCh, false, false);
       this._startHdThumbTimer();
       this.emit();
@@ -4169,7 +4333,7 @@
         NS.Api.nativeStreamPreview({ enabled: false });
         await NS.Api.nativeCallAction("toggle_share");
       }
-      if (wasStreaming && NS.Sounds && NS.Sounds.streamStop) NS.Sounds.streamStop();
+      if (wasStreaming && this.shouldPlayChannelNotif(vCh) && NS.Sounds && NS.Sounds.streamStop) NS.Sounds.streamStop();
       if (NS.UI && NS.UI.stageMode === "fullscreen" && !this.watchingHdStream) {
         NS.UI.setStageMode("embedded");
       }

@@ -634,7 +634,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (path == "/api/media/resolve") {
             std::string mUrl = tc::extractJsonString(body, "url");
-            return mediaProxy.resolveMediaUrlJson(mUrl);
+            std::string mode = tc::extractJsonString(body, "mode");
+            return mediaProxy.resolveMediaUrlJson(mUrl, 0, mode == "dj" || mode == "audio");
+        }
+        if (path == "/api/media/resolve-playlist") {
+            std::string mUrl = tc::extractJsonString(body, "url");
+            return mediaProxy.resolvePlaylistJson(mUrl);
         }
         if (path == "/api/media/chunk") {
             return mediaProxy.fetchMediaChunkJson(body);
@@ -713,8 +718,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 dlUrl,
                 [&]() { quitRequested.store(true); },
 #ifdef YT_PORTABLE
-                [&](const std::wstring& newExe) -> bool {
-                    return tc::exportPortableProfileForUpdate(portableSession, newExe);
+                [&](const std::wstring& newExe, std::function<void(int)> onSubPct) -> bool {
+                    return tc::exportPortableProfileForUpdate(portableSession, newExe, onSubPct);
                 }
 #else
                 nullptr
@@ -725,26 +730,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 #ifdef YT_PORTABLE
             return tc::checkTelemostPortableUpdate(portableSession);
 #else
-            return R"({"ok":true,"isPortable":false,"hasUpdate":false})";
+            return updater.checkTelemostPatchUpdateJson(telemostExe);
 #endif
         }
         if (path == "/api/telemost/update-progress") {
 #ifdef YT_PORTABLE
             return tc::getTelemostPortableUpdateProgress();
 #else
-            return R"({"ok":true,"state":"idle","percent":0})";
+            return updater.getTelemostPatchProgressJson();
 #endif
         }
         if (path == "/api/telemost/update-install") {
-#ifdef YT_PORTABLE
             std::string dlUrl = tc::extractJsonString(body, "downloadUrl");
             std::string sha = tc::extractJsonString(body, "sha256");
+#ifdef YT_PORTABLE
             return tc::startTelemostPortableUpdate(portableSession, dlUrl, sha, [&]() {
                 restartRequested.store(true);
                 quitRequested.store(true);
             });
 #else
-            return R"({"ok":false,"error":"not_portable"})";
+            return updater.startTelemostPatchUpdate(dlUrl, sha, [&]() {
+                quitRequested.store(true);
+            });
 #endif
         }
         if (path == "/api/system/prefs") {

@@ -3240,3 +3240,470 @@ body.tc-block-ym-notif [data-tc-hidden-upd="1"] {
   text-align: center;
   color: var(--tc-text-muted);
 }
+
+/* ============================================================
+   v1.1.3 Solid Opaque Dropdown Portal & Native Select Fix
+   (Fixes QtWebEngine 6.8 transparent <select> popups under zoom)
+   ============================================================ */
+select.tc-input,
+#tc-modal-root select,
+#tc-settings-root select,
+#tc-center-stage select,
+#tc-channel-sidebar select {
+  color-scheme: dark;
+  background-color: #181a20 !important;
+  color: #f2f3f5 !important;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px !important;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23b5bac1' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px 12px;
+}
+select.tc-input option,
+select.tc-input optgroup,
+#tc-modal-root select option,
+#tc-settings-root select option,
+#tc-center-stage select option {
+  background-color: #181a20 !important;
+  color: #f2f3f5 !important;
+}
+
+#tc-select-portal.tc-select-portal {
+  position: fixed;
+  z-index: 2147483647;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 290px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 5px;
+  border-radius: 9px;
+  background: #1b1d23 !important;
+  color: #f2f3f5;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(0, 0, 0, 0.45);
+  box-sizing: border-box;
+  font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+  pointer-events: auto;
+}
+#tc-select-portal.tc-select-portal.open {
+  display: flex;
+}
+.tc-select-grp {
+  padding: 6px 10px 3px;
+  font-size: 0.78em;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #949ba4;
+}
+.tc-select-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #e3e5e8;
+  font-size: 1em;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.08s ease, color 0.08s ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tc-select-opt:hover,
+.tc-select-opt.focused {
+  background: #2f333f;
+  color: #ffffff;
+}
+.tc-select-opt.selected {
+  background: rgba(88, 101, 242, 0.24);
+  color: #ffffff;
+  font-weight: 700;
+}
+.tc-select-opt.selected:hover,
+.tc-select-opt.selected.focused {
+  background: rgba(88, 101, 242, 0.38);
+}
+.tc-select-opt.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tc-select-opt-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tc-select-opt-chk {
+  color: #818cf8;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.tc-cin-settings-pop {
+  background: #16181f !important;
+  backdrop-filter: none !important;
+}
+.tc-upd-progress-bar {
+  transition: width 0.2s linear !important;
+}
+
+/* ============================================================
+   v1.1.3 Pro Artist Whiteboard Workspace (Top + Left Rail)
+   ============================================================ */
+.tc-wb-topbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #14161c;
+  border-bottom: 1px solid var(--tc-border);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.tc-wb-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+.tc-wb-rail {
+  width: 50px;
+  flex-shrink: 0;
+  background: #14161c;
+  border-right: 1px solid var(--tc-border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 5px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.tc-wb-rail-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tc-text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+}
+.tc-wb-rail-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+.tc-wb-rail-btn.active {
+  background: var(--tc-blurple);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  box-shadow: 0 2px 10px rgba(88, 101, 242, 0.35);
+}
+.tc-wb-rail-ico {
+  font-size: 16px;
+  line-height: 1;
+}
+.tc-wb-rail-key {
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  font-size: 8.5px;
+  font-weight: 800;
+  opacity: 0.65;
+  pointer-events: none;
+}
+.tc-wb-active-clr {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 2px solid rgba(255, 255, 255, 0.65);
+  overflow: hidden;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.tc-wb-active-clr input[type="color"] {
+  position: absolute;
+  inset: -4px;
+  width: 34px;
+  height: 34px;
+  opacity: 0;
+  cursor: pointer;
+}
+.tc-wb-palette {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.tc-wb-lbl {
+  font-size: 11px;
+  color: var(--tc-text-muted);
+}
+.tc-wb-val {
+  font-size: 11px;
+  font-weight: 700;
+  color: #e5e7eb;
+  min-width: 30px;
+}
+.tc-wb-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--tc-text-secondary);
+  cursor: pointer;
+  margin-left: 4px;
+}
+.tc-wb-xform-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  background: #1b1d24;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #e0f2fe;
+}
+.tc-wb-hud-hint {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(15, 17, 23, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 10.5px;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ============================================================
+   v1.1.3 Room Join Banner (Tips-style) & Channel Feature Toggles
+   ============================================================ */
+#tc-join-banner-stack {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 99985;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+.tc-join-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px 8px 10px;
+  border-radius: 999px;
+  background: rgba(20, 23, 30, 0.96);
+  border: 1px solid rgba(45, 199, 112, 0.48);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
+  color: #f2f3f5;
+  font-family: var(--tc-font);
+  opacity: 0;
+  transform: translateY(-10px) scale(0.95);
+  transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.2, 0.9, 0.3, 1);
+  pointer-events: none;
+}
+.tc-join-banner.show {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+.tc-join-banner-av {
+  position: relative;
+  flex-shrink: 0;
+}
+.tc-join-banner-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #2dc770;
+  border: 2px solid #14171e;
+}
+.tc-join-banner-txt {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+.tc-join-banner-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+.tc-join-banner-sub {
+  font-size: 11px;
+  color: #86efac;
+}
+.tc-join-banner-ico {
+  display: inline-flex;
+  color: #2dc770;
+  margin-left: 4px;
+}
+
+.tc-chs-section {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tc-border);
+}
+.tc-chs-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tc-chs-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.2);
+  border: 1px solid var(--tc-border);
+  cursor: pointer;
+}
+.tc-chs-toggle-row:hover {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+.tc-chs-toggle-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tc-text-primary);
+}
+.tc-chs-toggle-desc {
+  font-size: 11px;
+  color: var(--tc-text-muted);
+  margin-top: 1px;
+}
+
+/* ============================================================
+   v1.1.3 Private DM Chat Tabs Bar Above Right Chat (.yamb-Main)
+   ============================================================ */
+body.tc-active.tc-has-dm-tabs:not(.tc-chat-collapsed):not(.tc-stage-fullscreen) .yamb-Main {
+  padding-top: 34px !important;
+  box-sizing: border-box !important;
+}
+#tc-chat-tabs {
+  position: fixed;
+  z-index: 99940;
+  display: none;
+  align-items: stretch;
+  background: var(--tc-bg-rail);
+  border-bottom: 1px solid var(--tc-border-strong);
+  border-left: 1px solid var(--tc-border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  font-family: var(--tc-font);
+  box-sizing: border-box;
+  user-select: none;
+}
+#tc-chat-tabs::-webkit-scrollbar {
+  display: none;
+}
+.tc-chat-tabs-inner {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  height: 34px;
+  zoom: var(--tc-ui-scale);
+  min-width: 100%;
+  box-sizing: border-box;
+}
+.tc-chat-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: 150px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tc-text-muted);
+  font-family: var(--tc-font);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.tc-chat-tab:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--tc-text-primary);
+}
+.tc-chat-tab.active {
+  background: var(--tc-bg-stage);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+.tc-chat-tab-hash {
+  color: var(--tc-text-faint);
+  font-weight: 800;
+}
+.tc-chat-tab.active .tc-chat-tab-hash {
+  color: var(--tc-blurple);
+}
+.tc-chat-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tc-chat-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #6d727c;
+  flex-shrink: 0;
+}
+.tc-chat-tab-dot.online { background: #23a55a; }
+.tc-chat-tab-dot.away { background: #f0b232; }
+.tc-chat-tab-dot.dnd { background: #da373c; }
+.tc-chat-tab-badge {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--tc-red);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+}
+body:not(.tc-active) #tc-chat-tabs,
+body.tc-stage-fullscreen #tc-chat-tabs,
+body.tc-chat-collapsed #tc-chat-tabs {
+  display: none !important;
+}

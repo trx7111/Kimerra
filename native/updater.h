@@ -9,7 +9,7 @@
 
 namespace tc {
 
-static constexpr const char* YT_APP_VERSION = "1.1.2";
+static constexpr const char* YT_APP_VERSION = "1.1.3";
 static constexpr const char* YT_GITHUB_REPO = "trx7111/Kimerra";
 #ifdef YT_PORTABLE
 static constexpr bool YT_IS_PORTABLE = true;
@@ -30,19 +30,39 @@ public:
     std::string startDownloadAndApply(
         const std::string& downloadUrl,
         std::function<void()> requestAppQuit,
-        std::function<bool(const std::wstring&)> preparePortableUpdateFn = nullptr
+        std::function<bool(const std::wstring&, std::function<void(int)>)> preparePortableUpdateFn = nullptr
     );
     std::string getProgressJson();
 
+    // Standard Telemost update check & installer for Patch mode (Kimerra.exe)
+    std::string checkTelemostPatchUpdateJson(const std::wstring& telemostExePath);
+    std::string startTelemostPatchUpdate(
+        const std::string& downloadUrl,
+        const std::string& expectedSha256,
+        std::function<void()> requestAppQuit
+    );
+    std::string getTelemostPatchProgressJson();
+
 private:
     std::mutex mtx_;
-    std::string state_ = "idle"; // idle | downloading | applying | error
+    std::string state_ = "idle"; // idle | downloading | preparing | applying | error
+    std::string detail_;
     uint64_t downloadedBytes_ = 0;
     uint64_t totalBytes_ = 0;
     int percent_ = 0;
     std::string errorMsg_;
     std::atomic<bool> busy_{false};
     std::thread worker_;
+
+    std::mutex tmMtx_;
+    std::string tmState_ = "idle";
+    std::string tmDetail_;
+    uint64_t tmDownloadedBytes_ = 0;
+    uint64_t tmTotalBytes_ = 0;
+    int tmPercent_ = 0;
+    std::string tmErrorMsg_;
+    std::atomic<bool> tmBusy_{false};
+    std::thread tmWorker_;
 
     std::mutex statsMtx_;
     bool statsClaimedInProc_ = false;

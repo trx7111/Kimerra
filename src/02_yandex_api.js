@@ -1568,7 +1568,8 @@
     nativeSetAppVolume(volume) { return this.nativeCall("/api/audio/set-app-volume", "POST", { volume: Math.round(volume) }); }
     nativeSetDefaultAudioDevice(deviceId) { return this.nativeCall("/api/audio/set-default-device", "POST", { deviceId }); }
     nativeFetchImage(url) { return this.nativeCall("/api/fetch-image", "POST", { url }, 8000); }
-    nativeMediaResolve(url) { return this.nativeCall("/api/media/resolve", "POST", { url }, 15000); }
+    nativeMediaResolve(url, mode = "cinema") { return this.nativeCall("/api/media/resolve", "POST", { url, mode }, 22000); }
+    nativeMediaResolvePlaylist(url) { return this.nativeCall("/api/media/resolve-playlist", "POST", { url }, 22000); }
     nativeMediaChunk(payload) { return this.nativeCall("/api/media/chunk", "POST", payload || {}, 15000); }
     nativeAuthReady() { return this.nativeCall("/api/auth/ready", "POST", {}); }
     nativeWindowFullscreen(enabled) { return this.nativeCall("/api/window/fullscreen", "POST", { enabled: !!enabled }); }

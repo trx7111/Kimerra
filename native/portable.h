@@ -19,7 +19,7 @@ struct PortableSession {
 
 bool initPortableRuntime(HINSTANCE hInst, HICON appIcon, PortableSession& session, std::string& outErr);
 void notifyPortableTelemostPid(const PortableSession& session, DWORD telemostPid);
-bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring& targetNewPortableExe);
+bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring& targetNewPortableExe, std::function<void(int)> onProgress = nullptr);
 void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush = false, bool userExplicitQuit = true);
 
 void showPortableClosingSplash();

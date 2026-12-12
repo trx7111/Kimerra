@@ -749,6 +749,35 @@
             }
             return true;
           }
+        } else if (op.a === "add_many" && Array.isArray(op.tracks)) {
+          const wasEmpty = d.queue.length === 0;
+          let added = 0;
+          for (const tr of op.tracks) {
+            if (!tr || !tr.id || !tr.url) continue;
+            if (!d.queue.some((x) => x.id === tr.id)) {
+              d.queue.push(tr);
+              added++;
+            }
+          }
+          if (d.queue.length > 250) d.queue.splice(250);
+          if (added > 0 && wasEmpty) {
+            d.index = 0;
+            if ((op.playing === true || op.autoPlay !== false) && !isHistorical) {
+              d.playing = true;
+              d.baseTimeSec = 0;
+              d.updatedAtMs = opMs;
+            }
+          }
+          return added > 0;
+        } else if (op.a === "clear") {
+          const actor = fromGuid || op.from;
+          if (actor && view && !this._canControlDj(chatId, actor, view)) return false;
+          d.queue = [];
+          d.index = 0;
+          d.playing = false;
+          d.baseTimeSec = 0;
+          d.updatedAtMs = opMs;
+          return true;
         } else if (op.a === "ctrl") {
           const actor = fromGuid || op.from;
           if (actor && view && !this._canControlDj(chatId, actor, view)) {
@@ -820,6 +849,8 @@
     _drawItemToCtx(ctx, item, isSelected = false) {
       if (!item) return;
       ctx.save();
+      const baseAlpha = (typeof item.opacity === "number" && item.opacity >= 0.05 && item.opacity <= 1) ? item.opacity : 1;
+      ctx.globalAlpha = baseAlpha;
       const lw = item.lw || 3;
       const clr = item.color || "#ffffff";
       if (item.type === "pen" || item.type === "hl") {
@@ -830,7 +861,7 @@
           ctx.lineJoin = "round";
           ctx.strokeStyle = clr;
           ctx.lineWidth = item.type === "hl" ? Math.max(12, lw * 3) : lw;
-          ctx.globalAlpha = item.type === "hl" ? 0.36 : 1;
+          ctx.globalAlpha = item.type === "hl" ? Math.min(0.45, baseAlpha) : baseAlpha;
           ctx.moveTo(pts[0][0], pts[0][1]);
           for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
           ctx.stroke();
@@ -1040,67 +1071,110 @@
     _mountWhiteboard(containerEl, chatId) {
       const s = this.getState(chatId);
       const wb = s.wb;
-      let tool = "pen";
-      let color = "#ffffff";
-      let lw = 4;
-      let fillShape = false;
-      let panX = 0, panY = 0, zoom = 1;
+      let savedWbPrefs = {};
+      try { savedWbPrefs = JSON.parse(localStorage.getItem("tc_wb_prefs_v1") || "{}") || {}; } catch {}
+      let tool = savedWbPrefs.tool || "pen";
+      let color = savedWbPrefs.color || "#ffffff";
+      let lw = Math.max(2, Math.min(48, Number(savedWbPrefs.lw) || 4));
+      let opacity = Math.max(0.1, Math.min(1, Number(savedWbPrefs.opacity) || 1));
+      let fillShape = !!savedWbPrefs.fillShape;
+      let showGrid = savedWbPrefs.showGrid !== false;
+      let panX = 0, panY = 0, zoom = 1, vpInitialized = false;
+      let prevCanvasW = 0, prevCanvasH = 0;
       let selectedId = null;
       let drawing = null;
       let panning = null;
       let dragMove = null;
+      let transformMode = false;
+      let transformBackup = null;
+      let transformDrag = null; // { handle, wx0, wy0, origBounds, origItem }
       let spaceDown = false;
+      let altDown = false;
 
-      const COLORS = ["#ffffff", "#ef4444", "#f59e0b", "#22c55e", "#38bdf8", "#8b5cf6", "#ec4899"];
-      const TOOLS = [
-        ["select", "↖", "Выбрать и двигать"],
-        ["hand", "✋", "Перемещать холст"],
-        ["pen", "✏️", "Кисть"],
-        ["hl", "🖍️", "Маркер"],
-        ["line", "╱", "Линия"],
-        ["arrow", "↗", "Стрелка"],
-        ["rect", "▢", "Прямоугольник"],
-        ["ellipse", "◯", "Эллипс"],
-        ["text", "T", "Текст"],
-        ["sticky", "📝", "Стикер"],
-        ["tierlist", "🏆", "Тир-лист (S/A/B/C/D)"],
-        ["img", "🖼️", "Картинка"],
-        ["eraser", "🧹", "Ластик"]
+      const saveWbPrefs = () => {
+        try {
+          localStorage.setItem("tc_wb_prefs_v1", JSON.stringify({ tool, color, lw, opacity, fillShape, showGrid }));
+        } catch {}
+      };
+
+      const COLORS = ["#ffffff", "#111827", "#ef4444", "#f97316", "#f59e0b", "#22c55e", "#38bdf8", "#6366f1", "#ec4899"];
+      const RAIL_TOOLS = [
+        ["select", "↖", "Выбор / Перемещение (V)", "V"],
+        ["hand", "✋", "Рука / Холст (H или Space)", "H"],
+        ["pen", "✏️", "Кисть (B)", "B"],
+        ["hl", "🖍️", "Маркер (M)", "M"],
+        ["eraser", "🧹", "Ластик (E)", "E"],
+        ["line", "╱", "Линия (L)", "L"],
+        ["arrow", "↗", "Стрелка (A)", "A"],
+        ["rect", "▢", "Прямоугольник (U)", "U"],
+        ["ellipse", "◯", "Эллипс (O)", "O"],
+        ["text", "T", "Текст (T)", "T"],
+        ["sticky", "📝", "Стикер (N)", "N"],
+        ["eyedropper", "💧", "Пипетка (I или Alt)", "I"],
+        ["tierlist", "🏆", "Тир-лист (S/A/B/C/D)", ""],
+        ["img", "🖼️", "Вставить картинку (или Ctrl+V)", ""]
       ];
 
       containerEl.innerHTML = `
         <div class="tc-wb-wrap">
-          <div class="tc-wb-toolbar">
+          <div class="tc-wb-topbar">
             <div class="tc-wb-group">
-              ${TOOLS.map(([id, ico, tip]) => `<button type="button" class="tc-wb-btn ${tool === id ? "active" : ""}" data-wb-tool="${id}" title="${esc(tip)}">${ico}</button>`).join("")}
+              <div class="tc-wb-active-clr" id="tc-wb-active-swatch" style="background:${color}" title="Текущий цвет">
+                <input id="tc-wb-clr-pick" type="color" value="${color}" title="Выбрать любой цвет"/>
+              </div>
+              <div class="tc-wb-palette">
+                ${COLORS.map((c) => `<button type="button" class="tc-wb-swatch ${c === color ? "active" : ""}" data-wb-clr="${c}" style="background:${c}" title="${c}"></button>`).join("")}
+              </div>
             </div>
             <div class="tc-wb-sep"></div>
             <div class="tc-wb-group">
-              ${COLORS.map((c) => `<button type="button" class="tc-wb-swatch ${c === color ? "active" : ""}" data-wb-clr="${c}" style="background:${c}"></button>`).join("")}
-              <input id="tc-wb-clr-pick" type="color" value="${color}" title="Свой цвет" style="width:24px;height:24px;border:0;padding:0;background:none;cursor:pointer"/>
-              <input id="tc-wb-lw" type="range" min="2" max="24" value="${lw}" title="Толщина" style="width:68px"/>
-              <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--tc-text-secondary);cursor:pointer">
-                <input id="tc-wb-fill" type="checkbox"/><span>Заливка</span>
+              <span class="tc-wb-lbl">Размер:</span>
+              <input id="tc-wb-lw" type="range" min="2" max="48" value="${lw}" title="Размер кисти ([ / ])" style="width:74px"/>
+              <span id="tc-wb-lw-val" class="tc-wb-val">${lw}px</span>
+              <span class="tc-wb-lbl" style="margin-left:4px">Прозр.:</span>
+              <input id="tc-wb-op" type="range" min="15" max="100" value="${Math.round(opacity * 100)}" title="Непрозрачность" style="width:62px"/>
+              <span id="tc-wb-op-val" class="tc-wb-val">${Math.round(opacity * 100)}%</span>
+              <label class="tc-wb-chk" title="Заливка фигур">
+                <input id="tc-wb-fill" type="checkbox" ${fillShape ? "checked" : ""}/><span>Заливка</span>
               </label>
             </div>
             <div class="tc-wb-sep"></div>
             <div class="tc-wb-group">
-              <button type="button" class="tc-wb-btn" id="tc-wb-undo" title="Отменить (Ctrl+Z)">↶</button>
-              <button type="button" class="tc-wb-btn" id="tc-wb-redo" title="Повторить (Ctrl+Y)">↷</button>
-              <button type="button" class="tc-wb-btn" id="tc-wb-del" title="Удалить выбранное">🗑️</button>
-              <button type="button" class="tc-wb-btn" id="tc-wb-clear" title="Очистить доску">Очистить</button>
-              <button type="button" class="tc-wb-btn" id="tc-wb-reset-vp" title="Сбросить масштаб">100%</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-undo" title="Отменить (Ctrl+Z / Alt+Z)">↶</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-redo" title="Повторить (Ctrl+Shift+Z / Ctrl+Y)">↷</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-xform" title="Трансформация объекта (Ctrl+T)">⤢</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-del" title="Удалить выбранное (Del)">🗑️</button>
+              <button type="button" class="tc-wb-btn ${showGrid ? "active" : ""}" id="tc-wb-grid" title="Сетка холста">#</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-reset-vp" title="Центрировать и 100% (Ctrl+0)">100%</button>
+              <button type="button" class="tc-wb-btn" id="tc-wb-clear" title="Очистить всю доску">Очистить</button>
             </div>
             <div style="flex:1"></div>
             <div class="tc-wb-group">
-              <button type="button" class="tc-btn tc-btn-ghost" id="tc-wb-save" style="height:28px;font-size:12px">💾 Сохранить</button>
-              <button type="button" class="tc-btn tc-btn-primary" id="tc-wb-send-chat" style="height:28px;font-size:12px">💬 Скинуть в чат</button>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-wb-save" style="height:26px;font-size:11.5px;padding:0 9px">💾 PNG</button>
+              <button type="button" class="tc-btn tc-btn-primary" id="tc-wb-send-chat" style="height:26px;font-size:11.5px;padding:0 10px">💬 В чат</button>
             </div>
             <input id="tc-wb-img-file" type="file" accept="image/*" style="display:none"/>
           </div>
-          <div class="tc-wb-canvas-host" id="tc-wb-host">
-            <canvas id="tc-wb-canvas"></canvas>
-            <div id="tc-wb-tier-bar" class="tc-wb-tier-bar" style="display:none"></div>
+
+          <div class="tc-wb-workspace">
+            <div class="tc-wb-rail tc-scroll">
+              ${RAIL_TOOLS.map(([id, ico, tip, key]) => `
+                <button type="button" class="tc-wb-rail-btn ${tool === id ? "active" : ""}" data-wb-tool="${id}" title="${esc(tip)}">
+                  <span class="tc-wb-rail-ico">${ico}</span>
+                  ${key ? `<span class="tc-wb-rail-key">${key}</span>` : ""}
+                </button>
+              `).join("")}
+            </div>
+            <div class="tc-wb-canvas-host" id="tc-wb-host">
+              <canvas id="tc-wb-canvas"></canvas>
+              <div id="tc-wb-xform-bar" class="tc-wb-xform-bar" style="display:none">
+                <span>⤢ Трансформация (тяните углы/грани)</span>
+                <button type="button" class="tc-btn tc-btn-success" id="tc-wb-xf-ok" style="height:24px;font-size:11px;padding:0 9px">✓ Enter</button>
+                <button type="button" class="tc-btn tc-btn-ghost" id="tc-wb-xf-cancel" style="height:24px;font-size:11px;padding:0 9px">✕ Esc</button>
+              </div>
+              <div id="tc-wb-tier-bar" class="tc-wb-tier-bar" style="display:none"></div>
+              <div class="tc-wb-hud-hint" id="tc-wb-hud-hint" data-tc-no-i18n="1">Space: рука • Alt: пипетка • Alt+Z: отмена • Ctrl+T: трансформ • [ ]: размер</div>
+            </div>
           </div>
         </div>
       `;
@@ -1108,11 +1182,167 @@
       const canvas = containerEl.querySelector("#tc-wb-canvas");
       const host = containerEl.querySelector("#tc-wb-host");
       const tierBar = containerEl.querySelector("#tc-wb-tier-bar");
-      const ctx = canvas.getContext("2d");
+      const xformBar = containerEl.querySelector("#tc-wb-xform-bar");
+      const resetVpBtn = containerEl.querySelector("#tc-wb-reset-vp");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
-      const toWorld = (clientX, clientY) => {
+      const cloneItem = (it) => JSON.parse(JSON.stringify(it));
+
+      // Zoom-independent client -> canvas-local CSS px -> world coordinates
+      const toCanvasPx = (clientX, clientY) => {
         const r = canvas.getBoundingClientRect();
-        return [(clientX - r.left - panX) / zoom, (clientY - r.top - panY) / zoom];
+        const sx = canvas.width / Math.max(1, r.width);
+        const sy = canvas.height / Math.max(1, r.height);
+        return [(clientX - r.left) * sx, (clientY - r.top) * sy];
+      };
+      const toWorld = (clientX, clientY) => {
+        const [cx, cy] = toCanvasPx(clientX, clientY);
+        return [(cx - panX) / zoom, (cy - panY) / zoom];
+      };
+
+      const updateCursor = () => {
+        if (panning) canvas.style.cursor = "grabbing";
+        else if (spaceDown || tool === "hand") canvas.style.cursor = "grab";
+        else if (altDown || tool === "eyedropper") canvas.style.cursor = "crosshair";
+        else if (tool === "select") canvas.style.cursor = "default";
+        else if (tool === "text") canvas.style.cursor = "text";
+        else canvas.style.cursor = "crosshair";
+      };
+
+      const setTool = (next) => {
+        tool = next;
+        if (next !== "select" && transformMode) commitTransform();
+        containerEl.querySelectorAll("[data-wb-tool]").forEach((x) => x.classList.toggle("active", x.dataset.wbTool === tool));
+        saveWbPrefs();
+        updateCursor();
+      };
+
+      const setColor = (hex) => {
+        color = hex;
+        const pick = containerEl.querySelector("#tc-wb-clr-pick");
+        const sw = containerEl.querySelector("#tc-wb-active-swatch");
+        if (pick) pick.value = color;
+        if (sw) sw.style.background = color;
+        containerEl.querySelectorAll("[data-wb-clr]").forEach((x) => x.classList.toggle("active", x.dataset.wbClr.toLowerCase() === color.toLowerCase()));
+        saveWbPrefs();
+      };
+
+      const setBrushSize = (val) => {
+        lw = Math.max(2, Math.min(48, Math.round(val)));
+        const sl = containerEl.querySelector("#tc-wb-lw");
+        const vl = containerEl.querySelector("#tc-wb-lw-val");
+        if (sl) sl.value = String(lw);
+        if (vl) vl.textContent = `${lw}px`;
+        saveWbPrefs();
+      };
+
+      const centerViewport = () => {
+        const cw = Math.max(300, Math.round(host.clientWidth || 700));
+        const ch = Math.max(220, Math.round(host.clientHeight || 480));
+        zoom = 1;
+        if (wb.items.length > 0) {
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const it of wb.items) {
+            const b = this._getItemBounds(it);
+            if (!b) continue;
+            minX = Math.min(minX, b.x); minY = Math.min(minY, b.y);
+            maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h);
+          }
+          if (isFinite(minX)) {
+            const bw = Math.max(100, maxX - minX);
+            const bh = Math.max(100, maxY - minY);
+            zoom = Math.max(0.25, Math.min(1.5, Math.min((cw - 80) / bw, (ch - 80) / bh, 1)));
+            panX = cw / 2 - ((minX + maxX) / 2) * zoom;
+            panY = ch / 2 - ((minY + maxY) / 2) * zoom;
+            redraw();
+            return;
+          }
+        }
+        panX = Math.round(cw / 2);
+        panY = Math.round(ch / 2);
+        redraw();
+      };
+
+      const getTransformHandles = (b) => {
+        if (!b) return [];
+        const mx = b.x + b.w / 2, my = b.y + b.h / 2;
+        return [
+          { id: "nw", x: b.x, y: b.y },
+          { id: "n", x: mx, y: b.y },
+          { id: "ne", x: b.x + b.w, y: b.y },
+          { id: "e", x: b.x + b.w, y: my },
+          { id: "se", x: b.x + b.w, y: b.y + b.h },
+          { id: "s", x: mx, y: b.y + b.h },
+          { id: "sw", x: b.x, y: b.y + b.h },
+          { id: "w", x: b.x, y: my }
+        ];
+      };
+
+      const startTransform = () => {
+        if (!selectedId && wb.items.length > 0) selectedId = wb.items[wb.items.length - 1].id;
+        const sel = wb.items.find((x) => x.id === selectedId);
+        if (!sel) {
+          NS.UI && NS.UI.toast && NS.UI.toast("Выберите элемент для трансформации (Ctrl+T)", "info");
+          return;
+        }
+        setTool("select");
+        transformMode = true;
+        transformBackup = cloneItem(sel);
+        if (xformBar) xformBar.style.display = "flex";
+        const xfBtn = containerEl.querySelector("#tc-wb-xform");
+        if (xfBtn) xfBtn.classList.add("active");
+        redraw();
+      };
+
+      const commitTransform = () => {
+        if (!transformMode) return;
+        const sel = wb.items.find((x) => x.id === selectedId);
+        transformMode = false;
+        transformBackup = null;
+        transformDrag = null;
+        if (xformBar) xformBar.style.display = "none";
+        const xfBtn = containerEl.querySelector("#tc-wb-xform");
+        if (xfBtn) xfBtn.classList.remove("active");
+        if (sel) this._sendOp(chatId, "whiteboard", { a: "upd", item: sel });
+        redraw();
+      };
+
+      const cancelTransform = () => {
+        if (!transformMode) return;
+        const idx = wb.items.findIndex((x) => x.id === selectedId);
+        if (idx >= 0 && transformBackup) wb.items[idx] = transformBackup;
+        transformMode = false;
+        transformBackup = null;
+        transformDrag = null;
+        if (xformBar) xformBar.style.display = "none";
+        const xfBtn = containerEl.querySelector("#tc-wb-xform");
+        if (xfBtn) xfBtn.classList.remove("active");
+        redraw();
+      };
+
+      const applyItemScaleFromBounds = (it, origItem, ob, nb) => {
+        const sx = nb.w / Math.max(8, ob.w);
+        const sy = nb.h / Math.max(8, ob.h);
+        if (origItem.pts) {
+          it.pts = origItem.pts.map(([px, py]) => [
+            Math.round(nb.x + (px - ob.x) * sx),
+            Math.round(nb.y + (py - ob.y) * sy)
+          ]);
+        } else if (it.type === "line" || it.type === "arrow") {
+          it.x = Math.round(nb.x + (origItem.x - ob.x) * sx);
+          it.y = Math.round(nb.y + (origItem.y - ob.y) * sy);
+          it.x2 = Math.round(nb.x + (origItem.x2 - ob.x) * sx);
+          it.y2 = Math.round(nb.y + (origItem.y2 - ob.y) * sy);
+        } else if (it.type === "text") {
+          it.x = Math.round(nb.x);
+          it.y = Math.round(nb.y);
+          it.fs = Math.max(10, Math.min(140, Math.round((origItem.fs || 20) * Math.max(sx, sy))));
+        } else {
+          it.x = Math.round(nb.x);
+          it.y = Math.round(nb.y);
+          it.w = Math.max(24, Math.round(nb.w));
+          it.h = Math.max(24, Math.round(nb.h));
+        }
       };
 
       const renderTierBar = () => {
@@ -1126,7 +1356,7 @@
         tierBar.innerHTML = `
           <span style="font-size:11px;font-weight:700;color:#fff">🏆 Тир-лист:</span>
           <input id="tc-wb-tl-txt" class="tc-input" placeholder="Название элемента..." style="height:26px;font-size:12px;width:150px"/>
-          <select id="tc-wb-tl-row" class="tc-input" style="height:26px;font-size:12px;width:72px;padding:0 4px">
+          <select id="tc-wb-tl-row" class="tc-input" style="height:26px;font-size:12px;width:78px;padding:0 6px">
             ${rows.map((r, i) => `<option value="${i}">${esc(r.label)}</option>`).join("")}
           </select>
           <button type="button" class="tc-btn tc-btn-primary" id="tc-wb-tl-add" style="height:26px;font-size:11px;padding:0 8px">+ Добавить</button>
@@ -1147,25 +1377,48 @@
       };
 
       const redraw = () => {
-        const rc = host.getBoundingClientRect();
-        const cw = Math.max(300, Math.round(rc.width || 700));
-        const ch = Math.max(220, Math.round(rc.height || 480));
+        const cw = Math.max(300, Math.round(host.clientWidth || 700));
+        const ch = Math.max(220, Math.round(host.clientHeight || 480));
+        if (!vpInitialized) {
+          vpInitialized = true;
+          panX = Math.round(cw / 2);
+          panY = Math.round(ch / 2);
+          prevCanvasW = cw;
+          prevCanvasH = ch;
+        } else if (cw !== prevCanvasW || ch !== prevCanvasH) {
+          panX += (cw - prevCanvasW) / 2;
+          panY += (ch - prevCanvasH) / 2;
+          prevCanvasW = cw;
+          prevCanvasH = ch;
+        }
         if (canvas.width !== cw || canvas.height !== ch) {
           canvas.width = cw;
           canvas.height = ch;
         }
+        if (resetVpBtn) resetVpBtn.textContent = `${Math.round(zoom * 100)}%`;
+
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.fillStyle = "#16181f";
         ctx.fillRect(0, 0, cw, ch);
 
-        // Dot grid
-        const step = Math.max(16, 28 * zoom);
-        const ox = ((panX % step) + step) % step;
-        const oy = ((panY % step) + step) % step;
-        ctx.fillStyle = "rgba(255,255,255,0.08)";
-        for (let gx = ox; gx < cw; gx += step) {
-          for (let gy = oy; gy < ch; gy += step) {
-            ctx.fillRect(gx, gy, 1.5, 1.5);
+        // Centered dot grid + subtle origin guide
+        if (showGrid) {
+          const step = Math.max(14, 28 * zoom);
+          const ox = ((panX % step) + step) % step;
+          const oy = ((panY % step) + step) % step;
+          ctx.fillStyle = "rgba(255,255,255,0.08)";
+          for (let gx = ox; gx < cw; gx += step) {
+            for (let gy = oy; gy < ch; gy += step) {
+              ctx.fillRect(gx, gy, 1.5, 1.5);
+            }
           }
+          // Subtle center crosshair at world (0,0)
+          ctx.strokeStyle = "rgba(99, 102, 241, 0.22)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(panX - 14, panY); ctx.lineTo(panX + 14, panY);
+          ctx.moveTo(panX, panY - 14); ctx.lineTo(panX, panY + 14);
+          ctx.stroke();
         }
 
         ctx.save();
@@ -1177,6 +1430,27 @@
         if (drawing) {
           this._drawItemToCtx(ctx, drawing, false);
         }
+
+        // Photoshop-style Free Transform (Ctrl+T) handles on selected item
+        if (transformMode && selectedId) {
+          const sel = wb.items.find((x) => x.id === selectedId);
+          const b = sel ? this._getItemBounds(sel) : null;
+          if (b) {
+            ctx.strokeStyle = "#38bdf8";
+            ctx.lineWidth = 1.6 / zoom;
+            ctx.setLineDash([]);
+            ctx.strokeRect(b.x, b.y, b.w, b.h);
+            const hs = 8 / zoom;
+            for (const h of getTransformHandles(b)) {
+              ctx.fillStyle = "#ffffff";
+              ctx.strokeStyle = "#38bdf8";
+              ctx.lineWidth = 1.5 / zoom;
+              ctx.fillRect(h.x - hs / 2, h.y - hs / 2, hs, hs);
+              ctx.strokeRect(h.x - hs / 2, h.y - hs / 2, hs, hs);
+            }
+          }
+        }
+
         // Collaborator cursors
         const now = Date.now();
         for (const [g, cur] of Object.entries(wb.cursors || {})) {
@@ -1193,10 +1467,22 @@
         ctx.restore();
       };
 
+      const sampleColorAtClient = (clientX, clientY) => {
+        const [cx, cy] = toCanvasPx(clientX, clientY);
+        const px = Math.max(0, Math.min(canvas.width - 1, Math.round(cx)));
+        const py = Math.max(0, Math.min(canvas.height - 1, Math.round(cy)));
+        try {
+          const d = ctx.getImageData(px, py, 1, 1).data;
+          const hex = "#" + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, "0")).join("");
+          setColor(hex);
+          NS.UI && NS.UI.toast && NS.UI.toast(`Цвет выбран: ${hex.toUpperCase()}`, "info");
+        } catch {}
+      };
+
       const insertImageSrc = async (srcOrFile) => {
         const imgEl = await NS.Api._loadImageElement(srcOrFile).catch(() => null);
         if (!imgEl) return;
-        const maxSide = 420;
+        const maxSide = 480;
         const iw = imgEl.naturalWidth || imgEl.width || 240;
         const ih = imgEl.naturalHeight || imgEl.height || 180;
         const sc = Math.min(1, maxSide / Math.max(iw, ih));
@@ -1204,9 +1490,11 @@
         c.width = Math.max(32, Math.round(iw * sc));
         c.height = Math.max(32, Math.round(ih * sc));
         c.getContext("2d").drawImage(imgEl, 0, 0, c.width, c.height);
-        const dataUrl = c.toDataURL("image/jpeg", 0.72);
-        const [wx, wy] = toWorld(host.getBoundingClientRect().left + 120, host.getBoundingClientRect().top + 100);
-        const item = { id: uid(), type: "img", x: wx, y: wy, w: Math.min(320, c.width), h: Math.min(240, c.height), src: dataUrl };
+        const dataUrl = c.toDataURL("image/jpeg", 0.78);
+        const rw = Math.min(360, c.width), rh = Math.min(270, c.height);
+        const cx = (canvas.width / 2 - panX) / zoom - rw / 2;
+        const cy = (canvas.height / 2 - panY) / zoom - rh / 2;
+        const item = { id: uid(), type: "img", x: Math.round(cx), y: Math.round(cy), w: rw, h: rh, src: dataUrl, opacity: 1 };
         wb.undoStack.push({ t: "add", id: item.id });
         wb.redoStack = [];
         selectedId = item.id;
@@ -1222,41 +1510,49 @@
             return;
           }
           if (id === "tierlist") {
-            const r = host.getBoundingClientRect();
-            const [wx, wy] = toWorld(r.left + 80, r.top + 80);
+            const tw = 540, th = TIER_DEFAULTS.length * 58;
+            const wx = (canvas.width / 2 - panX) / zoom - tw / 2;
+            const wy = (canvas.height / 2 - panY) / zoom - th / 2;
             const item = {
               id: uid(),
               type: "tierlist",
               x: Math.round(wx),
               y: Math.round(wy),
-              w: 540,
+              w: tw,
               rows: TIER_DEFAULTS.map((t) => ({ label: t.label, color: t.color, entries: [] }))
             };
             wb.undoStack.push({ t: "add", id: item.id });
             wb.redoStack = [];
             selectedId = item.id;
-            tool = "select";
-            containerEl.querySelectorAll("[data-wb-tool]").forEach((x) => x.classList.toggle("active", x.dataset.wbTool === tool));
+            setTool("select");
             this._sendOp(chatId, "whiteboard", { a: "add", item });
             renderTierBar();
             redraw();
             return;
           }
-          tool = id;
-          containerEl.querySelectorAll("[data-wb-tool]").forEach((x) => x.classList.toggle("active", x === b));
+          setTool(id);
         };
       });
 
       containerEl.querySelectorAll("[data-wb-clr]").forEach((b) => {
-        b.onclick = () => {
-          color = b.dataset.wbClr;
-          containerEl.querySelector("#tc-wb-clr-pick").value = color;
-          containerEl.querySelectorAll("[data-wb-clr]").forEach((x) => x.classList.toggle("active", x === b));
-        };
+        b.onclick = () => setColor(b.dataset.wbClr);
       });
-      containerEl.querySelector("#tc-wb-clr-pick").oninput = (e) => { color = e.target.value; };
-      containerEl.querySelector("#tc-wb-lw").oninput = (e) => { lw = parseInt(e.target.value, 10) || 4; };
-      containerEl.querySelector("#tc-wb-fill").onchange = (e) => { fillShape = !!e.target.checked; };
+      containerEl.querySelector("#tc-wb-clr-pick").oninput = (e) => setColor(e.target.value);
+      containerEl.querySelector("#tc-wb-lw").oninput = (e) => setBrushSize(parseInt(e.target.value, 10) || 4);
+      containerEl.querySelector("#tc-wb-op").oninput = (e) => {
+        const pct = Math.max(15, Math.min(100, parseInt(e.target.value, 10) || 100));
+        opacity = pct / 100;
+        const vEl = containerEl.querySelector("#tc-wb-op-val");
+        if (vEl) vEl.textContent = `${pct}%`;
+        saveWbPrefs();
+      };
+      containerEl.querySelector("#tc-wb-fill").onchange = (e) => { fillShape = !!e.target.checked; saveWbPrefs(); };
+      containerEl.querySelector("#tc-wb-grid").onclick = (e) => {
+        showGrid = !showGrid;
+        e.currentTarget.classList.toggle("active", showGrid);
+        saveWbPrefs();
+        redraw();
+      };
       containerEl.querySelector("#tc-wb-img-file").onchange = (e) => {
         const f = e.target.files && e.target.files[0];
         if (f) insertImageSrc(f);
@@ -1264,6 +1560,7 @@
       };
 
       const doUndo = () => {
+        if (transformMode) { cancelTransform(); return; }
         const act = wb.undoStack.pop();
         if (!act) return;
         if (act.t === "add") {
@@ -1286,20 +1583,25 @@
       };
       containerEl.querySelector("#tc-wb-undo").onclick = doUndo;
       containerEl.querySelector("#tc-wb-redo").onclick = doRedo;
+      containerEl.querySelector("#tc-wb-xform").onclick = () => transformMode ? commitTransform() : startTransform();
+      containerEl.querySelector("#tc-wb-xf-ok").onclick = commitTransform;
+      containerEl.querySelector("#tc-wb-xf-cancel").onclick = cancelTransform;
       containerEl.querySelector("#tc-wb-del").onclick = () => {
         if (!selectedId) return;
+        if (transformMode) cancelTransform();
         this._sendOp(chatId, "whiteboard", { a: "del", itemId: selectedId });
         selectedId = null;
         renderTierBar();
         redraw();
       };
       containerEl.querySelector("#tc-wb-clear").onclick = () => {
+        if (transformMode) cancelTransform();
         this._sendOp(chatId, "whiteboard", { a: "clear" });
         selectedId = null;
         renderTierBar();
         redraw();
       };
-      containerEl.querySelector("#tc-wb-reset-vp").onclick = () => { panX = 0; panY = 0; zoom = 1; redraw(); };
+      containerEl.querySelector("#tc-wb-reset-vp").onclick = centerViewport;
 
       containerEl.querySelector("#tc-wb-save").onclick = async () => {
         const blob = await this.renderWhiteboardPngBlob(chatId);
@@ -1332,10 +1634,36 @@
       };
 
       canvas.onmousedown = (e) => {
-        const [wx, wy] = toWorld(e.clientX, e.clientY);
-        if (e.button === 1 || tool === "hand" || spaceDown) {
-          panning = { sx: e.clientX, sy: e.clientY, ox: panX, oy: panY };
+        const [cx, cy] = toCanvasPx(e.clientX, e.clientY);
+        const [wx, wy] = [(cx - panX) / zoom, (cy - panY) / zoom];
+
+        // Photoshop Alt-click or Eyedropper picks pixel color instantly
+        if (tool === "eyedropper" || (altDown && e.button === 0 && !spaceDown)) {
+          sampleColorAtClient(e.clientX, e.clientY);
           return;
+        }
+        if (e.button === 1 || tool === "hand" || spaceDown) {
+          panning = { sx: cx, sy: cy, ox: panX, oy: panY };
+          updateCursor();
+          return;
+        }
+        // Free Transform handles check
+        if (transformMode && selectedId) {
+          const sel = wb.items.find((x) => x.id === selectedId);
+          const b = sel ? this._getItemBounds(sel) : null;
+          if (sel && b) {
+            const tol = 11 / zoom;
+            const hHit = getTransformHandles(b).find((h) => Math.abs(wx - h.x) <= tol && Math.abs(wy - h.y) <= tol);
+            if (hHit) {
+              transformDrag = { handle: hHit.id, wx0: wx, wy0: wy, origBounds: { ...b }, origItem: cloneItem(sel), item: sel };
+              return;
+            }
+            if (wx >= b.x && wx <= b.x + b.w && wy >= b.y && wy <= b.y + b.h) {
+              dragMove = { item: sel, wx0: wx, wy0: wy, origX: sel.x || 0, origY: sel.y || 0, origX2: sel.x2 || 0, origY2: sel.y2 || 0, origPts: sel.pts ? sel.pts.map((p) => [...p]) : null };
+              return;
+            }
+            commitTransform();
+          }
         }
         if (tool === "select") {
           const hit = wb.items.slice().reverse().find((it) => {
@@ -1365,8 +1693,8 @@
             : "Текст";
           if (!txt) return;
           const item = tool === "sticky"
-            ? { id: uid(), type: "sticky", x: Math.round(wx), y: Math.round(wy), w: 180, h: 120, bg: "#fef08a", text: txt }
-            : { id: uid(), type: "text", x: Math.round(wx), y: Math.round(wy), color, fs: Math.max(16, lw * 4), text: txt };
+            ? { id: uid(), type: "sticky", x: Math.round(wx), y: Math.round(wy), w: 180, h: 120, bg: "#fef08a", text: txt, opacity }
+            : { id: uid(), type: "text", x: Math.round(wx), y: Math.round(wy), color, fs: Math.max(16, lw * 3), text: txt, opacity };
           wb.undoStack.push({ t: "add", id: item.id });
           wb.redoStack = [];
           this._sendOp(chatId, "whiteboard", { a: "add", item });
@@ -1374,22 +1702,39 @@
           return;
         }
         if (tool === "pen" || tool === "hl") {
-          drawing = { id: uid(), type: tool, color, lw, pts: [[Math.round(wx), Math.round(wy)]] };
+          drawing = { id: uid(), type: tool, color, lw, opacity: tool === "hl" ? Math.min(0.45, opacity) : opacity, pts: [[Math.round(wx), Math.round(wy)]] };
         } else if (tool === "line" || tool === "arrow") {
-          drawing = { id: uid(), type: tool, color, lw, x: wx, y: wy, x2: wx, y2: wy };
+          drawing = { id: uid(), type: tool, color, lw, opacity, x: wx, y: wy, x2: wx, y2: wy };
         } else if (tool === "rect" || tool === "ellipse") {
-          drawing = { id: uid(), type: tool, color, lw, fill: fillShape, x: wx, y: wy, w: 0, h: 0 };
+          drawing = { id: uid(), type: tool, color, lw, opacity, fill: fillShape, x: wx, y: wy, w: 0, h: 0 };
         }
       };
 
       const onWinMove = (e) => {
+        const [cx, cy] = toCanvasPx(e.clientX, e.clientY);
         if (panning) {
-          panX = panning.ox + (e.clientX - panning.sx);
-          panY = panning.oy + (e.clientY - panning.sy);
+          panX = panning.ox + (cx - panning.sx);
+          panY = panning.oy + (cy - panning.sy);
           redraw();
           return;
         }
-        const [wx, wy] = toWorld(e.clientX, e.clientY);
+        const [wx, wy] = [(cx - panX) / zoom, (cy - panY) / zoom];
+        if (transformDrag) {
+          const { handle, wx0, wy0, origBounds: ob, origItem, item } = transformDrag;
+          const dx = wx - wx0, dy = wy - wy0;
+          let nx = ob.x, ny = ob.y, nw = ob.w, nh = ob.h;
+          if (handle.includes("e")) nw = Math.max(20, ob.w + dx);
+          if (handle.includes("s")) nh = Math.max(20, ob.h + dy);
+          if (handle.includes("w")) { const d = Math.min(ob.w - 20, dx); nx = ob.x + d; nw = ob.w - d; }
+          if (handle.includes("n")) { const d = Math.min(ob.h - 20, dy); ny = ob.y + d; nh = ob.h - d; }
+          if (e.shiftKey && ob.w > 0 && ob.h > 0) {
+            const ratio = ob.w / ob.h;
+            nh = Math.max(20, nw / ratio);
+          }
+          applyItemScaleFromBounds(item, origItem, ob, { x: nx, y: ny, w: nw, h: nh });
+          redraw();
+          return;
+        }
         if (dragMove) {
           const dx = wx - dragMove.wx0, dy = wy - dragMove.wy0;
           const it = dragMove.item;
@@ -1420,11 +1765,12 @@
       };
 
       const onWinUp = () => {
-        panning = null;
+        if (panning) { panning = null; updateCursor(); }
+        if (transformDrag) { transformDrag = null; redraw(); }
         if (dragMove) {
           const it = dragMove.item;
           dragMove = null;
-          this._sendOp(chatId, "whiteboard", { a: "upd", item: it });
+          if (!transformMode) this._sendOp(chatId, "whiteboard", { a: "upd", item: it });
         }
         if (drawing) {
           const finished = drawing;
@@ -1438,9 +1784,8 @@
 
       canvas.onwheel = (e) => {
         e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.1 : 0.9;
-        const r = canvas.getBoundingClientRect();
-        const mx = e.clientX - r.left, my = e.clientY - r.top;
+        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        const [mx, my] = toCanvasPx(e.clientX, e.clientY);
         const nextZoom = Math.max(0.15, Math.min(4.0, zoom * factor));
         panX = mx - (mx - panX) * (nextZoom / zoom);
         panY = my - (my - panY) * (nextZoom / zoom);
@@ -1458,19 +1803,90 @@
           }
         }
       };
-      const onKey = (e) => {
-        if (e.code === "Space" && document.activeElement?.tagName !== "INPUT") spaceDown = e.type === "keydown";
-        if (e.type === "keydown" && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); doUndo(); }
-        if (e.type === "keydown" && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); doRedo(); }
+
+      const isTypingTarget = () => {
+        const ae = document.activeElement;
+        return !!(ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable));
       };
+
+      const onKey = (e) => {
+        const typing = isTypingTarget();
+        if (e.code === "Space" && !typing) {
+          if (e.type === "keydown") e.preventDefault();
+          spaceDown = e.type === "keydown";
+          updateCursor();
+          return;
+        }
+        if (e.key === "Alt") {
+          altDown = e.type === "keydown";
+          updateCursor();
+          return;
+        }
+        if (e.type !== "keydown" || typing) return;
+        const k = String(e.key || "").toLowerCase();
+        const code = String(e.code || "");
+
+        // Photoshop-style Undo / Redo: Ctrl+Z, Alt+Z, Ctrl+Shift+Z, Ctrl+Y
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (k === "z" || code === "KeyZ")) { e.preventDefault(); doUndo(); return; }
+        if (e.altKey && !e.ctrlKey && !e.metaKey && (k === "z" || code === "KeyZ")) { e.preventDefault(); doUndo(); return; }
+        if ((e.ctrlKey || e.metaKey) && ((e.shiftKey && (k === "z" || code === "KeyZ")) || k === "y" || code === "KeyY")) { e.preventDefault(); doRedo(); return; }
+
+        // Photoshop Free Transform: Ctrl+T
+        if ((e.ctrlKey || e.metaKey) && (k === "t" || code === "KeyT")) {
+          e.preventDefault();
+          if (transformMode) commitTransform();
+          else startTransform();
+          return;
+        }
+        if (transformMode && e.key === "Enter") { e.preventDefault(); commitTransform(); return; }
+        if (transformMode && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelTransform(); return; }
+
+        // Zoom & Fit: Ctrl+0, Ctrl+1, Ctrl++/-
+        if ((e.ctrlKey || e.metaKey) && (k === "0" || code === "Digit0")) { e.preventDefault(); centerViewport(); return; }
+        if ((e.ctrlKey || e.metaKey) && (k === "1" || code === "Digit1")) { e.preventDefault(); zoom = 1; redraw(); return; }
+        if ((e.ctrlKey || e.metaKey) && (k === "=" || k === "+")) { e.preventDefault(); zoom = Math.min(4, zoom * 1.15); redraw(); return; }
+        if ((e.ctrlKey || e.metaKey) && k === "-") { e.preventDefault(); zoom = Math.max(0.15, zoom / 1.15); redraw(); return; }
+
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+        // Brush size [ / ]
+        if (code === "BracketLeft" || k === "[") { e.preventDefault(); setBrushSize(lw - 2); return; }
+        if (code === "BracketRight" || k === "]") { e.preventDefault(); setBrushSize(lw + 2); return; }
+
+        // Delete selected item
+        if ((e.key === "Delete" || e.key === "Backspace") && selectedId) {
+          e.preventDefault();
+          if (transformMode) cancelTransform();
+          this._sendOp(chatId, "whiteboard", { a: "del", itemId: selectedId });
+          selectedId = null;
+          renderTierBar();
+          redraw();
+          return;
+        }
+
+        // Single-key Photoshop tool shortcuts (layout-independent via e.code!)
+        const toolMap = {
+          KeyV: "select", KeyH: "hand", KeyB: "pen", KeyM: "hl", KeyE: "eraser",
+          KeyL: "line", KeyA: "arrow", KeyU: "rect", KeyO: "ellipse",
+          KeyT: "text", KeyN: "sticky", KeyI: "eyedropper"
+        };
+        if (toolMap[code]) {
+          e.preventDefault();
+          setTool(toolMap[code]);
+        }
+      };
+
+      const onWinBlur = () => { spaceDown = false; altDown = false; updateCursor(); };
 
       window.addEventListener("mousemove", onWinMove);
       window.addEventListener("mouseup", onWinUp);
       window.addEventListener("paste", onPaste);
-      window.addEventListener("keydown", onKey);
-      window.addEventListener("keyup", onKey);
+      window.addEventListener("keydown", onKey, true);
+      window.addEventListener("keyup", onKey, true);
+      window.addEventListener("blur", onWinBlur);
       const ro = new ResizeObserver(redraw);
       ro.observe(host);
+      updateCursor();
       redraw();
 
       this._mounted = {
@@ -1482,8 +1898,9 @@
           window.removeEventListener("mousemove", onWinMove);
           window.removeEventListener("mouseup", onWinUp);
           window.removeEventListener("paste", onPaste);
-          window.removeEventListener("keydown", onKey);
-          window.removeEventListener("keyup", onKey);
+          window.removeEventListener("keydown", onKey, true);
+          window.removeEventListener("keyup", onKey, true);
+          window.removeEventListener("blur", onWinBlur);
           ro.disconnect();
         }
       };
@@ -2778,7 +3195,7 @@
       };
 
       let rec = null;
-      if (/^https?:\/\//i.test(cur.url)) {
+      if (/^(https?:|search:)\/\//i.test(cur.url)) {
         const cached = this._djResolvedCache.get(cur.url);
         if (cached && cached.pending) {
           updateDjStatus({ state: "loading", provider: "", error: "" });
@@ -2788,7 +3205,7 @@
           if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
             this._djResolvedCache.set(cur.url, { pending: true });
             updateDjStatus({ state: "loading", provider: "", error: "" });
-            NS.Api.nativeMediaResolve(cur.url).then((nat) => {
+            NS.Api.nativeMediaResolve(cur.url, "dj").then((nat) => {
               const directExt = /\.(mp3|ogg|wav|flac|aac|m4a|mp4|webm|m3u8)(\?|$|#)/i.test(cur.url);
               const playable = !!(nat && nat.ok && (nat.kind === "audio" || nat.kind === "video" || nat.kind === "hls" || nat.audioPlayUrl || nat.playUrl || nat.audioDirectUrl || nat.directUrl));
               if (!playable && !directExt) {
@@ -3062,10 +3479,11 @@
             </div>
 
             <div class="tc-dj-addbar">
-              <input id="tc-dj-url" class="tc-input" placeholder="Ссылка на трек (.mp3/.ogg/стрим или YouTube)..." style="flex:1;height:32px;font-size:12px"/>
-              <input id="tc-dj-title" class="tc-input" placeholder="Название (необязательно)" style="width:170px;height:32px;font-size:12px"/>
+              <input id="tc-dj-url" class="tc-input" placeholder="Ссылка на трек/плейлист (Яндекс Музыка, Spotify, SoundCloud, VK, YouTube) или название песни..." style="flex:1;height:32px;font-size:12px"/>
+              <input id="tc-dj-title" class="tc-input" placeholder="Название (необязательно)" style="width:150px;height:32px;font-size:12px"/>
               <button type="button" class="tc-btn tc-btn-primary" id="tc-dj-add" style="height:32px;font-size:12px">+ Добавить</button>
               <button type="button" class="tc-btn tc-btn-ghost" id="tc-dj-file-btn" style="height:32px;font-size:12px">📁 Файл</button>
+              ${canCtrl && d.queue.length > 0 ? `<button type="button" class="tc-btn tc-btn-ghost" id="tc-dj-clear" style="height:32px;font-size:12px" title="Очистить очередь">🧹</button>` : ""}
               <input id="tc-dj-file" type="file" accept="audio/*" style="display:none"/>
             </div>
 
@@ -3087,14 +3505,74 @@
           </div>
         `;
 
-        const addTrack = (url, title, fixedId = null) => {
+        const addTrack = async (url, title, fixedId = null) => {
           let clean = String(url || "").trim();
           if (!clean) return;
-          if (!/^https?:\/\//i.test(clean) && !/^data:audio\//i.test(clean) && !clean.startsWith("tc-local://")) {
-            if (clean.startsWith("//")) clean = "https:" + clean;
-            else if (/\./.test(clean) && !/\s/.test(clean)) clean = "https://" + clean;
-          }
           const myN = (NS.Sync && NS.Sync.getDisplayName(chatId, NS.Api.getMyGuid())) || "Участник";
+          const isDataOrLocal = /^data:audio\//i.test(clean) || clean.startsWith("tc-local://") || clean.startsWith("search://");
+          const looksLikeUrl = isDataOrLocal || /^https?:\/\//i.test(clean) || clean.startsWith("//") || (/^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(clean) && !/\s/.test(clean));
+          if (!looksLikeUrl) {
+            // Plain text song search ("Artist - Title")
+            const customTitle = String(title || "").trim() || clean;
+            const tid = fixedId || uid();
+            this._sendOp(chatId, "dj", {
+              a: "add",
+              autoPlay: d.queue.length === 0,
+              track: { id: tid, title: customTitle, autoTitle: false, url: "search://" + encodeURIComponent(clean), addedByGuid: NS.Api.getMyGuid(), addedByName: myN }
+            });
+            if (urlIn) urlIn.value = "";
+            if (titleIn) titleIn.value = "";
+            render();
+            return;
+          }
+          if (!isDataOrLocal && !/^https?:\/\//i.test(clean)) {
+            if (clean.startsWith("//")) clean = "https:" + clean;
+            else clean = "https://" + clean;
+          }
+
+          // Auto-detect playlists & music platforms (Spotify, Yandex Music, SoundCloud sets, VK Music, YouTube playlists)
+          const mayBePlaylist = !isDataOrLocal && (
+            /open\.spotify\.com\//i.test(clean) ||
+            /music\.yandex\./i.test(clean) ||
+            /soundcloud\.com\/.+\/sets\//i.test(clean) ||
+            /vk\.com\/(music\/|audio)/i.test(clean) ||
+            /[?&]list=[A-Za-z0-9_-]{8,}/i.test(clean)
+          );
+          if (mayBePlaylist && NS.Api && typeof NS.Api.nativeMediaResolvePlaylist === "function") {
+            const addBtn = containerEl.querySelector("#tc-dj-add");
+            if (addBtn) { addBtn.disabled = true; addBtn.textContent = "⏳..."; }
+            NS.UI && NS.UI.toast && NS.UI.toast("Загружаю плейлист...", "info");
+            try {
+              const pl = await NS.Api.nativeMediaResolvePlaylist(clean);
+              if (pl && pl.ok && Array.isArray(pl.tracks) && pl.tracks.length > 0) {
+                const tracks = pl.tracks.map((tr) => ({
+                  id: uid(),
+                  title: tr.title || tr.searchQuery || "Трек",
+                  autoTitle: false,
+                  url: tr.url || ("search://" + encodeURIComponent(tr.searchQuery || tr.title || "")),
+                  addedByGuid: NS.Api.getMyGuid(),
+                  addedByName: myN
+                }));
+                // Send in batches of 35 so console message size stays compact
+                const wasEmpty = d.queue.length === 0;
+                for (let i = 0; i < tracks.length; i += 35) {
+                  this._sendOp(chatId, "dj", {
+                    a: "add_many",
+                    autoPlay: wasEmpty && i === 0,
+                    tracks: tracks.slice(i, i + 35)
+                  });
+                }
+                if (urlIn) urlIn.value = "";
+                if (titleIn) titleIn.value = "";
+                NS.UI && NS.UI.toast && NS.UI.toast(`Добавлено ${tracks.length} трек(ов)${pl.title ? ` из «${pl.title}»` : ` (${pl.provider})`}`, "success");
+                render();
+                return;
+              }
+            } catch {} finally {
+              if (addBtn) { addBtn.disabled = false; addBtn.textContent = "+ Добавить"; }
+            }
+          }
+
           const customTitle = String(title || "").trim();
           const guessTitle = customTitle || clean.split("/").pop().split("?")[0].slice(0, 48) || "Трек";
           const tid = fixedId || uid();
@@ -3103,6 +3581,8 @@
             autoPlay: d.queue.length === 0,
             track: { id: tid, title: guessTitle, autoTitle: !customTitle, url: clean, addedByGuid: NS.Api.getMyGuid(), addedByName: myN }
           });
+          if (urlIn) urlIn.value = "";
+          if (titleIn) titleIn.value = "";
           render();
         };
 
@@ -3110,6 +3590,8 @@
         const titleIn = containerEl.querySelector("#tc-dj-title");
         containerEl.querySelector("#tc-dj-add").onclick = () => addTrack(urlIn.value, titleIn.value);
         if (urlIn) urlIn.onkeydown = (ev) => { if (ev.key === "Enter") addTrack(urlIn.value, titleIn.value); };
+        const clearBtn = containerEl.querySelector("#tc-dj-clear");
+        if (clearBtn) clearBtn.onclick = () => { this._sendOp(chatId, "dj", { a: "clear" }); render(); };
         containerEl.querySelector("#tc-dj-file-btn").onclick = () => containerEl.querySelector("#tc-dj-file").click();
         containerEl.querySelector("#tc-dj-file").onchange = (e) => {
           const f = e.target.files && e.target.files[0];

@@ -186,9 +186,11 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                                 };
                                 bool isAsyncNetRoute =
                                     path == "/api/media/resolve" ||
+                                    path == "/api/media/resolve-playlist" ||
                                     path == "/api/media/chunk" ||
                                     path == "/api/fetch-image" ||
                                     path == "/api/updater/check" ||
+                                    path == "/api/telemost/update-check" ||
                                     path == "/api/stats/users";
                                 if (isAsyncNetRoute) {
                                     std::thread([this, path, bodyJson, sendReply]() {

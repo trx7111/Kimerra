@@ -13,15 +13,7 @@
 namespace {
 
 bool shouldIncludeRuntimeFile(const std::string& relLower) {
-    if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe" ||
-        relLower == "kimerra.exe" || relLower == "kimerraportable.exe" || relLower == "kimerraportablestub.exe") return false;
-    if (relLower == "yandextelemostupdateservice.exe" || relLower == "service_update.exe" || relLower == "updater.exe") return false;
-    if (relLower.rfind("yandex\\telemetry", 0) == 0 || relLower == ".kimerra_build_cwd") return false;
-    if (relLower.size() >= 4) {
-        std::string ext = relLower.substr(relLower.size() - 4);
-        if (ext == ".tmp" || ext == ".log" || ext == ".bak") return false;
-    }
-    return true;
+    return tc::prt::shouldIncludeTrimmedTelemostRuntime(relLower);
 }
 
 } // namespace
@@ -88,7 +80,7 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<uint8_t> archiveBytes;
     uint32_t rtCrc = 0, fileCount = 0;
     uint64_t rawBytes = 0;
-    if (!tc::prt::writeChunkedArchive(srcDir, shouldIncludeRuntimeFile, archiveBytes, rtCrc, rawBytes, fileCount)) {
+    if (!tc::prt::writeChunkedArchive(srcDir, shouldIncludeRuntimeFile, archiveBytes, rtCrc, rawBytes, fileCount, nullptr, true)) {
         std::fwprintf(stderr, L"Archive compression failed!\n");
         return 4;
     }

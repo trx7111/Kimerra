@@ -13,6 +13,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "json_util.h"
@@ -394,6 +395,32 @@ inline void collectFilesRecursive(
     FindClose(hFind);
 }
 
+// Shared zero-functional-loss runtime filter for packing & Zero-Trace Telemost updates.
+// Keeps ALL Qt6/Chromium/WebRTC/audio/video/virtual-bg DLLs + RU/EN locales & spellcheck;
+// trims ~53 MB of unused foreign WebEngine locale packs, Turkish dictionary, visual DevTools UI, and QML debuggers.
+inline bool shouldIncludeTrimmedTelemostRuntime(const std::string& relLower) {
+    if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe" ||
+        relLower == "kimerra.exe" || relLower == "kimerraportable.exe" || relLower == "kimerraportablestub.exe") return false;
+    if (relLower == "yandextelemostupdateservice.exe" || relLower == "service_update.exe" || relLower == "updater.exe") return false;
+    if (relLower.rfind("yandex\\telemetry", 0) == 0 || relLower == ".kimerra_build_cwd") return false;
+    if (relLower == "qmltooling" || relLower.rfind("qmltooling\\", 0) == 0) return false;
+    if (relLower == "resources\\qtwebengine_devtools_resources.pak") return false;
+    if (relLower == "qtwebengine_dictionaries\\tr-tr.bdic") return false;
+    // Verified zero static imports: DirectML is delay-loaded by onnxruntime (falls back cleanly to CPU / system DirectML),
+    // dxcompiler/dxil are DirectML shader compilers only, and Qt6Pdf is completely unreferenced by Telemost.
+    if (relLower == "directml.dll" || relLower == "dxcompiler.dll" || relLower == "dxil.dll" ||
+        relLower == "qt6pdf.dll" || relLower == "imageformats\\qpdf.dll") return false;
+    if (relLower.rfind("translations\\qtwebengine_locales\\", 0) == 0) {
+        std::string fname = relLower.substr(std::strlen("translations\\qtwebengine_locales\\"));
+        if (fname != "ru.pak" && fname != "en-us.pak" && fname != "en-gb.pak") return false;
+    }
+    if (relLower.size() >= 4) {
+        std::string ext = relLower.substr(relLower.size() - 4);
+        if (ext == ".tmp" || ext == ".log" || ext == ".bak") return false;
+    }
+    return true;
+}
+
 inline bool writeChunkedArchive(
     const std::wstring& sourceDir,
     const std::function<bool(const std::string& relLower)>& filterFn,
@@ -401,7 +428,8 @@ inline bool writeChunkedArchive(
     uint32_t& outCrc,
     uint64_t& outRawBytes,
     uint32_t& outFileCount,
-    const std::function<void(int percent)>& onProgress = nullptr
+    const std::function<void(int percent)>& onProgress = nullptr,
+    bool useHighCompression = false
 ) {
     outArchiveBytes.clear();
     outCrc = 0;
@@ -412,13 +440,29 @@ inline bool writeChunkedArchive(
     collectFilesRecursive(sourceDir, L"", filterFn, entries);
     outFileCount = static_cast<uint32_t>(entries.size());
 
+    // Sort entries by extension then size so similar PE/data files sit adjacent for superior solid LZMS ratio
+    if (useHighCompression) {
+        std::sort(entries.begin(), entries.end(), [](const ArchiveEntry& a, const ArchiveEntry& b) {
+            auto extOf = [](const std::string& s) {
+                size_t dot = s.find_last_of('.');
+                return dot == std::string::npos ? std::string() : s.substr(dot);
+            };
+            std::string ea = extOf(a.relPathUtf8), eb = extOf(b.relPathUtf8);
+            if (ea != eb) return ea < eb;
+            return a.size > b.size;
+        });
+    }
+
     // Build raw serialized stream of all entries
     std::vector<uint8_t> rawStream;
+    uint64_t estTotal = 0;
+    for (const auto& e : entries) estTotal += 10 + e.relPathUtf8.size() + e.size;
+    rawStream.reserve(static_cast<size_t>(estTotal));
     size_t readDone = 0;
     for (const auto& e : entries) {
         ++readDone;
         if (onProgress && !entries.empty() && (readDone % 8 == 0 || readDone == entries.size())) {
-            onProgress(static_cast<int>((readDone * 40) / entries.size()));
+            onProgress(static_cast<int>((readDone * 25) / entries.size()));
         }
         HANDLE hf = CreateFileW(e.absPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf == INVALID_HANDLE_VALUE) continue;
@@ -442,7 +486,7 @@ inline bool writeChunkedArchive(
     }
 
     outRawBytes = rawStream.size();
-    const size_t CHUNK_SZ = 8 * 1024 * 1024;
+    const size_t CHUNK_SZ = useHighCompression ? (48 * 1024 * 1024) : (8 * 1024 * 1024);
     uint32_t chunkCount = rawStream.empty() ? 0 : static_cast<uint32_t>((rawStream.size() + CHUNK_SZ - 1) / CHUNK_SZ);
 
     std::vector<uint32_t> chunkRawSizes(chunkCount, 0);
@@ -450,7 +494,9 @@ inline bool writeChunkedArchive(
     std::atomic<uint32_t> nextChunk{0};
     std::atomic<uint32_t> doneChunks{0};
     std::atomic<bool> compFailed{false};
-    unsigned nThreads = (std::max)(1u, (std::min)(8u, chunkCount));
+    unsigned hw = std::thread::hardware_concurrency();
+    unsigned maxT = useHighCompression ? (std::min)(4u, hw ? hw : 4u) : 8u;
+    unsigned nThreads = (std::max)(1u, (std::min)(maxT, chunkCount));
     std::vector<std::thread> workers;
     workers.reserve(nThreads);
     for (unsigned ti = 0; ti < nThreads; ++ti) {
@@ -461,24 +507,29 @@ inline bool writeChunkedArchive(
                 size_t start = static_cast<size_t>(ci) * CHUNK_SZ;
                 size_t len = (std::min)(CHUNK_SZ, rawStream.size() - start);
                 chunkRawSizes[ci] = static_cast<uint32_t>(len);
-                if (!compressFastBuffer(rawStream.data() + start, len, compChunks[ci])) {
+                bool okC = useHighCompression
+                    ? compressLzmsBuffer(rawStream.data() + start, len, compChunks[ci])
+                    : compressFastBuffer(rawStream.data() + start, len, compChunks[ci]);
+                if (!okC) {
                     compFailed.store(true);
                     break;
                 }
                 uint32_t dc = doneChunks.fetch_add(1) + 1;
                 if (onProgress && chunkCount > 0) {
-                    onProgress(40 + static_cast<int>((dc * 55) / chunkCount));
+                    onProgress(25 + static_cast<int>((dc * 70) / chunkCount));
                 }
             }
         });
     }
     for (auto& w : workers) w.join();
+    std::vector<uint8_t>().swap(rawStream); // free raw buffer immediately to keep peak RAM lean
     if (compFailed.load()) return false;
 
+    const char* magicPtr = useHighCompression ? ARCHIVE_MAGIC : ARCHIVE_MAGIC_FAST;
     size_t totalArchSz = 16;
     for (uint32_t ci = 0; ci < chunkCount; ++ci) totalArchSz += 8 + compChunks[ci].size();
     outArchiveBytes.reserve(totalArchSz);
-    outArchiveBytes.insert(outArchiveBytes.end(), ARCHIVE_MAGIC_FAST, ARCHIVE_MAGIC_FAST + 8);
+    outArchiveBytes.insert(outArchiveBytes.end(), magicPtr, magicPtr + 8);
     outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&outFileCount), reinterpret_cast<const uint8_t*>(&outFileCount) + 4);
     outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&chunkCount), reinterpret_cast<const uint8_t*>(&chunkCount) + 4);
 
@@ -488,12 +539,14 @@ inline bool writeChunkedArchive(
         outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&r32), reinterpret_cast<const uint8_t*>(&r32) + 4);
         outArchiveBytes.insert(outArchiveBytes.end(), reinterpret_cast<const uint8_t*>(&c32), reinterpret_cast<const uint8_t*>(&c32) + 4);
         outArchiveBytes.insert(outArchiveBytes.end(), compChunks[ci].begin(), compChunks[ci].end());
+        std::vector<uint8_t>().swap(compChunks[ci]);
     }
     outCrc = crc32Update(0, outArchiveBytes.data(), outArchiveBytes.size());
     if (onProgress) onProgress(100);
     return true;
 }
 
+// Memory-lean bounded-batch streaming extractor: keeps peak RAM ~100-130 MB instead of ~1.2 GB!
 inline bool extractChunkedArchiveFromHandle(
     HANDLE hFile,
     uint64_t offset,
@@ -507,164 +560,194 @@ inline bool extractChunkedArchiveFromHandle(
     li.QuadPart = static_cast<LONGLONG>(offset);
     if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN)) return false;
 
-    std::vector<uint8_t> arch(static_cast<size_t>(size));
-    uint64_t remain = size;
-    size_t pos = 0;
+    uint64_t bytesReadTotal = 0;
     uint32_t runningCrc = 0;
-    while (remain > 0) {
-        DWORD toRead = static_cast<DWORD>((std::min<uint64_t>)(remain, 8 * 1024 * 1024));
-        DWORD rd = 0;
-        if (!ReadFile(hFile, arch.data() + pos, toRead, &rd, nullptr) || rd == 0) return false;
-        if (expectedCrc != 0) {
-            runningCrc = crc32Update(runningCrc, arch.data() + pos, rd);
+    auto readExact = [&](void* dst, size_t len) -> bool {
+        if (bytesReadTotal + len > size) return false;
+        auto* p = static_cast<uint8_t*>(dst);
+        size_t rem = len;
+        while (rem > 0) {
+            DWORD toRead = static_cast<DWORD>((std::min<size_t>)(rem, 4 * 1024 * 1024));
+            DWORD rd = 0;
+            if (!ReadFile(hFile, p, toRead, &rd, nullptr) || rd == 0) return false;
+            if (expectedCrc != 0) runningCrc = crc32Update(runningCrc, p, rd);
+            p += rd;
+            rem -= rd;
+            bytesReadTotal += rd;
         }
-        pos += rd;
-        remain -= rd;
-        if (onProgress && size > 0) {
-            onProgress(1 + static_cast<int>((pos * 19) / size));
-        }
-    }
-    if (expectedCrc != 0 && runningCrc != expectedCrc) {
-        return false;
-    }
-    bool isFast = (std::memcmp(arch.data(), ARCHIVE_MAGIC_FAST, 8) == 0);
-    bool isLegacy = (std::memcmp(arch.data(), ARCHIVE_MAGIC, 8) == 0);
+        return true;
+    };
+
+    uint8_t hdr16[16]{};
+    if (!readExact(hdr16, 16)) return false;
+    bool isFast = (std::memcmp(hdr16, ARCHIVE_MAGIC_FAST, 8) == 0);
+    bool isLegacy = (std::memcmp(hdr16, ARCHIVE_MAGIC, 8) == 0);
     if (!isFast && !isLegacy) return false;
 
     uint32_t fileCount = 0, chunkCount = 0;
-    std::memcpy(&fileCount, arch.data() + 8, 4);
-    std::memcpy(&chunkCount, arch.data() + 12, 4);
-
-    size_t ap = 16;
-    struct ChunkSlice { uint32_t rawSz; uint32_t compSz; size_t compOff; };
-    std::vector<ChunkSlice> chunks(chunkCount);
-    uint64_t totalRawExpected = 0;
-    for (uint32_t ci = 0; ci < chunkCount; ++ci) {
-        if (ap + 8 > arch.size()) return false;
-        uint32_t r32 = 0, c32 = 0;
-        std::memcpy(&r32, arch.data() + ap, 4);
-        std::memcpy(&c32, arch.data() + ap + 4, 4);
-        ap += 8;
-        if (ap + c32 > arch.size()) return false;
-        chunks[ci] = { r32, c32, ap };
-        totalRawExpected += r32;
-        ap += c32;
-    }
-
-    std::vector<std::vector<uint8_t>> decChunks(chunkCount);
-    std::atomic<uint32_t> nextChunk{0};
-    std::atomic<uint32_t> doneChunks{0};
-    std::atomic<bool> decFailed{false};
-    unsigned nThreads = (std::max)(1u, (std::min)(8u, chunkCount));
-    std::vector<std::thread> workers;
-    workers.reserve(nThreads);
-    for (unsigned ti = 0; ti < nThreads; ++ti) {
-        workers.emplace_back([&]() {
-            while (!decFailed.load()) {
-                uint32_t ci = nextChunk.fetch_add(1);
-                if (ci >= chunkCount) break;
-                bool okDec = isFast
-                    ? decompressFastBuffer(arch.data() + chunks[ci].compOff, chunks[ci].compSz, chunks[ci].rawSz, decChunks[ci])
-                    : decompressLzmsBuffer(arch.data() + chunks[ci].compOff, chunks[ci].compSz, chunks[ci].rawSz, decChunks[ci]);
-                if (!okDec) {
-                    decFailed.store(true);
-                    break;
-                }
-                uint32_t dc = doneChunks.fetch_add(1) + 1;
-                if (onProgress && chunkCount > 0) {
-                    onProgress(20 + static_cast<int>((dc * 36) / chunkCount));
-                }
-            }
-        });
-    }
-    for (auto& w : workers) w.join();
-    if (decFailed.load()) return false;
-
-    std::vector<uint8_t> rawStream;
-    rawStream.reserve(static_cast<size_t>(totalRawExpected));
-    for (uint32_t ci = 0; ci < chunkCount; ++ci) {
-        rawStream.insert(rawStream.end(), decChunks[ci].begin(), decChunks[ci].end());
-        std::vector<uint8_t>().swap(decChunks[ci]);
-    }
+    std::memcpy(&fileCount, hdr16 + 8, 4);
+    std::memcpy(&chunkCount, hdr16 + 12, 4);
 
     ensureDirectoryTree(destDir);
-    struct ParsedFile { std::wstring outPath; size_t dataOff; uint64_t size; };
-    std::vector<ParsedFile> files;
-    files.reserve(fileCount);
-    std::vector<std::wstring> dirsToEnsure;
-    uint64_t totalFileBytes = 0;
-    size_t rp = 0;
-    while (rp + 2 <= rawStream.size()) {
-        uint16_t pLen = 0;
-        std::memcpy(&pLen, rawStream.data() + rp, 2);
-        rp += 2;
-        if (rp + pLen + 8 > rawStream.size()) return false;
-        std::string relUtf8(reinterpret_cast<const char*>(rawStream.data() + rp), pLen);
-        rp += pLen;
-        uint64_t fSize = 0;
-        std::memcpy(&fSize, rawStream.data() + rp, 8);
-        rp += 8;
-        if (rp + fSize > rawStream.size()) return false;
+    std::unordered_set<std::wstring> createdDirs;
+    createdDirs.insert(destDir);
 
-        std::wstring outPath = destDir + L"\\" + utf8ToWide(relUtf8);
-        size_t slash = outPath.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) dirsToEnsure.push_back(outPath.substr(0, slash));
-        files.push_back({ std::move(outPath), rp, fSize });
-        totalFileBytes += fSize;
-        rp += static_cast<size_t>(fSize);
-    }
+    enum class ParseState { ReadPLen, ReadPath, ReadFSize, WriteData };
+    ParseState pState = ParseState::ReadPLen;
+    std::vector<uint8_t> tmpBuf;
+    uint16_t curPLen = 0;
+    std::string curRelUtf8;
+    uint64_t curFRem = 0;
+    HANDLE curHf = INVALID_HANDLE_VALUE;
 
-    std::sort(dirsToEnsure.begin(), dirsToEnsure.end());
-    dirsToEnsure.erase(std::unique(dirsToEnsure.begin(), dirsToEnsure.end()), dirsToEnsure.end());
-    for (const auto& d : dirsToEnsure) {
-        ensureDirectoryTree(d);
-    }
+    auto closeCurFile = [&]() {
+        if (curHf != INVALID_HANDLE_VALUE) {
+            CloseHandle(curHf);
+            curHf = INVALID_HANDLE_VALUE;
+        }
+    };
 
-    std::atomic<size_t> nextFile{0};
-    std::atomic<uint64_t> bytesWritten{0};
-    std::atomic<int> lastPct{56};
-    std::atomic<bool> writeFailed{false};
-    unsigned nWrite = (std::max)(1u, (std::min)(2u, static_cast<unsigned>(files.size())));
-    std::vector<std::thread> wThreads;
-    wThreads.reserve(nWrite);
-    for (unsigned wi = 0; wi < nWrite; ++wi) {
-        wThreads.emplace_back([&]() {
-            while (!writeFailed.load()) {
-                size_t idx = nextFile.fetch_add(1);
-                if (idx >= files.size()) break;
-                const auto& pf = files[idx];
-                HANDLE hf = CreateFileW(pf.outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (hf == INVALID_HANDLE_VALUE) {
-                    writeFailed.store(true);
-                    break;
+    auto feedBytes = [&](const uint8_t* data, size_t len) -> bool {
+        size_t pos = 0;
+        while (pos < len) {
+            if (pState == ParseState::ReadPLen) {
+                size_t need = 2 - tmpBuf.size();
+                size_t take = (std::min)(need, len - pos);
+                tmpBuf.insert(tmpBuf.end(), data + pos, data + pos + take);
+                pos += take;
+                if (tmpBuf.size() == 2) {
+                    std::memcpy(&curPLen, tmpBuf.data(), 2);
+                    tmpBuf.clear();
+                    curRelUtf8.clear();
+                    curRelUtf8.reserve(curPLen);
+                    pState = ParseState::ReadPath;
                 }
-                uint64_t fRem = pf.size;
-                size_t fOff = pf.dataOff;
-                while (fRem > 0) {
-                    DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(fRem, 4 * 1024 * 1024));
-                    DWORD wr = 0;
-                    if (!WriteFile(hf, rawStream.data() + fOff, chunk, &wr, nullptr) || wr != chunk) {
-                        writeFailed.store(true);
-                        break;
-                    }
-                    fOff += wr;
-                    fRem -= wr;
-                    uint64_t bw = bytesWritten.fetch_add(wr) + wr;
-                    if (onProgress && totalFileBytes > 0) {
-                        int pct = 56 + static_cast<int>((bw * 44) / totalFileBytes);
-                        int prev = lastPct.load();
-                        if (pct > prev && lastPct.compare_exchange_weak(prev, pct)) {
-                            onProgress(pct);
+            } else if (pState == ParseState::ReadPath) {
+                size_t need = curPLen - curRelUtf8.size();
+                size_t take = (std::min)(need, len - pos);
+                curRelUtf8.append(reinterpret_cast<const char*>(data + pos), take);
+                pos += take;
+                if (curRelUtf8.size() == curPLen) {
+                    tmpBuf.clear();
+                    pState = ParseState::ReadFSize;
+                }
+            } else if (pState == ParseState::ReadFSize) {
+                size_t need = 8 - tmpBuf.size();
+                size_t take = (std::min)(need, len - pos);
+                tmpBuf.insert(tmpBuf.end(), data + pos, data + pos + take);
+                pos += take;
+                if (tmpBuf.size() == 8) {
+                    uint64_t fSize = 0;
+                    std::memcpy(&fSize, tmpBuf.data(), 8);
+                    tmpBuf.clear();
+                    std::wstring outPath = destDir + L"\\" + utf8ToWide(curRelUtf8);
+                    size_t slash = outPath.find_last_of(L"\\/");
+                    if (slash != std::wstring::npos) {
+                        std::wstring dir = outPath.substr(0, slash);
+                        if (createdDirs.find(dir) == createdDirs.end()) {
+                            ensureDirectoryTree(dir);
+                            createdDirs.insert(std::move(dir));
                         }
                     }
+                    curHf = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (curHf == INVALID_HANDLE_VALUE) return false;
+                    if (fSize == 0) {
+                        closeCurFile();
+                        pState = ParseState::ReadPLen;
+                    } else {
+                        curFRem = fSize;
+                        pState = ParseState::WriteData;
+                    }
                 }
-                CloseHandle(hf);
+            } else { // WriteData
+                size_t take = static_cast<size_t>((std::min<uint64_t>)(curFRem, len - pos));
+                const uint8_t* wp = data + pos;
+                size_t wrem = take;
+                while (wrem > 0) {
+                    DWORD wchunk = static_cast<DWORD>((std::min<size_t>)(wrem, 4 * 1024 * 1024));
+                    DWORD wr = 0;
+                    if (!WriteFile(curHf, wp, wchunk, &wr, nullptr) || wr != wchunk) {
+                        closeCurFile();
+                        return false;
+                    }
+                    wp += wr;
+                    wrem -= wr;
+                }
+                pos += take;
+                curFRem -= take;
+                if (curFRem == 0) {
+                    closeCurFile();
+                    pState = ParseState::ReadPLen;
+                }
             }
-        });
+        }
+        return true;
+    };
+
+    const uint32_t BATCH = isFast ? 4u : 2u;
+    uint32_t doneChunks = 0;
+    for (uint32_t bStart = 0; bStart < chunkCount; bStart += BATCH) {
+        uint32_t bCount = (std::min)(BATCH, chunkCount - bStart);
+        std::vector<uint32_t> rawSzs(bCount, 0);
+        std::vector<std::vector<uint8_t>> compBatch(bCount);
+        for (uint32_t bi = 0; bi < bCount; ++bi) {
+            uint8_t chdr[8]{};
+            if (!readExact(chdr, 8)) { closeCurFile(); return false; }
+            uint32_t r32 = 0, c32 = 0;
+            std::memcpy(&r32, chdr, 4);
+            std::memcpy(&c32, chdr + 4, 4);
+            rawSzs[bi] = r32;
+            compBatch[bi].resize(c32);
+            if (c32 > 0 && !readExact(compBatch[bi].data(), c32)) { closeCurFile(); return false; }
+        }
+
+        std::vector<std::vector<uint8_t>> decBatch(bCount);
+        std::atomic<bool> batchFailed{false};
+        if (bCount == 1) {
+            bool okDec = isFast
+                ? decompressFastBuffer(compBatch[0].data(), compBatch[0].size(), rawSzs[0], decBatch[0])
+                : decompressLzmsBuffer(compBatch[0].data(), compBatch[0].size(), rawSzs[0], decBatch[0]);
+            if (!okDec) batchFailed.store(true);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(bCount);
+            for (uint32_t bi = 0; bi < bCount; ++bi) {
+                workers.emplace_back([&, bi]() {
+                    bool okDec = isFast
+                        ? decompressFastBuffer(compBatch[bi].data(), compBatch[bi].size(), rawSzs[bi], decBatch[bi])
+                        : decompressLzmsBuffer(compBatch[bi].data(), compBatch[bi].size(), rawSzs[bi], decBatch[bi]);
+                    if (!okDec) batchFailed.store(true);
+                });
+            }
+            for (auto& w : workers) w.join();
+        }
+        compBatch.clear();
+        if (batchFailed.load()) { closeCurFile(); return false; }
+
+        for (uint32_t bi = 0; bi < bCount; ++bi) {
+            if (!feedBytes(decBatch[bi].data(), decBatch[bi].size())) {
+                closeCurFile();
+                return false;
+            }
+            std::vector<uint8_t>().swap(decBatch[bi]);
+            ++doneChunks;
+            if (onProgress && chunkCount > 0) {
+                onProgress(2 + static_cast<int>((doneChunks * 96) / chunkCount));
+            }
+        }
     }
-    for (auto& wt : wThreads) wt.join();
-    if (!writeFailed.load() && onProgress) onProgress(100);
-    return !writeFailed.load();
+
+    closeCurFile();
+    if (pState != ParseState::ReadPLen || !tmpBuf.empty()) {
+        deleteDirRecursiveSafe(destDir);
+        return false;
+    }
+    if (expectedCrc != 0 && runningCrc != expectedCrc) {
+        deleteDirRecursiveSafe(destDir);
+        return false;
+    }
+    if (onProgress) onProgress(100);
+    return true;
 }
 
 } // namespace tc::prt

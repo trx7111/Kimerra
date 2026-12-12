@@ -11,6 +11,8 @@
 #include <cstring>
 #include <vector>
 
+#pragma comment(lib, "version.lib")
+
 namespace tc {
 
 namespace {
@@ -65,7 +67,7 @@ bool httpGetHttps(const std::wstring& url, std::string& outBody, int& outStatus)
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -115,7 +117,7 @@ bool httpGetWebRedirectLocation(const std::wstring& url, std::string& outLocatio
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 5000, 5000, 6000, 8000);
     DWORD noRedir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -247,6 +249,7 @@ bool isAllowedDownloadUrl(const std::string& url) {
 
 UpdaterManager::~UpdaterManager() {
     if (worker_.joinable()) worker_.detach();
+    if (tmWorker_.joinable()) tmWorker_.detach();
 }
 
 std::string UpdaterManager::checkLatestJson() {
@@ -369,6 +372,7 @@ std::string UpdaterManager::checkLatestJson() {
 std::string UpdaterManager::getProgressJson() {
     std::lock_guard<std::mutex> lk(mtx_);
     return std::string("{\"ok\":true,\"state\":") + jsonEscape(state_) +
+           ",\"detail\":" + jsonEscape(detail_) +
            ",\"downloadedBytes\":" + std::to_string(downloadedBytes_) +
            ",\"totalBytes\":" + std::to_string(totalBytes_) +
            ",\"percent\":" + std::to_string(percent_) +
@@ -453,7 +457,7 @@ std::string UpdaterManager::queryUniqueUsersJson(bool alreadyClaimed, const std:
 std::string UpdaterManager::startDownloadAndApply(
     const std::string& downloadUrl,
     std::function<void()> requestAppQuit,
-    std::function<bool(const std::wstring&)> preparePortableUpdateFn
+    std::function<bool(const std::wstring&, std::function<void(int)>)> preparePortableUpdateFn
 ) {
     if (!isAllowedDownloadUrl(downloadUrl)) {
         return R"({"ok":false,"error":"Untrusted download URL"})";
@@ -464,6 +468,7 @@ std::string UpdaterManager::startDownloadAndApply(
     {
         std::lock_guard<std::mutex> lk(mtx_);
         state_ = "downloading";
+        detail_ = "\u0421\u043a\u0430\u0447\u0438\u0432\u0430\u043d\u0438\u0435 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u0441 GitHub...";
         downloadedBytes_ = 0;
         totalBytes_ = 0;
         percent_ = 0;
@@ -508,7 +513,7 @@ std::string UpdaterManager::startDownloadAndApply(
             uc.lpszUrlPath = path;
             uc.dwUrlPathLength = 2047;
             if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) return false;
-            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
             if (!hSess) return false;
             WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 30000);
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -565,7 +570,7 @@ std::string UpdaterManager::startDownloadAndApply(
             if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
                 return false;
             }
-            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
             if (!hSess) return false;
             WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -617,8 +622,13 @@ std::string UpdaterManager::startDownloadAndApply(
                                     totalDownloaded += wr;
                                     std::lock_guard<std::mutex> lk(mtx_);
                                     downloadedBytes_ = totalDownloaded;
+                                    const uint64_t dlCap = preparePortableUpdateFn ? 72 : 95;
                                     if (totalBytes_ > 0) {
-                                        percent_ = static_cast<int>((std::min<uint64_t>)(99, (downloadedBytes_ * 100) / totalBytes_));
+                                        percent_ = static_cast<int>((std::min<uint64_t>)(dlCap, (downloadedBytes_ * dlCap) / totalBytes_));
+                                    } else {
+                                        // Smooth asymptotic estimate if Content-Length was omitted
+                                        uint64_t est = (downloadedBytes_ * dlCap) / (downloadedBytes_ + 2 * 1024 * 1024);
+                                        percent_ = static_cast<int>((std::min<uint64_t>)(dlCap - 1, est));
                                     }
                                 }
                                 CloseHandle(hFile);
@@ -682,14 +692,25 @@ std::string UpdaterManager::startDownloadAndApply(
             }
         }
 
+        if (preparePortableUpdateFn) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                state_ = "preparing";
+                detail_ = "\u041f\u0435\u0440\u0435\u043d\u043e\u0441 \u043f\u0440\u043e\u0444\u0438\u043b\u044f \u0438 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...";
+                percent_ = 72;
+            }
+            preparePortableUpdateFn(tempExe, [this](int subPct) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                int clamped = (std::max)(0, (std::min)(100, subPct));
+                percent_ = 72 + (clamped * 26) / 100;
+            });
+        }
+
         {
             std::lock_guard<std::mutex> lk(mtx_);
             state_ = "applying";
+            detail_ = "\u041f\u0440\u0438\u043c\u0435\u043d\u0435\u043d\u0438\u0435 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u0438 \u043f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u043a...";
             percent_ = 100;
-        }
-
-        if (preparePortableUpdateFn) {
-            preparePortableUpdateFn(tempExe);
         }
 
         wchar_t selfPath[MAX_PATH]{};
@@ -769,6 +790,329 @@ std::string UpdaterManager::startDownloadAndApply(
 
         if (requestAppQuit) requestAppQuit();
         busy_.store(false);
+    });
+
+    return R"({"ok":true})";
+}
+
+namespace {
+
+void parseVer4Upd(const std::string& v, int out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    int idx = 0;
+    size_t i = 0;
+    while (i < v.size() && idx < 4) {
+        if (v[i] >= '0' && v[i] <= '9') {
+            int val = 0;
+            while (i < v.size() && v[i] >= '0' && v[i] <= '9') { val = val * 10 + (v[i] - '0'); ++i; }
+            out[idx++] = val;
+        } else { ++i; }
+    }
+}
+
+int compareVer4Upd(const std::string& a, const std::string& b) {
+    int pa[4]{}, pb[4]{};
+    parseVer4Upd(a, pa);
+    parseVer4Upd(b, pb);
+    for (int i = 0; i < 4; ++i) {
+        if (pa[i] != pb[i]) return (pa[i] > pb[i]) ? 1 : -1;
+    }
+    return 0;
+}
+
+bool isTrustedYandexMsiUrl(const std::string& url) {
+    return url.rfind("https://disk.cdn.yandex.net/", 0) == 0 ||
+           url.rfind("https://downloader.disk.yandex.", 0) == 0 ||
+           url.rfind("https://cloud-api.yandex.net/", 0) == 0;
+}
+
+std::string readPeFileVersionStr(const std::wstring& exePath) {
+    if (exePath.empty()) return "";
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(exePath.c_str(), &dummy);
+    if (sz == 0) return "";
+    std::vector<uint8_t> data(sz);
+    if (!GetFileVersionInfoW(exePath.c_str(), 0, sz, data.data())) return "";
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT ffiLen = 0;
+    if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&ffi), &ffiLen) || !ffi) return "";
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                  HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
+                  HIWORD(ffi->dwFileVersionLS), LOWORD(ffi->dwFileVersionLS));
+    return buf;
+}
+
+std::string computeFileSha256Hex(const std::wstring& path) {
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return {};
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    std::string hex;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        DWORD objLen = 0, dl = 0;
+        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &dl, 0) == 0 && objLen > 0) {
+            std::vector<UCHAR> obj(objLen);
+            if (BCryptCreateHash(hAlg, &hHash, obj.data(), objLen, nullptr, 0, 0) == 0) {
+                std::vector<UCHAR> buf(256 * 1024);
+                DWORD rd = 0;
+                bool ioOk = true;
+                while (ReadFile(hf, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr)) {
+                    if (rd == 0) break;
+                    if (BCryptHashData(hHash, buf.data(), rd, 0) != 0) { ioOk = false; break; }
+                }
+                UCHAR digest[32]{};
+                if (ioOk && BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+                    static const char* kHex = "0123456789abcdef";
+                    for (int i = 0; i < 32; ++i) {
+                        hex.push_back(kHex[(digest[i] >> 4) & 0xF]);
+                        hex.push_back(kHex[digest[i] & 0xF]);
+                    }
+                }
+                BCryptDestroyHash(hHash);
+            }
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    CloseHandle(hf);
+    return hex;
+}
+
+} // namespace
+
+std::string UpdaterManager::checkTelemostPatchUpdateJson(const std::wstring& telemostExePath) {
+    std::string curVer = readPeFileVersionStr(telemostExePath);
+    HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.9.3.10846", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (!hSess) {
+        return std::string("{\"ok\":false,\"isPortable\":false,\"currentVersion\":") + jsonEscape(curVer) + ",\"error\":\"winhttp_init_failed\"}";
+    }
+    WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    std::string body;
+    int httpSt = 0;
+    HINTERNET hConn = WinHttpConnect(hSess, L"cloud-api.yandex.net", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (hConn) {
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", L"/v1/telemost/clients/v3-win64/installer?channel=stable",
+                                            nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE);
+        if (hReq) {
+            if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(hReq, nullptr)) {
+                DWORD st = 0, stSz = sizeof(st);
+                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &st, &stSz, nullptr);
+                httpSt = static_cast<int>(st);
+                DWORD avail = 0;
+                while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && body.size() < 256 * 1024) {
+                    std::vector<char> buf(avail);
+                    DWORD rd = 0;
+                    if (WinHttpReadData(hReq, buf.data(), avail, &rd) && rd > 0) body.append(buf.data(), rd);
+                    else break;
+                }
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSess);
+
+    if (httpSt != 200 || body.empty()) {
+        return std::string("{\"ok\":false,\"isPortable\":false,\"currentVersion\":") + jsonEscape(curVer) +
+               ",\"error\":\"yandex_api_http_" + std::to_string(httpSt) + "\"}";
+    }
+    std::string dlUrl = extractJsonString(body, "file");
+    std::string latestVer = extractJsonString(body, "version");
+    std::string sha256 = extractJsonString(body, "sha256");
+    uint64_t sizeBytes = extractJsonUint64(body, "size", 0);
+    bool hasUpd = !latestVer.empty() && !dlUrl.empty() && isTrustedYandexMsiUrl(dlUrl) &&
+                  (curVer.empty() || compareVer4Upd(latestVer, curVer) > 0);
+    return std::string("{\"ok\":true,\"isPortable\":false,\"currentVersion\":") + jsonEscape(curVer) +
+           ",\"latestVersion\":" + jsonEscape(latestVer) +
+           ",\"hasUpdate\":" + (hasUpd ? "true" : "false") +
+           ",\"downloadUrl\":" + jsonEscape(dlUrl) +
+           ",\"sha256\":" + jsonEscape(sha256) +
+           ",\"size\":" + std::to_string(sizeBytes) + "}";
+}
+
+std::string UpdaterManager::getTelemostPatchProgressJson() {
+    std::lock_guard<std::mutex> lk(tmMtx_);
+    return std::string("{\"ok\":true,\"state\":") + jsonEscape(tmState_) +
+           ",\"detail\":" + jsonEscape(tmDetail_) +
+           ",\"percent\":" + std::to_string(tmPercent_) +
+           ",\"downloadedBytes\":" + std::to_string(tmDownloadedBytes_) +
+           ",\"totalBytes\":" + std::to_string(tmTotalBytes_) +
+           ",\"error\":" + jsonEscape(tmErrorMsg_) + "}";
+}
+
+std::string UpdaterManager::startTelemostPatchUpdate(
+    const std::string& downloadUrl,
+    const std::string& expectedSha256,
+    std::function<void()> requestAppQuit
+) {
+    if (!isTrustedYandexMsiUrl(downloadUrl)) {
+        return R"({"ok":false,"error":"Untrusted Yandex installer URL"})";
+    }
+    if (tmBusy_.exchange(true)) {
+        return R"({"ok":false,"error":"Telemost update already in progress"})";
+    }
+    {
+        std::lock_guard<std::mutex> lk(tmMtx_);
+        tmState_ = "downloading";
+        tmDetail_ = "\u0421\u043a\u0430\u0447\u0438\u0432\u0430\u043d\u0438\u0435 \u043e\u0444\u0438\u0446\u0438\u0430\u043b\u044c\u043d\u043e\u0433\u043e \u043f\u0430\u043a\u0435\u0442\u0430 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...";
+        tmErrorMsg_.clear();
+        tmPercent_ = 0;
+        tmDownloadedBytes_ = 0;
+        tmTotalBytes_ = 0;
+    }
+    if (tmWorker_.joinable()) tmWorker_.join();
+
+    tmWorker_ = std::thread([this, downloadUrl, expectedSha256, requestAppQuit]() {
+        wchar_t tempDir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tempDir);
+        DWORD pid = GetCurrentProcessId();
+        std::wstring msiPath = std::wstring(tempDir) + L"ytc_tm_setup_" + std::to_wstring(pid) + L".msi";
+        auto fail = [&](const std::string& msg) {
+            DeleteFileW(msiPath.c_str());
+            std::lock_guard<std::mutex> lk(tmMtx_);
+            tmState_ = "error";
+            tmErrorMsg_ = msg;
+            tmBusy_.store(false);
+        };
+
+        std::wstring wurl = utf8ToWide(downloadUrl);
+        URL_COMPONENTSW uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t host[256]{}, urlPath[2048]{};
+        uc.lpszHostName = host; uc.dwHostNameLength = 255;
+        uc.lpszUrlPath = urlPath; uc.dwUrlPathLength = 2047;
+        if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+            return fail("\u041d\u0435\u043a\u043e\u0440\u0440\u0435\u043a\u0442\u043d\u044b\u0439 URL \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0430");
+        }
+        HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.9.3.10846", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        if (!hSess) return fail("\u041e\u0448\u0438\u0431\u043a\u0430 WinHTTP");
+        WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+        bool dlOk = false;
+        HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+        if (hConn) {
+            DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", urlPath, nullptr, nullptr, nullptr, flags);
+            if (hReq) {
+                if (WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(hReq, nullptr)) {
+                    DWORD st = 0, stSz = sizeof(st);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &st, &stSz, nullptr);
+                    uint64_t contentLen = 0;
+                    wchar_t clBuf[64]{};
+                    DWORD clSz = sizeof(clBuf);
+                    if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, clBuf, &clSz, nullptr)) {
+                        contentLen = _wcstoui64(clBuf, nullptr, 10);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(tmMtx_);
+                        tmTotalBytes_ = contentLen;
+                    }
+                    if (st >= 200 && st < 300) {
+                        HANDLE hMsi = CreateFileW(msiPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (hMsi != INVALID_HANDLE_VALUE) {
+                            std::vector<char> buf(131072);
+                            uint64_t got = 0;
+                            bool ioErr = false;
+                            while (true) {
+                                DWORD avail = 0;
+                                if (!WinHttpQueryDataAvailable(hReq, &avail)) { ioErr = true; break; }
+                                if (avail == 0) break;
+                                if (avail > buf.size()) avail = static_cast<DWORD>(buf.size());
+                                DWORD rd = 0;
+                                if (!WinHttpReadData(hReq, buf.data(), avail, &rd)) { ioErr = true; break; }
+                                if (rd == 0) break;
+                                DWORD wr = 0;
+                                if (!WriteFile(hMsi, buf.data(), rd, &wr, nullptr) || wr != rd) { ioErr = true; break; }
+                                got += wr;
+                                std::lock_guard<std::mutex> lk(tmMtx_);
+                                tmDownloadedBytes_ = got;
+                                if (contentLen > 0) tmPercent_ = static_cast<int>((std::min<uint64_t>)(86, (got * 86) / contentLen));
+                            }
+                            CloseHandle(hMsi);
+                            dlOk = !ioErr && got > 20 * 1024 * 1024 && (contentLen == 0 || got == contentLen);
+                        }
+                    }
+                }
+                WinHttpCloseHandle(hReq);
+            }
+            WinHttpCloseHandle(hConn);
+        }
+        WinHttpCloseHandle(hSess);
+        if (!dlOk) return fail("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043a\u0430\u0447\u0430\u0442\u044c \u043f\u0430\u043a\u0435\u0442 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430");
+
+        if (!expectedSha256.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(tmMtx_);
+                tmState_ = "verifying";
+                tmDetail_ = "\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0446\u0435\u043b\u043e\u0441\u0442\u043d\u043e\u0441\u0442\u0438 SHA-256...";
+                tmPercent_ = 90;
+            }
+            std::string actualSha = computeFileSha256Hex(msiPath);
+            std::string expLower = expectedSha256;
+            for (char& c : expLower) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
+            if (actualSha.empty() || actualSha != expLower) {
+                return fail("\u041e\u0448\u0438\u0431\u043a\u0430 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438 SHA-256 \u0441\u043a\u0430\u0447\u0430\u043d\u043d\u043e\u0433\u043e \u043f\u0430\u043a\u0435\u0442\u0430");
+            }
+        }
+
+        // Launch standard Yandex Telemost MSI update script (waits for Kimerra/Telemost exit, runs official msiexec /i, cleans MSI, relaunches Kimerra)
+        wchar_t selfPath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+        std::wstring cmdPath = std::wstring(tempDir) + L"ytc_tm_patch_" + std::to_wstring(pid) + L".cmd";
+        {
+            std::string sMsi = wideToUtf8(msiPath);
+            std::string sSelf = wideToUtf8(selfPath);
+            std::string script =
+                "@echo off\r\n"
+                "chcp 65001 >nul\r\n"
+                "setlocal\r\n"
+                "for /L %%i in (1,1,60) do (\r\n"
+                "  tasklist /FI \"PID eq " + std::to_string(pid) + "\" 2>nul | find \"" + std::to_string(pid) + "\" >nul\r\n"
+                "  if errorlevel 1 goto :runmsi\r\n"
+                "  ping -n 2 127.0.0.1 >nul\r\n"
+                ")\r\n"
+                ":runmsi\r\n"
+                "taskkill /F /IM YandexTelemost.exe >nul 2>&1\r\n"
+                "taskkill /F /IM QtWebEngineProcess.exe >nul 2>&1\r\n"
+                "msiexec.exe /i \"" + sMsi + "\" /passive /norestart\r\n"
+                "del /f /q \"" + sMsi + "\" >nul 2>&1\r\n"
+                "start \"\" \"" + sSelf + "\"\r\n"
+                "del /f /q \"%~f0\" >nul 2>&1\r\n";
+            HANDLE hf = CreateFileW(cmdPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hf, script.data(), static_cast<DWORD>(script.size()), &wr, nullptr);
+                CloseHandle(hf);
+            }
+        }
+
+        std::wstring params = L"/c \"" + cmdPath + L"\"";
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.lpVerb = L"runas";
+        sei.lpFile = L"cmd.exe";
+        sei.lpParameters = params.c_str();
+        sei.lpDirectory = tempDir;
+        sei.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&sei)) {
+            DeleteFileW(cmdPath.c_str());
+            return fail("\u041e\u0442\u043c\u0435\u043d\u0435\u043d\u043e \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u0435\u043c \u0438\u043b\u0438 \u043d\u0435\u0442 \u043f\u0440\u0430\u0432 \u0434\u043b\u044f \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f");
+        }
+        if (sei.hProcess) CloseHandle(sei.hProcess);
+
+        {
+            std::lock_guard<std::mutex> lk(tmMtx_);
+            tmState_ = "applying";
+            tmDetail_ = "\u0417\u0430\u043f\u0443\u0441\u043a \u0448\u0442\u0430\u0442\u043d\u043e\u0433\u043e \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...";
+            tmPercent_ = 100;
+        }
+        tmBusy_.store(false);
+        if (requestAppQuit) requestAppQuit();
     });
 
     return R"({"ok":true})";

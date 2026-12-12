@@ -198,10 +198,13 @@
       this.sysPrefs = { gpuAccel: true, autoStart: false };
       this.gpuRestartNeeded = false;
       this.classicMode = false;
-      this.roomsExpanded = true;
-      this.membersExpanded = true;
-      this.bannedExpanded = true;
-      this.friendsTab = "online"; // online | all | add
+      let expPrefs = null;
+      try { expPrefs = JSON.parse(localStorage.getItem("tc_ui_expanded_v1") || "null"); } catch {}
+      this.roomsExpanded = expPrefs ? expPrefs.rooms !== false : true;
+      this.membersExpanded = expPrefs ? expPrefs.members !== false : true;
+      this.bannedExpanded = expPrefs ? expPrefs.banned !== false : true;
+      const savedFtab = localStorage.getItem("tc_friends_tab_v1");
+      this.friendsTab = (savedFtab === "all" || savedFtab === "add") ? savedFtab : "online";
       this.friendsSearch = "";
       this.modalOpen = false;
       this.settingsOpen = false;
@@ -209,13 +212,28 @@
       this.popoutOpen = false;
       this.ctxOpen = false;
       this.audioPopoverOpen = false;
+      this.selectMenuOpen = false;
+      this._activeSelectEl = null;
       this.audioPopoverMode = "mic";
       this._micLevelUnsub = null;
       this.hdEnhancerOpen = false;
       this.hdVolOpen = false;
       this.hdBarCollapsed = localStorage.getItem("tc_hd_bar_collapsed") === "1";
       this._nativeFsActive = false;
-      this.activeActivityByChannel = {};
+      let savedActs = null;
+      try { savedActs = JSON.parse(localStorage.getItem("tc_active_act_tabs_v1") || "null"); } catch {}
+      this.activeActivityByChannel = (savedActs && typeof savedActs === "object" && !Array.isArray(savedActs)) ? savedActs : {};
+      let savedDmTabs = null;
+      try { savedDmTabs = JSON.parse(localStorage.getItem("tc_open_dm_tabs_v1") || "[]"); } catch {}
+      this.openDmTabs = Array.isArray(savedDmTabs)
+        ? savedDmTabs.filter((t) => t && typeof t.chatId === "string" && t.chatId && typeof t.guid === "string" && t.guid)
+            .map((t) => ({ guid: t.guid, chatId: t.chatId, name: String(t.name || "") }))
+        : [];
+      const savedRightChat = localStorage.getItem("tc_active_right_chat_v1") || "channel";
+      this.activeRightChatKey = (savedRightChat !== "channel" && this.openDmTabs.some((t) => t.chatId === savedRightChat))
+        ? savedRightChat
+        : "channel";
+      this._lastChatTabsHtml = "";
       this.els = {};
       this._dockTimer = null;
       this._dockRaf = null;
@@ -248,8 +266,8 @@
       this._shieldInstalled = true;
 
       const selfUi = this;
-      const tcOverlaySel = "#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover";
-      const tcAnySel = "#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, " + tcOverlaySel;
+      const tcOverlaySel = "#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover, #tc-select-portal";
+      const tcAnySel = "#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, #tc-chat-tabs, " + tcOverlaySel;
       let lastYandexPointerAt = 0;
 
       const isTeleCordField = (el) => {
@@ -279,7 +297,7 @@
         HTMLElement.prototype.__tcOrigFocus = origFocus;
         HTMLElement.prototype.focus = function (opts) {
           if (this && this.nodeType === 1 && !this.closest(tcAnySel)) {
-            if (selfUi.modalOpen || selfUi.settingsOpen || selfUi.popoutOpen || selfUi.ctxOpen || selfUi.audioPopoverOpen) {
+            if (selfUi.modalOpen || selfUi.settingsOpen || selfUi.popoutOpen || selfUi.ctxOpen || selfUi.audioPopoverOpen || selfUi.selectMenuOpen) {
               return;
             }
             if (isTeleCordField(document.activeElement) && Date.now() - lastYandexPointerAt > 350) {
@@ -386,6 +404,11 @@
       updBanner.id = "tc-update-banner";
       document.body.appendChild(updBanner);
 
+      const chatTabs = document.createElement("div");
+      chatTabs.id = "tc-chat-tabs";
+      chatTabs.className = "tc-chat-tabs tc-scroll";
+      document.body.appendChild(chatTabs);
+
       const railTip = document.createElement("div");
       railTip.id = "tc-rail-tooltip";
       document.body.appendChild(railTip);
@@ -417,8 +440,14 @@
       settingsRoot.id = "tc-settings-root";
       document.body.appendChild(settingsRoot);
 
+      const selectPortal = document.createElement("div");
+      selectPortal.id = "tc-select-portal";
+      selectPortal.className = "tc-select-portal";
+      selectPortal.setAttribute("role", "listbox");
+      document.body.appendChild(selectPortal);
+
       // Isolate Kimerra overlays at the bubble boundary (after targets inside Settings/Modals run!)
-      for (const ovEl of [ctx, popout, audioPop, modalRoot, settingsRoot]) {
+      for (const ovEl of [ctx, popout, audioPop, modalRoot, settingsRoot, selectPortal]) {
         for (const evName of ["mousedown", "pointerdown", "keydown", "keyup", "keypress"]) {
           ovEl.addEventListener(evName, (e) => {
             if (e.key === "Escape") return;
@@ -430,6 +459,10 @@
       const toasts = document.createElement("div");
       toasts.id = "tc-toast-stack";
       document.body.appendChild(toasts);
+
+      const joinBanners = document.createElement("div");
+      joinBanners.id = "tc-join-banner-stack";
+      document.body.appendChild(joinBanners);
 
       const pokeFlash = document.createElement("div");
       pokeFlash.id = "tc-poke-flash";
@@ -445,11 +478,15 @@
       fab.onclick = () => this.setClassicMode(false);
       document.body.appendChild(fab);
 
-      this.els = { layout, rail, sidebar, sidebarResizer, stage, resizer, updBanner, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, toasts, pokeFlash, whisperHud, fab };
+      this.els = { layout, rail, sidebar, sidebarResizer, stage, resizer, updBanner, chatTabs, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, selectPortal, toasts, joinBanners, pokeFlash, whisperHud, fab };
       this.installSidebarResizer(sidebarResizer);
       this.installChatResizer(resizer);
+      this.installCustomSelectPortal();
 
       document.addEventListener("click", (e) => {
+        if (this.selectMenuOpen && !selectPortal.contains(e.target) && e.target !== this._activeSelectEl) {
+          this.closeCustomSelect();
+        }
         if (this.ctxOpen && !ctx.contains(e.target)) this.closeContextMenu();
         if (this.popoutOpen && !popout.contains(e.target) && !e.target.closest("[data-tc-popout]")) {
           this.closePopout();
@@ -459,12 +496,19 @@
         }
       });
       document.addEventListener("contextmenu", (e) => {
+        if (this.selectMenuOpen && !selectPortal.contains(e.target)) this.closeCustomSelect();
         if (!ctx.contains(e.target) && !e.target.closest("[data-tc-ctx]")) {
           this.closeContextMenu();
         }
       });
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
+          if (this.selectMenuOpen) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.closeCustomSelect(true);
+            return;
+          }
           if (this._recordingHotkeyId) {
             if (this._recTimeout) {
               clearTimeout(this._recTimeout);
@@ -477,6 +521,7 @@
             return;
           }
           const hadOverlay = this.ctxOpen || this.popoutOpen || this.audioPopoverOpen || this.modalOpen || this.settingsOpen;
+          this.closeCustomSelect();
           this.closeContextMenu();
           this.closePopout();
           this.closeAudioPopover();
@@ -504,6 +549,7 @@
 
       window.addEventListener("resize", () => {
         this._positionSettingsPanel();
+        this._positionChatTabs();
         this.scheduleDockSync();
       });
       const releasePointer = () => {
@@ -644,6 +690,7 @@
           if (cwVal) cwVal.textContent = String(next);
           const cwRng = document.getElementById("tc-chat-w-range");
           if (cwRng) cwRng.value = String(next);
+          this._positionChatTabs();
           this.scheduleDockSync();
         };
         const onUp = () => {
@@ -653,6 +700,7 @@
           window.removeEventListener("mousemove", onMove, true);
           window.removeEventListener("mouseup", onUp, true);
           localStorage.setItem("tc_chat_width_v2", String(this.chatWidth));
+          this._positionChatTabs();
           this.forceSyncDockNow();
         };
         window.addEventListener("mousemove", onMove, true);
@@ -739,6 +787,209 @@
       document.documentElement.style.setProperty("--tc-chat-width", `${this.chatWidth}px`);
       document.documentElement.style.setProperty("--tc-ui-scale", String(this.getEffectiveZoom()));
       this._positionSettingsPanel();
+      this._positionChatTabs();
+    }
+
+    _saveExpandedPrefs() {
+      try {
+        localStorage.setItem("tc_ui_expanded_v1", JSON.stringify({
+          rooms: !!this.roomsExpanded,
+          members: !!this.membersExpanded,
+          banned: !!this.bannedExpanded
+        }));
+      } catch {}
+    }
+
+    _saveActiveActivityTabs() {
+      try {
+        localStorage.setItem("tc_active_act_tabs_v1", JSON.stringify(this.activeActivityByChannel || {}));
+      } catch {}
+    }
+
+    _saveDmTabs() {
+      try {
+        localStorage.setItem("tc_open_dm_tabs_v1", JSON.stringify(this.openDmTabs || []));
+        localStorage.setItem("tc_active_right_chat_v1", this.activeRightChatKey || "channel");
+      } catch {}
+    }
+
+    _positionChatTabs() {
+      const bar = (this.els && this.els.chatTabs) || document.getElementById("tc-chat-tabs");
+      if (!bar) return;
+      const show = !!(
+        !this.classicMode &&
+        !NS.Sync.homeMode &&
+        !this.chatCollapsed &&
+        this.stageMode !== "fullscreen" &&
+        Array.isArray(this.openDmTabs) &&
+        this.openDmTabs.length > 0
+      );
+      document.body.classList.toggle("tc-has-dm-tabs", show);
+      if (!show) {
+        bar.style.display = "none";
+        return;
+      }
+      const mainEl = document.querySelector(".yamb-Main");
+      const scale = this.getEffectiveZoom();
+      const hasUpd = document.body.classList.contains("tc-has-upd-banner");
+      let leftPx = 0;
+      let topPx = hasUpd ? 34 : 0;
+      let widthPx = Math.round((this.chatWidth || 270) * scale);
+      if (mainEl) {
+        const mr = this.getScreenCssRect(mainEl);
+        if (mr.width > 40) {
+          leftPx = mr.left;
+          topPx = mr.top;
+          widthPx = mr.width;
+        } else {
+          leftPx = Math.max(0, window.innerWidth - widthPx);
+        }
+      } else {
+        leftPx = Math.max(0, window.innerWidth - widthPx);
+      }
+      bar.style.display = "flex";
+      bar.style.left = `${Math.round(leftPx)}px`;
+      bar.style.top = `${Math.round(topPx)}px`;
+      bar.style.width = `${Math.max(120, Math.round(widthPx))}px`;
+      bar.style.height = `${Math.round(34 * scale)}px`;
+    }
+
+    renderChatTabs() {
+      const bar = (this.els && this.els.chatTabs) || document.getElementById("tc-chat-tabs");
+      if (!bar) return;
+      const show = !!(
+        !this.classicMode &&
+        !NS.Sync.homeMode &&
+        !this.chatCollapsed &&
+        this.stageMode !== "fullscreen" &&
+        Array.isArray(this.openDmTabs) &&
+        this.openDmTabs.length > 0
+      );
+      this._positionChatTabs();
+      if (!show) {
+        if (this._lastChatTabsHtml) {
+          this._lastChatTabsHtml = "";
+          bar.innerHTML = "";
+        }
+        return;
+      }
+      if (this.activeRightChatKey !== "channel" && !this.openDmTabs.some((t) => t.chatId === this.activeRightChatKey)) {
+        this.activeRightChatKey = "channel";
+        this._saveDmTabs();
+      }
+      const chId = NS.Sync.activeChannelId;
+      const isEn = !!(NS.I18n && NS.I18n.lang === "en");
+      const chUnread = chId ? NS.Api.getUnreadCount(chId) : 0;
+      let html = `<div class="tc-chat-tabs-inner">`;
+      html += `
+        <button type="button" class="tc-chat-tab ${this.activeRightChatKey === "channel" ? "active" : ""}" data-chat-tab="channel" title="${isEn ? "Channel chat" : "Общий чат канала"}">
+          <span class="tc-chat-tab-hash">#</span>
+          <span class="tc-chat-tab-name">${isEn ? "Channel" : "Канал"}</span>
+          ${chUnread > 0 && this.activeRightChatKey !== "channel" ? `<span class="tc-chat-tab-badge" data-tc-no-i18n="1">${chUnread > 99 ? "99+" : chUnread}</span>` : ""}
+        </button>
+      `;
+      for (const tab of this.openDmTabs) {
+        const liveName = (chId ? NS.Sync.getDisplayName(chId, tab.guid) : null) || tab.name || "Личка";
+        const u = NS.Api.getUser(tab.guid);
+        const display = (liveName && liveName !== "Участник") ? liveName : ((u && (u.display_name || u.public_name || u.nickname)) || tab.name || "Участник");
+        if (display && display !== "Участник" && display !== tab.name) tab.name = display;
+        const unread = NS.Api.getUnreadCount(tab.chatId);
+        const dot = NS.Api.getUserPresenceStatus(tab.guid, chId);
+        html += `
+          <button type="button" class="tc-chat-tab ${this.activeRightChatKey === tab.chatId ? "active" : ""}" data-chat-tab="${esc(tab.chatId)}" data-dm-guid="${esc(tab.guid)}" data-tc-ctx="chat-tab" title="${esc(display)} (${isEn ? "Right-click to close" : "ПКМ — закрыть вкладку"})">
+            <span class="tc-chat-tab-dot ${esc(dot)}"></span>
+            <span class="tc-chat-tab-name" data-tc-no-i18n="1">${esc(display)}</span>
+            ${unread > 0 && this.activeRightChatKey !== tab.chatId ? `<span class="tc-chat-tab-badge" data-tc-no-i18n="1">${unread > 99 ? "99+" : unread}</span>` : ""}
+          </button>
+        `;
+      }
+      html += `</div>`;
+      if (html === this._lastChatTabsHtml && bar.childElementCount > 0) return;
+      this._lastChatTabsHtml = html;
+      bar.innerHTML = html;
+      bar.querySelectorAll("[data-chat-tab]").forEach((btn) => {
+        btn.onclick = () => this.switchRightChatTab(btn.dataset.chatTab);
+        if (btn.dataset.chatTab !== "channel") {
+          btn.oncontextmenu = (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const cid = btn.dataset.chatTab;
+            this.showContextMenu(ev, [
+              { label: "✕ Закрыть вкладку", danger: true, onClick: () => this.closeDmTab(cid) }
+            ]);
+          };
+        }
+      });
+    }
+
+    switchRightChatTab(key) {
+      if (!key) return;
+      if (key === "channel") {
+        this.activeRightChatKey = "channel";
+        this._saveDmTabs();
+        if (NS.Sync.activeChannelId) {
+          NS.Api.navigateToChat(NS.Sync.activeChannelId);
+        }
+      } else {
+        const found = this.openDmTabs.find((t) => t.chatId === key);
+        if (!found) return;
+        this.activeRightChatKey = found.chatId;
+        this._saveDmTabs();
+        NS.Api.navigateToChat(found.chatId);
+        NS.Api.fetchChatHistory(found.chatId, 40).catch(() => {});
+      }
+      this.renderChatTabs();
+      this.rescanChatDom();
+    }
+
+    closeDmTab(dmChatId) {
+      if (!dmChatId) return;
+      this.openDmTabs = this.openDmTabs.filter((t) => t.chatId !== dmChatId);
+      const wasActive = this.activeRightChatKey === dmChatId;
+      if (wasActive || this.openDmTabs.length === 0) {
+        this.activeRightChatKey = "channel";
+        if (NS.Sync.activeChannelId && !NS.Sync.homeMode) {
+          NS.Api.navigateToChat(NS.Sync.activeChannelId);
+        }
+      }
+      this._saveDmTabs();
+      this.renderChatTabs();
+      this.rescanChatDom();
+    }
+
+    async openDmTabByGuid(guid, chatIdCtx = null) {
+      if (!guid) return;
+      if (NS.Sync.homeMode) {
+        return this.openDmByGuid(guid);
+      }
+      try {
+        const chat = await NS.Api.openOrCreateDM(guid);
+        const dmChatId = chat && chat.chat_id;
+        if (!dmChatId) throw new Error("Не удалось определить ID личного чата");
+        const chId = chatIdCtx || NS.Sync.activeChannelId;
+        const dName = NS.Sync.getDisplayName(chId, guid);
+        const existing = this.openDmTabs.find((t) => t.guid === guid || t.chatId === dmChatId);
+        if (existing) {
+          existing.chatId = dmChatId;
+          if (dName && dName !== "Участник") existing.name = dName;
+        } else {
+          this.openDmTabs.push({ guid, chatId: dmChatId, name: dName || "Участник" });
+        }
+        this.activeRightChatKey = dmChatId;
+        this._saveDmTabs();
+        if (this.chatCollapsed) {
+          this.chatCollapsed = false;
+          localStorage.setItem("tc_chat_collapsed", "0");
+        }
+        this.applyShellClasses();
+        NS.Api.navigateToChat(dmChatId);
+        NS.Api.fetchChatHistory(dmChatId, 50).catch(() => {});
+        this.renderChatTabs();
+        this.renderStageHeader();
+        this.rescanChatDom();
+      } catch (e) {
+        this.toast("Не удалось открыть личный чат: " + ((e && e.message) || e), "error");
+      }
     }
 
     _positionSettingsPanel() {
@@ -786,6 +1037,7 @@
         NS.Api.nativeWindowFullscreen(isFs).catch(() => {});
       }
       this.renderUpdateBanner();
+      this._positionChatTabs();
       this.scheduleDockSync();
     }
 
@@ -1101,12 +1353,14 @@
       const ctxBlocking = this.ctxOpen && this._rectOverlapsVp(this.els.ctx, r, 4);
       const popoutBlocking = this.popoutOpen && this._rectOverlapsVp(this.els.popout, r, 4);
       const audioBlocking = this.audioPopoverOpen && this._rectOverlapsVp(this.els.audioPop, r, 4);
+      const selectBlocking = this.selectMenuOpen && this._rectOverlapsVp(this.els.selectPortal, r, 4);
       const baseOccluded =
         this.modalOpen ||
         this.settingsOpen ||
         popoutBlocking ||
         ctxBlocking ||
         audioBlocking ||
+        selectBlocking ||
         this.classicMode;
       // Skip expensive 9-point elementFromPoint layout hit-testing whenever stage is already occluded
       // by Kimerra overlays, HD streams, or Activities (Cinema/Whiteboard/DJ).
@@ -1200,7 +1454,7 @@
       };
 
       const scan = () => {
-        const isChanMode = !NS.Sync.homeMode && !this.classicMode;
+        const isChanMode = !NS.Sync.homeMode && !this.classicMode && this.activeRightChatKey === "channel";
 
         // 1. Only hide leaf message rows that contain protocol markers (or channel-mode call system noise)
         mainEl.querySelectorAll(msgRowSel).forEach((art) => {
@@ -1315,6 +1569,38 @@
       });
     }
 
+    showRoomJoinBanner(chatId, guid, roomName) {
+      const stack = (this.els && this.els.joinBanners) || document.getElementById("tc-join-banner-stack");
+      if (!stack || !guid) return;
+      const u = NS.Api.getUser(guid);
+      const dName = NS.Sync.getDisplayName(chatId, guid);
+      const avUrl = NS.Sync.getMemberAvatarUrl(chatId, guid);
+      const isEn = NS.I18n && NS.I18n.lang === "en";
+      const subTxt = isEn
+        ? `joined «${roomName || "Room"}»`
+        : `вошёл(а) в «${roomName || "Комнату"}»`;
+      const card = document.createElement("div");
+      card.className = "tc-join-banner";
+      card.innerHTML = `
+        <div class="tc-join-banner-av">
+          ${avatarHtml(u, dName, "tc-avatar-sm", "", avUrl)}
+          <span class="tc-join-banner-dot"></span>
+        </div>
+        <div class="tc-join-banner-txt">
+          <div class="tc-join-banner-name" data-tc-no-i18n="1">${esc(dName)}</div>
+          <div class="tc-join-banner-sub" data-tc-no-i18n="1">${esc(subTxt)}</div>
+        </div>
+        <span class="tc-join-banner-ico">${ICONS.speaker(14)}</span>
+      `;
+      while (stack.childElementCount >= 3) stack.firstElementChild.remove();
+      stack.appendChild(card);
+      requestAnimationFrame(() => card.classList.add("show"));
+      setTimeout(() => {
+        card.classList.remove("show");
+        setTimeout(() => card.remove(), 260);
+      }, 3200);
+    }
+
     showPokeFlash({ fromGuid = "", senderName = "", text = "", emoji = "👉" } = {}) {
       const el = this.els.pokeFlash || document.getElementById("tc-poke-flash");
       if (!el) return;
@@ -1383,6 +1669,7 @@
       this._lastStageHdrHtml = "";
       this._lastActStripHtml = "";
       this._lastStageBodyHtml = "";
+      this._lastChatTabsHtml = "";
       this.render();
       if (this.settingsOpen) this.renderSettings();
       if (this.ctxOpen) this.closeContextMenu();
@@ -1407,6 +1694,7 @@
       this.renderGuildRail();
       this.renderSidebar();
       this.renderStage();
+      this.renderChatTabs();
       this.updateWhisperHud();
       this.scheduleDockSync();
     }
@@ -1713,8 +2001,9 @@
                 const isOccAdmin = occ.guid === view.adminGuid;
                 const isSpeak = !!occ.speaking && !occ.muted && !occ.deafened && !occ.serverMuted;
                 const avUrl = NS.Sync.getMemberAvatarUrl(chId, occ.guid);
-                const wBind = occ.guid !== myGuid ? NS.Sync.getWhisperBinding(occ.guid) : null;
-                const wActive = NS.Sync.activeWhisperGuid === occ.guid;
+                const chFeats = NS.Sync.getChannelFeatures(chId);
+                const wBind = (chFeats.allowWhisper !== false && occ.guid !== myGuid) ? NS.Sync.getWhisperBinding(occ.guid) : null;
+                const wActive = chFeats.allowWhisper !== false && NS.Sync.activeWhisperGuid === occ.guid;
                 bodyHtml += `
                   <div class="tc-voice-user" data-tc-ctx="member" data-tc-popout="1" data-guid="${esc(occ.guid)}" data-room-id="${esc(room.id)}">
                     <div class="tc-voice-user-left">
@@ -1756,20 +2045,24 @@
               </div>
           `;
           if (this.membersExpanded) {
+            const chFeatsM = NS.Sync.getChannelFeatures(chId);
+            const rolesOn = chFeatsM.allowRoles !== false;
+            const whisperOn = chFeatsM.allowWhisper !== false;
             for (const guid of uniqMembers) {
               const u = NS.Api.getUser(guid);
               const dName = NS.Sync.getDisplayName(chId, guid);
               const isAdm = guid === view.adminGuid;
               const role = NS.Sync.getMemberRole(chId, guid);
+              const showRole = isAdm || (rolesOn && !!role.id);
               const dotCls = NS.Api.getUserPresenceStatus(guid, chId);
-              const roleLabel = role.id ? role.label : "";
+              const roleLabel = showRole && role.id ? role.label : "";
               const subTxt = roleLabel ? `${roleLabel} • ${statusLabel(dotCls)}` : statusLabel(dotCls);
               const isLocMuted = guid !== myGuid && NS.Sync.isUserLocallyMuted(guid);
               const avUrl = NS.Sync.getMemberAvatarUrl(chId, guid);
               const mGame = dotCls !== "offline" ? NS.Sync.getMemberGame(chId, guid) : null;
               const subDisplay = mGame ? (mGame.n || mGame.name) : subTxt;
-              const wBind = guid !== myGuid ? NS.Sync.getWhisperBinding(guid) : null;
-              const wActive = NS.Sync.activeWhisperGuid === guid;
+              const wBind = (whisperOn && guid !== myGuid) ? NS.Sync.getWhisperBinding(guid) : null;
+              const wActive = whisperOn && NS.Sync.activeWhisperGuid === guid;
               bodyHtml += `
                 <div class="tc-member-row ${dotCls === "offline" ? "offline" : ""}" data-tc-ctx="member" data-tc-popout="1" data-guid="${esc(guid)}">
                   <div class="tc-member-left">
@@ -1782,7 +2075,7 @@
                         ${wBind ? `<span class="tc-whisper-badge ${wActive ? "active" : ""}" data-tc-no-i18n="1" title="${esc("Whisper: " + (wBind.label || ""))}">W</span>` : ""}
                         <span data-tc-no-i18n="1">${esc(dName)}</span>
                         ${gameBadgeHtml(mGame, true)}
-                        ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(12)}</span>` : (role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
+                        ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(12)}</span>` : (rolesOn && role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
                       </div>
                       <div class="tc-member-sub ${mGame ? "playing" : ""}" ${mGame ? 'data-tc-no-i18n="1"' : ""}>${esc(subDisplay)}</div>
                     </div>
@@ -1934,13 +2227,13 @@
         if (chHead && chId) chHead.onclick = (e) => this.openChannelContextMenu(e, chId);
 
         const togRooms = sb.querySelector("[data-act='toggle-rooms']");
-        if (togRooms) togRooms.onclick = () => { this.roomsExpanded = !this.roomsExpanded; this.renderSidebar(); };
+        if (togRooms) togRooms.onclick = () => { this.roomsExpanded = !this.roomsExpanded; this._saveExpandedPrefs(); this.renderSidebar(); };
 
         const togMembers = sb.querySelector("[data-act='toggle-members']");
-        if (togMembers) togMembers.onclick = () => { this.membersExpanded = !this.membersExpanded; this.renderSidebar(); };
+        if (togMembers) togMembers.onclick = () => { this.membersExpanded = !this.membersExpanded; this._saveExpandedPrefs(); this.renderSidebar(); };
 
         const togBanned = sb.querySelector("[data-act='toggle-banned']");
-        if (togBanned) togBanned.onclick = () => { this.bannedExpanded = !this.bannedExpanded; this.renderSidebar(); };
+        if (togBanned) togBanned.onclick = () => { this.bannedExpanded = !this.bannedExpanded; this._saveExpandedPrefs(); this.renderSidebar(); };
 
         sb.querySelectorAll("[data-act='unban-member']").forEach((b) => {
           b.onclick = async (e) => {
@@ -2124,7 +2417,11 @@
           this._lastStageHdrHtml = homeHdrHtml;
           hdr.innerHTML = homeHdrHtml;
           hdr.querySelectorAll("[data-ftab]").forEach((b) => {
-            b.onclick = () => { this.friendsTab = b.dataset.ftab; this.renderStage(); };
+            b.onclick = () => {
+              this.friendsTab = b.dataset.ftab;
+              try { localStorage.setItem("tc_friends_tab_v1", this.friendsTab); } catch {}
+              this.renderStage();
+            };
           });
           hdr.querySelector("[data-act='toggle-chat']").onclick = () => this.toggleChat();
           if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(hdr);
@@ -2229,6 +2526,7 @@
           b.onclick = () => {
             const t = b.dataset.actTab;
             this.activeActivityByChannel[chId] = (t === "__call__") ? null : t;
+            this._saveActiveActivityTabs();
             this.renderStage();
             this.forceSyncDockNow();
           };
@@ -2337,6 +2635,7 @@
           const s = streams.find((x) => x.occ.guid === g);
           if (!s) return;
           this.activeActivityByChannel[chId] = null;
+          this._saveActiveActivityTabs();
           if (NS.Sync.voiceChannelId !== chId || NS.Sync.activeRoomId !== roomId) {
             await this.handleJoinRoom(chId, roomId);
           }
@@ -3310,6 +3609,7 @@
       const u = NS.Api.getUser(targetGuid);
       const dName = NS.Sync.getDisplayName(chatId, targetGuid);
       const isAdm = view && view.adminGuid === targetGuid;
+      const chFeats = chatId ? NS.Sync.getChannelFeatures(chatId) : { allowTips: true, allowRoles: true };
       const role = chatId ? NS.Sync.getMemberRole(chatId, targetGuid) : { type: "member", id: null, label: "Участник", color: null };
       const myGuid = NS.Api.getMyGuid();
       const canMod = view && chatId ? NS.Sync.canModerateTarget(chatId, myGuid, targetGuid) : false;
@@ -3325,7 +3625,7 @@
           </div>
           <div class="tc-popout-name">
             <span>${esc(dName)}</span>
-            ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(14)}</span>` : (role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
+            ${isAdm ? `<span class="tc-admin-crown" title="Администратор">${ICONS.crown(14)}</span>` : (chFeats.allowRoles !== false && role.id ? `<span class="tc-role-pill" style="color:${esc(role.color || "#5865f2")}">${esc(role.label)}</span>` : "")}
           </div>
           <div class="tc-popout-sub">
             ${u && u.nickname ? "@" + esc(u.nickname) + " • " : ""}${esc(statusLabel(dot))}
@@ -3339,7 +3639,7 @@
               <div style="display:flex;gap:6px">
                 <button class="tc-btn tc-btn-primary" style="flex:1;height:30px;font-size:12px" data-pop="dm">Написать</button>
                 <button class="tc-btn tc-btn-success" style="flex:1;height:30px;font-size:12px" data-pop="call">Позвонить</button>
-                <button class="tc-btn tc-btn-ghost" style="width:36px;padding:0;height:30px" data-pop="tip" title="Типнуть участника">${ICONS.bellRing(14)}</button>
+                ${chFeats.allowTips !== false ? `<button class="tc-btn tc-btn-ghost" style="width:36px;padding:0;height:30px" data-pop="tip" title="Типнуть участника">${ICONS.bellRing(14)}</button>` : ""}
               </div>` : ""}
             ${canMod ? `
               <button class="tc-btn tc-btn-ghost" style="height:30px;font-size:12px" data-pop="nick">Изменить ник на канале</button>
@@ -3372,7 +3672,11 @@
       this.forceSyncDockNow();
 
       const dmB = pop.querySelector("[data-pop='dm']");
-      if (dmB) dmB.onclick = () => { this.closePopout(); this.openDmByGuid(targetGuid); };
+      if (dmB) dmB.onclick = () => {
+        this.closePopout();
+        if (!NS.Sync.homeMode) this.openDmTabByGuid(targetGuid, chatId);
+        else this.openDmByGuid(targetGuid);
+      };
       const calB = pop.querySelector("[data-pop='call']");
       if (calB) calB.onclick = () => { this.closePopout(); this.callUserByGuid(targetGuid); };
       const tipB = pop.querySelector("[data-pop='tip']");
@@ -3635,6 +3939,7 @@
 
     openChannelContextMenu(e, chatId) {
       const view = NS.Sync.getChannelView(chatId);
+      const chMuted = NS.Sync.isChannelNotifsMuted(chatId);
       const items = [
         { label: "Пригласить друзей", onClick: () => this.openInviteModal(chatId) },
         {
@@ -3647,6 +3952,13 @@
             } else {
               this.toast("Не удалось получить ссылку (нужны права админа)", "warn");
             }
+          }
+        },
+        {
+          label: chMuted ? "🔔 Включить звуки канала (у себя)" : "🔕 Отключить звуки канала (у себя)",
+          onClick: () => {
+            const nowMuted = NS.Sync.toggleChannelNotifsMuted(chatId);
+            this.toast(nowMuted ? "Звуки уведомлений этого канала отключены у вас" : "Звуки уведомлений этого канала включены", "info");
           }
         }
       ];
@@ -3765,6 +4077,7 @@
       const canModTarget = NS.Sync.canModerateTarget(chatId, myGuid, targetGuid);
       const myTipBlocked = !!(view && view.tipBlocked && view.tipBlocked[myGuid]);
       const targetTipBlocked = !!(view && view.tipBlocked && view.tipBlocked[targetGuid]);
+      const chFeats = NS.Sync.getChannelFeatures(chatId);
 
       const items = [
         { labelHeader: dName }
@@ -3798,11 +4111,13 @@
           }
         });
       }
+      if (targetGuid !== myGuid) {
+        items.push({
+          label: "💬 Отправить сообщение",
+          onClick: () => this.openDmTabByGuid(targetGuid, chatId)
+        });
+      }
       items.push(
-        {
-          label: "Личное сообщение",
-          onClick: () => this.openDmByGuid(targetGuid)
-        },
         {
           label: "Скопировать ID",
           onClick: () => {
@@ -3813,37 +4128,43 @@
       );
 
       if (targetGuid !== myGuid) {
-        items.push({
-          label: myTipBlocked ? "🔔 Типнуть (ограничено)" : "🔔 Типнуть",
-          disabled: myTipBlocked,
-          onClick: async () => {
-            try {
-              await NS.Sync.sendTip(chatId, targetGuid);
-              this.toast(`🔔 Вы типнули ${dName}`, "success");
-            } catch (err) {
-              this.toast(err.message || "Нельзя типнуть", "warn");
+        if (chFeats.allowTips !== false) {
+          items.push({
+            label: myTipBlocked ? "🔔 Типнуть (ограничено)" : "🔔 Типнуть",
+            disabled: myTipBlocked,
+            onClick: async () => {
+              try {
+                await NS.Sync.sendTip(chatId, targetGuid);
+                this.toast(`🔔 Вы типнули ${dName}`, "success");
+              } catch (err) {
+                this.toast(err.message || "Нельзя типнуть", "warn");
+              }
             }
-          }
-        });
-        items.push({
-          label: "👉 Тыкнуть (Poke)",
-          onClick: async () => {
-            try {
-              await NS.Sync.sendPoke(chatId, targetGuid);
-              this.toast(`👉 Вы тыкнули ${dName}`, "success");
-            } catch (err) {
-              this.toast(err.message || "Подождите немного", "warn");
+          });
+        }
+        if (chFeats.allowPokes !== false) {
+          items.push({
+            label: "👉 Тыкнуть (Poke)",
+            onClick: async () => {
+              try {
+                await NS.Sync.sendPoke(chatId, targetGuid);
+                this.toast(`👉 Вы тыкнули ${dName}`, "success");
+              } catch (err) {
+                this.toast(err.message || "Подождите немного", "warn");
+              }
             }
-          }
-        });
+          });
+        }
         items.push({ sep: true });
         items.push({ type: "volume", guid: targetGuid, dName });
-        items.push({ type: "whisper", guid: targetGuid, dName });
+        if (chFeats.allowWhisper !== false) {
+          items.push({ type: "whisper", guid: targetGuid, dName });
+        }
       }
 
       if (canModTarget) {
         items.push({ sep: true });
-        if (view.isAdmin) {
+        if (view.isAdmin && chFeats.allowRoles !== false) {
           items.push({ label: "Выдать роль", onClick: () => this.openRoleAssignModal(chatId, targetGuid) });
         }
         items.push({ label: "Изменить ник на канале", onClick: () => this.openNicknameModal(chatId, targetGuid) });
@@ -3869,13 +4190,15 @@
           }
 
           if (view.isAdmin) {
-            items.push({
-              label: targetTipBlocked ? "Разрешить типы" : "Ограничить типы",
-              onClick: async () => {
-                await NS.Sync.setTipBlocked(chatId, targetGuid, !targetTipBlocked);
-                this.toast(targetTipBlocked ? `Типы разрешены для ${dName}` : `Типы ограничены для ${dName}`, "info");
-              }
-            });
+            if (chFeats.allowTips !== false) {
+              items.push({
+                label: targetTipBlocked ? "Разрешить типы" : "Ограничить типы",
+                onClick: async () => {
+                  await NS.Sync.setTipBlocked(chatId, targetGuid, !targetTipBlocked);
+                  this.toast(targetTipBlocked ? `Типы разрешены для ${dName}` : `Типы ограничены для ${dName}`, "info");
+                }
+              });
+            }
 
             const otherRooms = view.rooms.filter((r) => r.id !== currentRoomId);
             if (otherRooms.length > 0) {
@@ -3950,8 +4273,171 @@
       if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(root);
     }
 
+    installCustomSelectPortal() {
+      if (this._customSelectInstalled) return;
+      this._customSelectInstalled = true;
+      const isKimerraSelect = (el) => {
+        if (!el || el.tagName !== "SELECT" || el.disabled || el.multiple || (el.size && el.size > 1)) return false;
+        return !!(
+          el.classList.contains("tc-input") ||
+          el.classList.contains("tc-select") ||
+          (el.id && el.id.startsWith("tc-")) ||
+          el.closest("#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, #tc-modal-root, #tc-settings-root, #tc-context-menu, #tc-popout-card, #tc-audio-popover, #tc-activity-host")
+        );
+      };
+      document.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        const sel = e.target && e.target.closest ? e.target.closest("select") : null;
+        if (!isKimerraSelect(sel)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.selectMenuOpen && this._activeSelectEl === sel) {
+          this.closeCustomSelect(false);
+        } else {
+          this.openCustomSelect(sel);
+        }
+      }, true);
+      document.addEventListener("keydown", (e) => {
+        if (this.selectMenuOpen && this.els.selectPortal) {
+          const portal = this.els.selectPortal;
+          const items = Array.from(portal.querySelectorAll(".tc-select-opt:not(.disabled)"));
+          if (!items.length) return;
+          const curIdx = items.findIndex((x) => x.classList.contains("focused"));
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            e.stopPropagation();
+            const delta = e.key === "ArrowDown" ? 1 : -1;
+            const next = curIdx < 0 ? 0 : (curIdx + delta + items.length) % items.length;
+            items.forEach((x, i) => x.classList.toggle("focused", i === next));
+            items[next].scrollIntoView({ block: "nearest" });
+            return;
+          }
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            const pick = items[curIdx >= 0 ? curIdx : 0];
+            if (pick) pick.click();
+            return;
+          }
+          if (e.key === "Tab") {
+            this.closeCustomSelect(false);
+          }
+          return;
+        }
+        const sel = document.activeElement;
+        if (isKimerraSelect(sel) && (e.key === " " || e.key === "Enter" || e.key === "ArrowDown" || e.key === "ArrowUp")) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.openCustomSelect(sel);
+        }
+      }, true);
+      window.addEventListener("blur", () => this.closeCustomSelect(false));
+      window.addEventListener("resize", () => this.closeCustomSelect(false));
+    }
+
+    openCustomSelect(sel) {
+      const portal = this.els && this.els.selectPortal;
+      if (!portal || !sel || sel.tagName !== "SELECT") return;
+      this._activeSelectEl = sel;
+      this.selectMenuOpen = true;
+      portal.innerHTML = "";
+      const scale = this.getEffectiveZoom ? this.getEffectiveZoom() : 1;
+      portal.style.fontSize = `${Math.round(13 * scale * 10) / 10}px`;
+
+      const addOptionRow = (opt) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        const isSel = opt.selected || opt.value === sel.value;
+        row.className = "tc-select-opt" + (isSel ? " selected focused" : "") + (opt.disabled ? " disabled" : "");
+        row.disabled = !!opt.disabled;
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", isSel ? "true" : "false");
+        row.innerHTML = `<span class="tc-select-opt-lbl">${esc(opt.textContent || opt.label || opt.value)}</span>${isSel ? `<span class="tc-select-opt-chk">✓</span>` : ""}`;
+        row.onmouseenter = () => {
+          portal.querySelectorAll(".tc-select-opt.focused").forEach((x) => x.classList.remove("focused"));
+          if (!opt.disabled) row.classList.add("focused");
+        };
+        row.onclick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (opt.disabled) return;
+          const prev = sel.value;
+          sel.value = opt.value;
+          this.closeCustomSelect(true);
+          if (sel.value !== prev || opt.value === prev) {
+            sel.dispatchEvent(new Event("input", { bubbles: true }));
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        };
+        portal.appendChild(row);
+      };
+
+      for (const child of Array.from(sel.children)) {
+        if (child.tagName === "OPTGROUP") {
+          const g = document.createElement("div");
+          g.className = "tc-select-grp";
+          g.textContent = child.label || "";
+          portal.appendChild(g);
+          for (const opt of Array.from(child.children)) {
+            if (opt.tagName === "OPTION") addOptionRow(opt);
+          }
+        } else if (child.tagName === "OPTION") {
+          addOptionRow(child);
+        }
+      }
+
+      const rect = sel.getBoundingClientRect();
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      portal.style.display = "flex";
+      portal.style.minWidth = `${Math.max(140, Math.round(rect.width))}px`;
+      portal.style.maxWidth = `${Math.min(440, vw - 16)}px`;
+      portal.style.left = "0px";
+      portal.style.top = "0px";
+
+      const pr = portal.getBoundingClientRect();
+      const spaceBelow = vh - rect.bottom - 10;
+      const spaceAbove = rect.top - 10;
+      const menuH = Math.min(pr.height || 260, 290);
+      let top = rect.bottom + 4;
+      if (spaceBelow < menuH && spaceAbove > spaceBelow) {
+        top = Math.max(8, rect.top - menuH - 4);
+      } else {
+        top = Math.min(vh - menuH - 8, rect.bottom + 4);
+      }
+      let left = rect.left;
+      const menuW = Math.max(pr.width || rect.width, rect.width);
+      if (left + menuW > vw - 8) left = Math.max(8, vw - menuW - 8);
+      if (left < 8) left = 8;
+      portal.style.left = `${Math.round(left)}px`;
+      portal.style.top = `${Math.round(Math.max(8, top))}px`;
+      portal.classList.add("open");
+
+      const selRow = portal.querySelector(".tc-select-opt.selected");
+      if (selRow) setTimeout(() => { try { selRow.scrollIntoView({ block: "nearest" }); } catch {} }, 0);
+      this.forceSyncDockNow();
+    }
+
+    closeCustomSelect(restoreFocus = false) {
+      const prevSel = this._activeSelectEl;
+      if (!this.selectMenuOpen && !prevSel) return;
+      this.selectMenuOpen = false;
+      this._activeSelectEl = null;
+      const portal = this.els && this.els.selectPortal;
+      if (portal) {
+        portal.classList.remove("open");
+        portal.style.display = "none";
+        portal.innerHTML = "";
+      }
+      if (restoreFocus && prevSel && document.body.contains(prevSel)) {
+        try { prevSel.focus(); } catch {}
+      }
+      this.forceSyncDockNow();
+    }
+
     closeModal() {
       if (!this.modalOpen) return;
+      this.closeCustomSelect(false);
       this.modalOpen = false;
       this.els.modalRoot.classList.remove("open");
       this.els.modalRoot.innerHTML = "";
@@ -4453,6 +4939,16 @@
         el.innerHTML = src ? `<img src="${esc(src)}" alt=""/>` : esc(initials((view.chat && view.chat.name) || "K"));
       };
 
+      const chFeats = NS.Sync.getChannelFeatures(chatId);
+      const curActs = Array.isArray(view.activities) ? view.activities.slice() : [];
+      const actCatalog = (NS.Activities && typeof NS.Activities.getCatalog === "function")
+        ? NS.Activities.getCatalog()
+        : [
+            { id: "whiteboard", icon: "🎨", name: "Whiteboard" },
+            { id: "cinema", icon: "🎬", name: "Кинотеатр" },
+            { id: "dj", icon: "🎧", name: "Диджей" }
+          ];
+
       const body = `
         <div>
           <label class="tc-field-label">Аватарка канала</label>
@@ -4480,6 +4976,59 @@
           <input id="tc-chs-desc" class="tc-input" value="${esc((view.chat && view.chat.description) || "")}" maxlength="120"/>
         </div>
         ${view.isAdmin ? `
+          <div class="tc-chs-section">
+            <label class="tc-field-label" style="margin-bottom:6px">Глобальные возможности канала</label>
+            <div class="tc-chs-toggles">
+              <label class="tc-chs-toggle-row">
+                <div>
+                  <div class="tc-chs-toggle-title">🔔 Разрешить типы (Tips)</div>
+                  <div class="tc-chs-toggle-desc">Отключение скрывает пункт «Типнуть» из меню и блокирует сигналы</div>
+                </div>
+                <span class="tc-switch tc-switch-blurple"><input id="tc-chs-f-tips" type="checkbox" ${chFeats.allowTips !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></span>
+              </label>
+              <label class="tc-chs-toggle-row">
+                <div>
+                  <div class="tc-chs-toggle-title">👉 Разрешить тычки (Poke)</div>
+                  <div class="tc-chs-toggle-desc">Всплывающие сообщения и эмодзи поверх экрана</div>
+                </div>
+                <span class="tc-switch tc-switch-blurple"><input id="tc-chs-f-pokes" type="checkbox" ${chFeats.allowPokes !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></span>
+              </label>
+              <label class="tc-chs-toggle-row">
+                <div>
+                  <div class="tc-chs-toggle-title">🎙 Разрешить рацию (Whisper)</div>
+                  <div class="tc-chs-toggle-desc">Личное голосовое обращение по клавише в комнате</div>
+                </div>
+                <span class="tc-switch tc-switch-blurple"><input id="tc-chs-f-whisper" type="checkbox" ${chFeats.allowWhisper !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></span>
+              </label>
+              <label class="tc-chs-toggle-row">
+                <div>
+                  <div class="tc-chs-toggle-title">🏷 Разрешить роли</div>
+                  <div class="tc-chs-toggle-desc">Отображение ролей и пункт «Выдать роль» в контекстном меню</div>
+                </div>
+                <span class="tc-switch tc-switch-blurple"><input id="tc-chs-f-roles" type="checkbox" ${chFeats.allowRoles !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></span>
+              </label>
+              <label class="tc-chs-toggle-row">
+                <div>
+                  <div class="tc-chs-toggle-title">🔊 Уведомления канала</div>
+                  <div class="tc-chs-toggle-desc">Звуки входа/выхода из комнаты, запуска стрима и плашки входа</div>
+                </div>
+                <span class="tc-switch tc-switch-blurple"><input id="tc-chs-f-notifs" type="checkbox" ${chFeats.allowNotifications !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></span>
+              </label>
+            </div>
+          </div>
+          <div class="tc-chs-section">
+            <label class="tc-field-label" style="margin-bottom:6px">Верхние вкладки канала</label>
+            <div class="tc-chs-toggles">
+              ${actCatalog.map((it) => `
+                <label class="tc-chs-toggle-row">
+                  <div>
+                    <div class="tc-chs-toggle-title">${it.icon} ${esc(it.name)}</div>
+                  </div>
+                  <span class="tc-switch tc-switch-blurple"><input type="checkbox" data-chs-act="${esc(it.id)}" ${curActs.includes(it.id) ? "checked" : ""}/><span class="tc-switch-slider"></span></span>
+                </label>
+              `).join("")}
+            </div>
+          </div>
           <div style="margin-top:6px;padding-top:12px;border-top:1px solid rgba(218,55,60,0.3);display:flex;align-items:center;justify-content:space-between;gap:12px">
             <div>
               <div style="font-size:12px;font-weight:700;color:#f26b6e">Опасная зона</div>
@@ -4548,11 +5097,31 @@
           okBtn.textContent = "Сохранение...";
           try {
             await NS.Sync.updateChannelStyle(chatId, { name, description });
+            if (view.isAdmin) {
+              const nextFeatures = {
+                allowTips: !!root.querySelector("#tc-chs-f-tips")?.checked,
+                allowPokes: !!root.querySelector("#tc-chs-f-pokes")?.checked,
+                allowWhisper: !!root.querySelector("#tc-chs-f-whisper")?.checked,
+                allowRoles: !!root.querySelector("#tc-chs-f-roles")?.checked,
+                allowNotifications: !!root.querySelector("#tc-chs-f-notifs")?.checked
+              };
+              const checkedSet = new Set();
+              root.querySelectorAll("[data-chs-act]").forEach((el) => {
+                if (el.checked && el.dataset.chsAct) checkedSet.add(el.dataset.chsAct);
+              });
+              const prevActs = Array.isArray(view.activities) ? view.activities : [];
+              const nextActs = prevActs.filter((id) => checkedSet.has(id));
+              for (const id of checkedSet) {
+                if (!nextActs.includes(id)) nextActs.push(id);
+              }
+              await NS.Sync.setChannelFeatures(chatId, nextFeatures, nextActs);
+            }
             if (avatarDirty) {
               const avSrc = pendingAvatarSrc || (urlIn.value.trim() || null);
               await NS.Sync.setChannelAvatar(chatId, avSrc);
             }
             this.closeModal();
+            this.render();
             this.toast("Настройки канала сохранены", "success");
           } catch (err) {
             okBtn.disabled = false;
@@ -5407,6 +5976,7 @@
 
     closeSettings() {
       if (!this.settingsOpen) return;
+      this.closeCustomSelect(false);
       this.stopMicVuTest();
       this.stopCamPreview();
       if (this._recTimeout) {
@@ -5425,6 +5995,46 @@
       this.els.settingsRoot.classList.remove("open");
       this.els.settingsRoot.innerHTML = "";
       this.forceSyncDockNow();
+    }
+
+    syncUpdateProgressInPlace() {
+      if (!this.settingsOpen || this.settingsTab !== "updates") return;
+      const root = this.els && this.els.settingsRoot;
+      if (!root) return;
+      const fmtBytes = (p) => {
+        if (!p || !p.downloadedBytes) return "";
+        const dlMb = (p.downloadedBytes / (1024 * 1024)).toFixed(1);
+        if (p.totalBytes > 0) return `${dlMb} / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} МБ • `;
+        return `${dlMb} МБ • `;
+      };
+      const up = NS.Sync.updaterState || {};
+      if (up.installing && up.progress) {
+        const pr = up.progress;
+        const pct = Math.max(0, Math.min(100, Number(pr.percent) || 0));
+        const bar = root.querySelector("#tc-upd-prog-bar");
+        const pctEl = root.querySelector("#tc-upd-prog-pct");
+        const lblEl = root.querySelector("#tc-upd-prog-lbl");
+        if (!bar) { this.renderSettings(); return; }
+        bar.style.width = `${pct}%`;
+        if (pctEl) pctEl.textContent = `${fmtBytes(pr)}${pct}%`;
+        if (lblEl) {
+          lblEl.textContent = pr.detail || (pr.state === "preparing" ? "Перенос профиля и встроенного Телемоста..." : pr.state === "applying" ? "Применение обновления и перезапуск..." : "Скачивание обновления с GitHub...");
+        }
+      }
+      const tm = NS.Sync.tmUpdaterState || {};
+      if (tm.installing && tm.progress) {
+        const pr = tm.progress;
+        const pct = Math.max(0, Math.min(100, Number(pr.percent) || 0));
+        const bar = root.querySelector("#tc-tmupd-prog-bar");
+        const pctEl = root.querySelector("#tc-tmupd-prog-pct");
+        const lblEl = root.querySelector("#tc-tmupd-prog-lbl");
+        if (!bar) { this.renderSettings(); return; }
+        bar.style.width = `${pct}%`;
+        if (pctEl) pctEl.textContent = `${fmtBytes(pr)}${pct}%`;
+        if (lblEl) {
+          lblEl.textContent = pr.detail || (pr.state === "verifying" ? "Проверка SHA-256..." : pr.state === "extracting" ? "Распаковка MSI в песочницу (без следов)..." : pr.state === "packing" ? "Переупаковка KimerraPortable.exe..." : pr.state === "applying" ? "Применение обновления и перезапуск..." : "Скачивание обновления Телемоста...");
+        }
+      }
     }
 
     stopMicVuTest() {
@@ -6174,6 +6784,29 @@
               <label class="tc-switch tc-switch-blurple"><input id="tc-kimerra-upd-notif" type="checkbox" ${(NS.Sync.updaterState?.showBanner !== false) ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
             </div>
           </div>
+          ${(() => {
+            const chs = NS.Sync.getChannels();
+            if (!chs.length) return "";
+            return `
+              <div class="tc-settings-card">
+                <div style="font-weight:700;font-size:14px;color:#fff">Звуки уведомлений по каналам (только у вас)</div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:-4px">Вы можете отключить звуки входа/выхода, стримов и плашек входа для конкретных каналов</div>
+                ${chs.map((c) => {
+                  const muted = NS.Sync.isChannelNotifsMuted(c.chat_id);
+                  const globOff = NS.Sync.getChannelFeatures(c.chat_id).allowNotifications === false;
+                  return `
+                    <div class="tc-setting-row">
+                      <div class="tc-setting-row-text">
+                        <div class="tc-setting-row-title" data-tc-no-i18n="1">${esc(c.name || "Канал")}</div>
+                        <div class="tc-setting-row-desc">${globOff ? "Отключено глобально администратором канала" : (muted ? "Заглушено для вас" : "Звуки и плашки включены")}</div>
+                      </div>
+                      <label class="tc-switch tc-switch-blurple"><input type="checkbox" data-ch-notif-toggle="${esc(c.chat_id)}" ${!muted ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            `;
+          })()}
         `;
       } else if (this.settingsTab === "system") {
         const sys = (await NS.Api.nativeGetSystemPrefs().catch(() => null)) || { ok: true, gpuAccel: true, autoStart: false };
@@ -6224,11 +6857,21 @@
         const tmSizeMb = tm.size ? (tm.size / (1024 * 1024)).toFixed(1) + " МБ" : "";
         const tmStageLabel = tmPr.detail
           || (tmPr.state === "verifying" ? "Проверка SHA-256..."
-            : tmPr.state === "unpacking" ? "Распаковка MSI в песочницу (без следов)..."
+            : tmPr.state === "extracting" || tmPr.state === "unpacking" ? "Распаковка MSI в песочницу (без следов)..."
             : tmPr.state === "packing" ? "Переупаковка KimerraPortable.exe..."
-            : tmPr.state === "applying" ? "Применение нового рантайма и перезапуск..."
+            : tmPr.state === "applying" ? "Применение обновления и перезапуск..."
             : "Скачивание обновления Телемоста...");
-        if (up.isPortable && !tm.checked && !tm.checking && !tm.installing) {
+        const upStageLabel = pr.detail
+          || (pr.state === "preparing" ? "Перенос профиля и встроенного Телемоста..."
+            : pr.state === "applying" ? "Применение обновления и перезапуск..."
+            : "Скачивание обновления с GitHub...");
+        const fmtProgBytes = (p) => {
+          if (!p || !p.downloadedBytes) return "";
+          const dlMb = (p.downloadedBytes / (1024 * 1024)).toFixed(1);
+          if (p.totalBytes > 0) return `${dlMb} / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} МБ • `;
+          return `${dlMb} МБ • `;
+        };
+        if (!tm.checked && !tm.checking && !tm.installing) {
           NS.Sync.checkTelemostUpdate(true).catch(() => {});
         }
         paneHtml += `
@@ -6236,7 +6879,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.2")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.3")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -6267,10 +6910,10 @@
             ${up.installing ? `
               <div style="display:flex;flex-direction:column;gap:6px">
                 <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--tc-text-secondary)">
-                  <span>${pr.state === "applying" ? "Применение обновления и перезапуск..." : "Скачивание обновления с GitHub..."}</span>
-                  <span>${pct}%</span>
+                  <span id="tc-upd-prog-lbl">${esc(upStageLabel)}</span>
+                  <span id="tc-upd-prog-pct">${esc(fmtProgBytes(pr))}${pct}%</span>
                 </div>
-                <div class="tc-upd-progress"><div class="tc-upd-progress-bar" style="width:${pct}%"></div></div>
+                <div class="tc-upd-progress"><div id="tc-upd-prog-bar" class="tc-upd-progress-bar" style="width:${pct}%"></div></div>
               </div>
             ` : ""}
           </div>
@@ -6293,21 +6936,24 @@
               <div class="tc-info-banner">
                 ${ICONS.shield(18)}
                 <div>
-                  <div><b>Портативный режим (Единый файл KimerraPortable.exe):</b> при обновлении Kimerra с GitHub загружается только компактная часть самой оболочки (~1.4 МБ через HTTP Range), а ваш аккаунт и встроенный Телемост переносятся внутри одного .exe без лишних файлов на ПК.</div>
-                  <div style="color:var(--tc-text-muted);font-size:12px;margin-top:2px">Если сам Яндекс Телемост обновится внутри сессии, Kimerra автоматически встроит обновлённый Телемост обратно в единый KimerraPortable.exe и удалит все временные/системные следы.</div>
+                  <div><b>Портативный режим (Единый файл KimerraPortable.exe):</b> при обновлении Kimerra с GitHub загружается только компактная часть самой оболочки (~2 МБ через HTTP Range), а ваш аккаунт и встроенный Телемост переносятся внутри одного .exe без лишних файлов на ПК.</div>
+                  <div style="color:var(--tc-text-muted);font-size:12px;margin-top:2px">Если сам Яндекс Телемост обновляется, Kimerra встраивает новый runtime обратно в единый KimerraPortable.exe и удаляет все временные/системные следы.</div>
                 </div>
               </div>
             ` : ""}
           </div>
-          ${up.isPortable ? `
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Встроенный Яндекс Телемост (Zero-Trace)</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">${up.isPortable ? "Встроенный Яндекс Телемост (Zero-Trace)" : "Яндекс Телемост (Базовый клиент)"}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">
-                  Встроенная версия: <b>${esc(tm.currentVersion || "проверяется...")}</b>${tm.latestVersion ? ` • Последняя на сервере Яндекса: <b>${esc(tm.latestVersion)}</b>` : ""}
+                  ${up.isPortable ? "Встроенная версия:" : "Установленная версия:"} <b>${esc(tm.currentVersion || "проверяется...")}</b>${tm.latestVersion ? ` • Актуальная на сервере Яндекса: <b>${esc(tm.latestVersion)}</b>` : ""}
                 </div>
-                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Обновление скачивается и распаковывается в песочнице с сохранением входа и удалением всех следов</div>
+                <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">
+                  ${up.isPortable
+                    ? "Обновление скачивается и вшивается внутрь единого KimerraPortable.exe — после обновления на диске не остаётся лишних файлов"
+                    : "Обновление скачивается с официального сервера Яндекса и устанавливается в штатном режиме Яндекс Телемоста"}
+                </div>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button id="tc-tmupd-check" class="tc-btn tc-btn-ghost" ${tm.checking || tm.installing ? "disabled" : ""}>
@@ -6328,21 +6974,20 @@
                     ? `<div style="color:#f87171">${esc(tm.error)}</div>`
                     : tm.hasUpdate
                     ? `<div style="color:#4ade80;font-weight:700">Доступна новая версия Яндекс Телемоста ${esc(tm.latestVersion)}!</div>`
-                    : `<div style="color:#4ade80">Встроенный Яндекс Телемост актуален (${esc(tm.latestVersion || tm.currentVersion || "ок")}).</div>`}
+                    : `<div style="color:#4ade80">${up.isPortable ? "Встроенный" : "Установленный"} Яндекс Телемост актуален (${esc(tm.latestVersion || tm.currentVersion || "ок")}).</div>`}
                 </div>
               </div>
             ` : ""}
             ${tm.installing ? `
               <div style="display:flex;flex-direction:column;gap:6px">
                 <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--tc-text-secondary)">
-                  <span>${esc(tmStageLabel)}</span>
-                  <span>${tmPct}%</span>
+                  <span id="tc-tmupd-prog-lbl">${esc(tmStageLabel)}</span>
+                  <span id="tc-tmupd-prog-pct">${esc(fmtProgBytes(tmPr))}${tmPct}%</span>
                 </div>
-                <div class="tc-upd-progress"><div class="tc-upd-progress-bar" style="width:${tmPct}%"></div></div>
+                <div class="tc-upd-progress"><div id="tc-tmupd-prog-bar" class="tc-upd-progress-bar" style="width:${tmPct}%"></div></div>
               </div>
             ` : ""}
           </div>
-          ` : ""}
         `;
       } else if (this.settingsTab === "about") {
         const st = await NS.Api.nativeStatus();
@@ -6361,7 +7006,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.2")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.3")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -6823,6 +7468,12 @@
         NS.Sync.setUpdaterPref("showBanner", e.target.checked);
         this.renderUpdateBanner();
       };
+      root.querySelectorAll("[data-ch-notif-toggle]").forEach((el) => {
+        el.onchange = () => {
+          NS.Sync.toggleChannelNotifsMuted(el.dataset.chNotifToggle, !el.checked);
+          this.renderSettings();
+        };
+      });
 
       const sysGpu = root.querySelector("#tc-sys-gpu");
       if (sysGpu) sysGpu.onchange = async (e) => {

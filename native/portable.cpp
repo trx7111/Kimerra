@@ -304,15 +304,7 @@ bool getFileSizeAndMtime(const std::wstring& path, uint64_t& outSz, FILETIME& ou
 }
 
 bool includeRuntimeRepackFile(const std::string& relLower) {
-    if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe" ||
-        relLower == "kimerra.exe" || relLower == "kimerraportable.exe" || relLower == "kimerraportablestub.exe") return false;
-    if (relLower == "yandextelemostupdateservice.exe" || relLower == "service_update.exe" || relLower == "updater.exe") return false;
-    if (relLower.rfind("yandex\\telemetry", 0) == 0) return false;
-    if (relLower.size() >= 4) {
-        std::string ext = relLower.substr(relLower.size() - 4);
-        if (ext == ".tmp" || ext == ".log" || ext == ".bak") return false;
-    }
-    return true;
+    return prt::shouldIncludeTrimmedTelemostRuntime(relLower);
 }
 
 void removeTelemostHostShortcuts() {
@@ -832,7 +824,7 @@ static bool writeBinaryBlob(const std::wstring& path, const std::vector<uint8_t>
     return ok;
 }
 
-bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring& targetNewPortableExe) {
+bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring& targetNewPortableExe, std::function<void(int)> onProgress) {
     if (!session.active || session.sandboxDir.empty()) return false;
     session.skipTrailerFlush = true;
 
@@ -842,11 +834,13 @@ bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring
 
     std::wstring savedPortReg = session.profileDir + L"\\reg_tm.bin";
     prt::saveRegistryTreeToFile(HKEY_CURRENT_USER, L"Software\\Yandex\\Telemost", savedPortReg);
+    if (onProgress) onProgress(5);
 
     std::vector<uint8_t> profArch;
     uint32_t profCrc = 0, fc = 0;
     uint64_t raw = 0;
-    if (!prt::writeChunkedArchive(session.profileDir, shouldIncludeProfileFile, profArch, profCrc, raw, fc) || profArch.empty()) {
+    auto onProfPack = [&](int p) { if (onProgress) onProgress(5 + (p * 20) / 100); };
+    if (!prt::writeChunkedArchive(session.profileDir, shouldIncludeProfileFile, profArch, profCrc, raw, fc, onProfPack) || profArch.empty()) {
         return false;
     }
 
@@ -870,7 +864,8 @@ bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring
         SetFilePointerEx(hNew, dstEnd, nullptr, FILE_BEGIN);
 
         std::vector<uint8_t> buf(4 * 1024 * 1024);
-        uint64_t rem = g_pi.footer.runtimeSize;
+        uint64_t totalRt = g_pi.footer.runtimeSize;
+        uint64_t rem = totalRt;
         bool copyOk = true;
         while (rem > 0) {
             DWORD chunk = static_cast<DWORD>((std::min<uint64_t>)(rem, buf.size()));
@@ -878,6 +873,9 @@ bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring
             if (!ReadFile(hSelf, buf.data(), chunk, &rd, nullptr) || rd == 0) { copyOk = false; break; }
             if (!WriteFile(hNew, buf.data(), rd, &wr, nullptr) || wr != rd) { copyOk = false; break; }
             rem -= rd;
+            if (onProgress && totalRt > 0) {
+                onProgress(25 + static_cast<int>(((totalRt - rem) * 70) / totalRt));
+            }
         }
         CloseHandle(hSelf);
         if (!copyOk) { CloseHandle(hNew); return false; }
@@ -911,6 +909,7 @@ bool exportPortableProfileForUpdate(PortableSession& session, const std::wstring
     WriteFile(hNew, &nf, sizeof(nf), &wr, nullptr);
     SetEndOfFile(hNew);
     CloseHandle(hNew);
+    if (onProgress) onProgress(100);
     return true;
 }
 
@@ -1074,7 +1073,7 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
                 int sp = 40 + (pct * 24) / 100;
                 updatePortableClosingSplash(sp, L"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430 \u0432 \u0435\u0434\u0438\u043d\u044b\u0439 \u0444\u0430\u0439\u043b...");
             };
-            if (prt::writeChunkedArchive(updatedRuntimeDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc, onRtPct) && !rtArch.empty()) {
+            if (prt::writeChunkedArchive(updatedRuntimeDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc, onRtPct, true) && !rtArch.empty()) {
                 if (writeBinaryBlob(session.sandboxDir + L"\\new_runtime.bin", rtArch) && !userExplicitQuit) {
                     relaunchAfterFlush = true;
                 }
@@ -1483,7 +1482,16 @@ std::string startTelemostPortableUpdate(
             return fail("Не удалось запустить распаковку MSI");
         }
         DWORD exitCode = 1;
-        DWORD waitRes = WaitForSingleObject(pi.hProcess, 180000);
+        DWORD waitRes = WAIT_TIMEOUT;
+        ULONGLONG extStart = GetTickCount64();
+        while (GetTickCount64() - extStart < 180000ULL) {
+            waitRes = WaitForSingleObject(pi.hProcess, 250);
+            if (waitRes == WAIT_OBJECT_0) break;
+            int elapsedSec = static_cast<int>((GetTickCount64() - extStart) / 1000ULL);
+            int smoothPct = (std::min)(75, 65 + (elapsedSec * 10) / 15);
+            std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
+            if (smoothPct > g_tmUpd.percent) g_tmUpd.percent = smoothPct;
+        }
         GetExitCodeProcess(pi.hProcess, &exitCode);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
@@ -1525,7 +1533,7 @@ std::string startTelemostPortableUpdate(
             std::lock_guard<std::mutex> lk(g_tmUpd.mtx);
             g_tmUpd.percent = 76 + (pct * 22) / 100;
         };
-        if (!prt::writeChunkedArchive(foundDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc, onPack) || rtArch.empty()) {
+        if (!prt::writeChunkedArchive(foundDir, includeRuntimeRepackFile, rtArch, rtCrc, rRaw, rfc, onPack, true) || rtArch.empty()) {
             return fail("Ошибка упаковки обновлённого runtime");
         }
         if (!writeBinaryBlob(sandbox + L"\\new_runtime.bin", rtArch)) {
