@@ -371,7 +371,31 @@
     "Сейчас никто не стримит": "No active streams right now",
     "Начать стрим": "Start Stream",
     "Получаем видеопоток…": "Resolving video stream…",
-    "Тяните границу чата мышью или настройте ползунком (220–620 px)": "Drag the chat border or use the slider (220–620 px)"
+    "Тяните границу чата мышью или настройте ползунком (220–620 px)": "Drag the chat border or use the slider (220–620 px)",
+    "▼ Скрыть": "▼ Hide",
+    "▲ Панель": "▲ Panel",
+    "Скрыть нижнюю панель": "Hide bottom bar",
+    "Развернуть панель стрима": "Expand stream bar",
+    "На весь экран монитора": "Monitor Fullscreen",
+    "🗑️ Удалить канал навсегда": "🗑️ Delete Channel Permanently",
+    "🗑️ Удалить канал": "🗑️ Delete Channel",
+    "🗑️ Удалить навсегда": "🗑️ Delete Permanently",
+    "Удаление канала": "Delete Channel",
+    "Удаление...": "Deleting...",
+    "Опасная зона": "Danger Zone",
+    "Удаляет канал, все комнаты и консоль для всех участников": "Deletes the channel, all rooms and console chat for all members",
+    "Качество видео": "Video Quality",
+    "Скорость (синхронно)": "Playback Speed (synced)",
+    "Аудиодорожка": "Audio Track",
+    "Субтитры": "Subtitles",
+    "Авто": "Auto",
+    "Резервный поток": "Fallback Stream",
+    "Переключить": "Switch",
+    "Картинка в картинке (PiP)": "Picture-in-Picture (PiP)",
+    "Остановить видео для всех": "Stop video for everyone",
+    "Синхронизировать с комнатой": "Sync with room",
+    "Настройки видео (качество, скорость, дорожки)": "Video settings (quality, speed, tracks)",
+    "Выйти из полного экрана (Esc)": "Exit Fullscreen (Esc)"
   };
 
   const DICT_EN_LOWER = Object.create(null);

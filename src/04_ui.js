@@ -213,6 +213,8 @@
       this._micLevelUnsub = null;
       this.hdEnhancerOpen = false;
       this.hdVolOpen = false;
+      this.hdBarCollapsed = localStorage.getItem("tc_hd_bar_collapsed") === "1";
+      this._nativeFsActive = false;
       this.activeActivityByChannel = {};
       this.els = {};
       this._dockTimer = null;
@@ -227,6 +229,14 @@
       this._vuStream = null;
       this._vuRaf = null;
       this._camStream = null;
+      this._pointerDown = false;
+      this._pointerDownTimer = null;
+      this._deferredRender = false;
+      this._lastRailHtml = "";
+      this._lastSidebarHtml = "";
+      this._lastStageHdrHtml = "";
+      this._lastActStripHtml = "";
+      this._lastStageBodyHtml = "";
     }
 
     get docked() {
@@ -486,11 +496,36 @@
           this.updateInteractiveHud();
         });
       }
+      if (NS.Activities && typeof NS.Activities.onChange === "function") {
+        NS.Activities.onChange(() => {
+          this.renderStageHeader();
+        });
+      }
 
       window.addEventListener("resize", () => {
         this._positionSettingsPanel();
         this.scheduleDockSync();
       });
+      const releasePointer = () => {
+        if (this._pointerDownTimer) { clearTimeout(this._pointerDownTimer); this._pointerDownTimer = null; }
+        this._pointerDown = false;
+        if (this._deferredRender) {
+          setTimeout(() => {
+            if (!this._pointerDown && this._deferredRender) {
+              this._deferredRender = false;
+              this.render();
+            }
+          }, 0);
+        }
+      };
+      window.addEventListener("pointerdown", () => {
+        this._pointerDown = true;
+        if (this._pointerDownTimer) clearTimeout(this._pointerDownTimer);
+        this._pointerDownTimer = setTimeout(releasePointer, 4000);
+      }, true);
+      window.addEventListener("pointerup", releasePointer, true);
+      window.addEventListener("pointercancel", releasePointer, true);
+      window.addEventListener("blur", releasePointer);
       document.addEventListener("fullscreenchange", () => {
         if (!document.fullscreenElement && this.stageMode === "fullscreen") {
           this.setStageMode("embedded");
@@ -735,14 +770,30 @@
       document.body.classList.toggle("tc-active", !this.classicMode);
       document.body.classList.toggle("tc-channel-mode", !this.classicMode && !NS.Sync.homeMode);
       document.body.classList.toggle("tc-chat-collapsed", this.chatCollapsed);
-      const isFs = !this.classicMode && this.stageMode === "fullscreen" && !!NS.Sync.activeRoomId;
+      const chId = NS.Sync.activeChannelId;
+      const curActTab = chId ? this.getActiveActivityTab(chId) : null;
+      const canFs = !this.classicMode && (!!NS.Sync.activeRoomId || curActTab === "cinema");
+      const isFs = canFs && this.stageMode === "fullscreen";
+      const isMediaFs = isFs && (
+        curActTab === "cinema" ||
+        !!NS.Sync.watchingHdStream ||
+        !!(NS.Sync.selfHdStream && NS.Sync.showSelfHdInStage)
+      );
       document.body.classList.toggle("tc-stage-fullscreen", isFs);
+      document.body.classList.toggle("tc-media-fullscreen", isMediaFs);
+      if (isFs !== !!this._nativeFsActive) {
+        this._nativeFsActive = isFs;
+        NS.Api.nativeWindowFullscreen(isFs).catch(() => {});
+      }
       this.renderUpdateBanner();
       this.scheduleDockSync();
     }
 
     setClassicMode(flag) {
       this.classicMode = !!flag;
+      if (this.classicMode && this.stageMode === "fullscreen") {
+        this.stageMode = "embedded";
+      }
       this.applyShellClasses();
       this.toast(
         this.classicMode
@@ -801,12 +852,12 @@
         NS.Api.syncYandexUpdateBannerVisibility();
       }
       if (!NS.Api.blockYandexNotifications) return;
-      document.querySelectorAll(".ui-popup, [role='dialog'], [class*='onboarding' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='promo' i]").forEach((el) => {
+      document.querySelectorAll(".ui-popup, [role='dialog'], [class*='onboarding' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='promo' i], [class*='rating' i], [class*='feedback' i]").forEach((el) => {
         if (!el || (el.id && el.id.startsWith("tc-")) || el.closest(".yamb-Main, #tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) return;
         const txt = el.textContent || "";
         const cls = String(el.className || "");
-        if (/Ширину колонок можно менять|Потяните границу списка чатов|А что ещё\?/i.test(txt) ||
-            /onboarding|whats-new|WhatsNew|promo/i.test(cls)) {
+        if (/Ширину колонок можно менять|Потяните границу списка чатов|А что ещё\?|Оцените качество|Как прошёл звонок|Как прошла встреча|Установите приложение|Разрешите уведомления/i.test(txt) ||
+            /onboarding|whats-new|WhatsNew|promo|call-rating|rate-call/i.test(cls)) {
           el.setAttribute("data-tc-promo-hidden", "1");
           el.setAttribute("data-tc-hidden", "1");
         }
@@ -1327,6 +1378,11 @@
         const sp = this.els.fab.querySelector("span");
         if (sp) sp.textContent = isEn ? "Return to Kimerra" : "Вернуться в Kimerra";
       }
+      this._lastRailHtml = "";
+      this._lastSidebarHtml = "";
+      this._lastStageHdrHtml = "";
+      this._lastActStripHtml = "";
+      this._lastStageBodyHtml = "";
       this.render();
       if (this.settingsOpen) this.renderSettings();
       if (this.ctxOpen) this.closeContextMenu();
@@ -1343,16 +1399,15 @@
     // ---------- Render Root ----------
     render() {
       if (!this.els.rail) return;
+      if (this._pointerDown) {
+        this._deferredRender = true;
+        return;
+      }
       this.renderUpdateBanner();
       this.renderGuildRail();
       this.renderSidebar();
       this.renderStage();
       this.updateWhisperHud();
-      if (NS.I18n && NS.I18n.lang === "en") {
-        NS.I18n.translateSubtree(this.els.rail);
-        NS.I18n.translateSubtree(this.els.sidebar);
-        NS.I18n.translateSubtree(this.els.stage);
-      }
       this.scheduleDockSync();
     }
 
@@ -1425,9 +1480,12 @@
       `;
 
       const rail = this.els.rail;
+      if (html === this._lastRailHtml && rail.childElementCount > 0) return;
+      this._lastRailHtml = html;
       const prevScroll = rail.scrollTop;
       rail.innerHTML = html;
       rail.scrollTop = prevScroll;
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(rail);
 
       const tipEl = this.els.railTip;
       if (tipEl) {
@@ -1854,11 +1912,15 @@
       `;
 
       const sb = this.els.sidebar;
+      const fullSbHtml = headerHtml + bodyHtml + voicePanelHtml + userPanelHtml;
+      if (fullSbHtml === this._lastSidebarHtml && sb.childElementCount > 0) return;
+      this._lastSidebarHtml = fullSbHtml;
       const oldSbBody = sb.querySelector(".tc-sidebar-body");
       const prevSbScroll = oldSbBody ? oldSbBody.scrollTop : 0;
-      sb.innerHTML = headerHtml + bodyHtml + voicePanelHtml + userPanelHtml;
+      sb.innerHTML = fullSbHtml;
       const newSbBody = sb.querySelector(".tc-sidebar-body");
       if (newSbBody && prevSbScroll > 0) newSbBody.scrollTop = prevSbScroll;
+      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(sb);
 
       // Wire sidebar events
       if (isHome) {
@@ -2026,9 +2088,12 @@
       const setOrRemoveStrip = (stripHtml, onBindStrip) => {
         let strip = stg.querySelector(".tc-act-strip");
         if (!stripHtml) {
+          this._lastActStripHtml = "";
           if (strip) strip.remove();
           return;
         }
+        if (strip && stripHtml === this._lastActStripHtml) return;
+        this._lastActStripHtml = stripHtml;
         if (!strip) {
           strip = document.createElement("div");
           strip.className = "tc-act-strip";
@@ -2040,7 +2105,7 @@
       };
 
       if (NS.Sync.homeMode) {
-        hdr.innerHTML = `
+        const homeHdrHtml = `
           <div class="tc-stage-title">
             ${ICONS.friends(18)}
             <span>Друзья</span>
@@ -2055,11 +2120,15 @@
           </div>
         `;
         setOrRemoveStrip("", null);
-        hdr.querySelectorAll("[data-ftab]").forEach((b) => {
-          b.onclick = () => { this.friendsTab = b.dataset.ftab; this.renderStage(); };
-        });
-        hdr.querySelector("[data-act='toggle-chat']").onclick = () => this.toggleChat();
-        if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(hdr);
+        if (homeHdrHtml !== this._lastStageHdrHtml || hdr.childElementCount === 0) {
+          this._lastStageHdrHtml = homeHdrHtml;
+          hdr.innerHTML = homeHdrHtml;
+          hdr.querySelectorAll("[data-ftab]").forEach((b) => {
+            b.onclick = () => { this.friendsTab = b.dataset.ftab; this.renderStage(); };
+          });
+          hdr.querySelector("[data-act='toggle-chat']").onclick = () => this.toggleChat();
+          if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(hdr);
+        }
         return;
       }
 
@@ -2092,9 +2161,11 @@
           if (!meta) continue;
           const muted = NS.Activities.isMuted(chId, actId);
           const lbl = isEn ? meta.nameEn : meta.name;
+          const bgLive = (actId === "cinema" && NS.Activities.isCinemaPlayingInBg && NS.Activities.isCinemaPlayingInBg(chId))
+            || (actId === "dj" && NS.Activities._djActiveChatId === chId && curActTab !== "dj" && NS.Activities._djAudio && !NS.Activities._djAudio.paused);
           actTabsHtml += `
             <span class="tc-act-tab-wrap ${curActTab === actId ? "active" : ""} ${muted ? "muted" : ""}">
-              <button type="button" class="tc-act-tab-btn" data-act-tab="${esc(actId)}" title="${esc(lbl)}">${meta.icon} <span data-tc-no-i18n="1">${esc(lbl)}</span></button>
+              <button type="button" class="tc-act-tab-btn" data-act-tab="${esc(actId)}" title="${esc(lbl)}${bgLive ? " (играет в фоне)" : ""}">${meta.icon} <span data-tc-no-i18n="1">${esc(lbl)}</span>${bgLive ? `<span class="tc-act-bg-dot" title="Играет в фоне">▶</span>` : ""}</button>
               <button type="button" class="tc-act-mute-x" data-act-mute="${esc(actId)}" title="${muted ? "Включить вкладку" : "Заглушить вкладку для себя"}">${muted ? "↺" : "✕"}</button>
             </span>
           `;
@@ -2105,11 +2176,11 @@
         actTabsHtml += `</div>`;
       }
 
-      hdr.innerHTML = `
+      const hdrHtml = `
         <div class="tc-stage-title">
           ${room ? ICONS.speaker(18) : ICONS.kimerraLogo(20)}
           <span data-tc-no-i18n="1">${esc(room ? room.name : (view && view.chat && view.chat.name) || "Kimerra")}</span>
-          ${room && NS.Sync.callStartedAt ? `<span id="tc-live-call-timer" class="tc-call-timer">${formatDuration(Date.now() - NS.Sync.callStartedAt)}</span>` : ""}
+          ${room && NS.Sync.callStartedAt ? `<span id="tc-live-call-timer" class="tc-call-timer" data-tc-no-i18n="1"></span>` : ""}
           <span class="tc-stage-subtitle" data-tc-no-i18n="1">
             ${room ? esc((view && view.chat && view.chat.name) || "") : `${view ? view.rooms.length : 0}/${NS.PROTOCOL.MAX_ROOMS}`}
           </span>
@@ -2134,6 +2205,25 @@
         </div>
       `;
 
+      if (hdrHtml !== this._lastStageHdrHtml || hdr.childElementCount === 0) {
+        this._lastStageHdrHtml = hdrHtml;
+        hdr.innerHTML = hdrHtml;
+        const backCallBtn = hdr.querySelector("[data-act='back-to-call']");
+        if (backCallBtn && NS.Sync.voiceChannelId) backCallBtn.onclick = () => NS.Sync.setActiveChannel(NS.Sync.voiceChannelId);
+        hdr.querySelectorAll("[data-smode]").forEach((b) => {
+          b.onclick = () => this.setStageMode(b.dataset.smode);
+        });
+        const invBtn = hdr.querySelector("[data-act='invite']");
+        if (invBtn) invBtn.onclick = () => this.openInviteModal(chId);
+        const chBtn = hdr.querySelector("[data-act='toggle-chat']");
+        if (chBtn) chBtn.onclick = () => this.toggleChat();
+        if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(hdr);
+      }
+      const timerEl = hdr.querySelector("#tc-live-call-timer");
+      if (timerEl && NS.Sync.callStartedAt) {
+        timerEl.textContent = formatDuration(Date.now() - NS.Sync.callStartedAt);
+      }
+
       setOrRemoveStrip(actTabsHtml, (strip) => {
         strip.querySelectorAll("[data-act-tab]").forEach((b) => {
           b.onclick = () => {
@@ -2153,17 +2243,6 @@
         const mngActsBtn = strip.querySelector("[data-act='manage-activities']");
         if (mngActsBtn) mngActsBtn.onclick = () => this.openManageActivitiesModal(chId);
       });
-
-      const backCallBtn = hdr.querySelector("[data-act='back-to-call']");
-      if (backCallBtn && NS.Sync.voiceChannelId) backCallBtn.onclick = () => NS.Sync.setActiveChannel(NS.Sync.voiceChannelId);
-      hdr.querySelectorAll("[data-smode]").forEach((b) => {
-        b.onclick = () => this.setStageMode(b.dataset.smode);
-      });
-      const invBtn = hdr.querySelector("[data-act='invite']");
-      if (invBtn) invBtn.onclick = () => this.openInviteModal(chId);
-      const chBtn = hdr.querySelector("[data-act='toggle-chat']");
-      if (chBtn) chBtn.onclick = () => this.toggleChat();
-      if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(hdr);
     }
 
     updateStreamsGalleryThumbs() {
@@ -2231,6 +2310,9 @@
         }).join("");
       }
 
+      this._lastStageHdrHtml = "";
+      this._lastActStripHtml = "";
+      this._lastStageBodyHtml = "";
       stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body"><div id="tc-streams-gallery" class="tc-streams-gallery tc-scroll">${cardsHtml}</div></div>`;
       this.renderStageHeader();
 
@@ -2351,8 +2433,12 @@
           `;
         }
 
+        this._lastStageBodyHtml = "";
+        this._lastStageHdrHtml = "";
+        this._lastActStripHtml = "";
         stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body">${bodyHtml}</div>`;
         this.renderStageHeader();
+        if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(stg);
 
         const filt = stg.querySelector("#tc-friends-filter");
         if (filt) filt.oninput = () => { this.friendsSearch = filt.value; this.renderStage(); const f2 = stg.querySelector("#tc-friends-filter"); if (f2) { f2.focus(); f2.selectionStart = f2.selectionEnd = f2.value.length; } };
@@ -2395,16 +2481,20 @@
       const view = chId ? NS.Sync.getChannelView(chId) : null;
       const curActTab = view ? this.getActiveActivityTab(chId) : null;
       if (curActTab === "__streams__") {
+        this._lastStageBodyHtml = "";
         if (NS.Activities) NS.Activities.unmount();
         this.renderStreamsGallery(stg, chId, view);
         return;
       }
       if (curActTab && NS.Activities) {
+        this._lastStageBodyHtml = "";
         const existingHost = stg.querySelector("#tc-activity-host");
         if (existingHost && existingHost.dataset.actCh === chId && existingHost.dataset.actTab === curActTab) {
           this.renderStageHeader();
           return;
         }
+        this._lastStageHdrHtml = "";
+        this._lastActStripHtml = "";
         stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body"><div id="tc-activity-host" data-act-ch="${esc(chId)}" data-act-tab="${esc(curActTab)}"></div></div>`;
         this.renderStageHeader();
         NS.Activities.mountTab(stg.querySelector("#tc-activity-host"), chId, curActTab);
@@ -2424,17 +2514,11 @@
         const isWatchingPeerHd = !!(NS.Sync.watchingHdStream && peerHdStreamer && NS.Sync.watchingHdStream.id === peerHdStreamer.hdStream.id);
         const isSelfHd = !!NS.Sync.selfHdStream;
         const activeHdObj = isSelfHd ? NS.Sync.selfHdStream : (isWatchingPeerHd ? NS.Sync.watchingHdStream : null);
-        const isVdoStream = !!(activeHdObj && activeHdObj.engine === "vdo");
         const isInteractiveStream = !!(activeHdObj && activeHdObj.engine === "interactive");
-        const vdoUrl = isVdoStream
-          ? (isSelfHd
-              ? (activeHdObj.pushUrl || (NS.HdRtc && NS.HdRtc.buildVdoPushUrl(activeHdObj.id, activeHdObj)) || "")
-              : (activeHdObj.viewUrl || (NS.HdRtc && NS.HdRtc.buildVdoViewUrl(activeHdObj.id, activeHdObj)) || ""))
-          : "";
         const hdOverlayActive = !!(NS.Sync.watchingHdStream || (isSelfHd && NS.Sync.showSelfHdInStage));
         const hdStreamKey = isSelfHd
-          ? ((isVdoStream ? "vdo:" : isInteractiveStream ? "int:" : "self:") + (NS.Sync.selfHdStream?.id || ""))
-          : ((isVdoStream ? "vdoview:" : isInteractiveStream ? "intview:" : "view:") + (NS.Sync.watchingHdStream?.id || ""));
+          ? ((isInteractiveStream ? "int:" : "self:") + (NS.Sync.selfHdStream?.id || ""))
+          : ((isInteractiveStream ? "intview:" : "view:") + (NS.Sync.watchingHdStream?.id || ""));
 
         let hdBannerHtml = "";
         if (isSelfHd) {
@@ -2458,7 +2542,6 @@
               </div>
               <div class="tc-hd-banner-acts">
                 ${isInteractiveStream && (grantGuids.length || reqGuids.length) ? `<button class="tc-btn tc-btn-danger" style="height:26px;padding:0 9px;font-size:11px" data-act="int-revoke-all">Отозвать доступ</button>` : ""}
-                ${isVdoStream && vdoUrl ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="open-vdo-ext">В браузере</button>` : ""}
                 <button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="toggle-self-hd">
                   ${NS.Sync.showSelfHdInStage ? "Скрыть своё окно" : "Показать своё окно"}
                 </button>
@@ -2486,7 +2569,6 @@
                     ? `<span style="font-size:11px;color:var(--tc-text-muted)">Только просмотр</span>`
                     : `<button class="tc-btn tc-btn-primary" style="height:26px;padding:0 10px;font-size:12px" data-act="int-req-ctrl" ${NS.HdRtc && NS.HdRtc.viewerCtrlRequested ? "disabled" : ""}>${NS.HdRtc && NS.HdRtc.viewerCtrlRequested ? "⏳ Запрос отправлен" : "🖱️ Запросить управление"}</button>`
                 ) : ""}
-                ${isWatchingPeerHd && isVdoStream && vdoUrl ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="open-vdo-ext">В браузере</button>` : ""}
                 ${isWatchingPeerHd
                   ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 10px;font-size:12px" data-act="unwatch-hd">Свернуть</button>`
                   : `<button class="tc-btn tc-btn-primary" style="height:26px;padding:0 10px;font-size:12px" data-act="watch-hd" data-hd-guid="${esc(peerHdStreamer.guid)}">Смотреть</button>`}
@@ -2559,7 +2641,6 @@
           rebindActAll("[data-act='unwatch-hd']", async () => { await NS.Sync.stopWatchingHdStream(true); this.toast("HD-просмотр свёрнут", "info"); });
           rebindActAll("[data-act='toggle-self-hd']", () => { NS.Sync.showSelfHdInStage = !NS.Sync.showSelfHdInStage; this.renderStage(); this.forceSyncDockNow(); });
           rebindActAll("[data-act='stop-hd']", async () => { await NS.Sync.stopStream(); this.toast("Стрим остановлен", "info"); });
-          rebindActAll("[data-act='open-vdo-ext']", () => { if (vdoUrl) NS.Api.nativeOpenExternalUrl(vdoUrl); });
 
           const mBtn = stg.querySelector("[data-act='toggle-mute']");
           if (mBtn) {
@@ -2583,6 +2664,10 @@
           if (popBtn) popBtn.classList.toggle("active", this.stageMode === "popout");
           const fsBtnEl = stg.querySelector(".tc-dockbar-right [data-act='fs-btn']");
           if (fsBtnEl) fsBtnEl.classList.toggle("active", this.stageMode === "fullscreen");
+          stg.querySelectorAll("#tc-hd-player [data-act='fs-btn']").forEach((hbFs) => {
+            hbFs.classList.toggle("active", this.stageMode === "fullscreen");
+            hbFs.innerHTML = this.stageMode === "fullscreen" ? ICONS.fullscreenExit(15) : ICONS.fullscreen(15);
+          });
           stg.querySelectorAll("[data-act='hd-mute']").forEach((hmBtn) => {
             if (NS.HdRtc) hmBtn.innerHTML = NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15);
           });
@@ -2590,9 +2675,6 @@
           const curVid = stg.querySelector("#tc-hd-video");
           if (curVid && NS.HdRtc) {
             NS.HdRtc.attachVideoElement(curVid);
-            this.applyHdVisualFilters();
-            this.updateHdHud();
-          } else if (stg.querySelector("#tc-vdo-frame")) {
             this.applyHdVisualFilters();
             this.updateHdHud();
           }
@@ -2603,7 +2685,7 @@
 
         const ctrlActiveCls = (isWatchingPeerHd && isInteractiveStream && NS.HdRtc && NS.HdRtc.viewerCtrlGranted && NS.HdRtc.viewerCtrlActive) ? "ctrl-active" : "";
         const hdPlayerHtml = `
-          <div id="tc-hd-player" class="tc-hd-player ${ctrlActiveCls}" data-hd-stream-key="${esc(hdStreamKey)}" tabindex="0">
+          <div id="tc-hd-player" class="tc-hd-player ${ctrlActiveCls} ${this.hdBarCollapsed ? "bar-collapsed" : ""}" data-hd-stream-key="${esc(hdStreamKey)}" tabindex="0">
             <svg width="0" height="0" style="position:absolute">
               <defs>
                 <filter id="tc-hd-sharpen">
@@ -2611,15 +2693,13 @@
                 </filter>
               </defs>
             </svg>
-            ${isVdoStream && vdoUrl
-              ? `<iframe id="tc-vdo-frame" src="${esc(vdoUrl)}" allow="autoplay; camera; microphone; display-capture; fullscreen; clipboard-read; clipboard-write" allowfullscreen style="width:100%;height:100%;border:0;background:#000"></iframe>`
-              : `<video id="tc-hd-video" autoplay playsinline muted></video>`}
+            <video id="tc-hd-video" autoplay playsinline muted></video>
             <div id="tc-remote-cursors"></div>
             <div class="tc-hd-overlay-top" style="${hdP.showStats ? "" : "display:none"}">
-              <span class="tc-live-pill vdo">${isVdoStream ? "SFU PRO" : (isInteractiveStream ? "INTERACTIVE" : "LIVE")}</span>
+              <span class="tc-live-pill vdo">${isInteractiveStream ? "INTERACTIVE" : "LIVE"}</span>
               <span id="tc-hd-stats" class="tc-hd-stats-pill">Запуск потока...</span>
             </div>
-            <div class="tc-hd-vol-pop ${this.hdVolOpen ? "open" : ""}" id="tc-hd-vol-pop">
+            <div class="tc-hd-vol-pop ${this.hdVolOpen && !this.hdBarCollapsed ? "open" : ""}" id="tc-hd-vol-pop">
               <div style="display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#fff;font-size:12px">
                 <span>Громкость стрима</span>
                 <span id="tc-hd-vol-pop-val">${stVolPct}%</span>
@@ -2629,7 +2709,7 @@
                 <input id="tc-hd-vol-pop-rng" type="range" min="0" max="200" step="5" value="${stVolPct}" style="flex:1" title="Громкость стрима (0–200%)"/>
               </div>
             </div>
-            <div class="tc-hd-enh-pop ${this.hdEnhancerOpen ? "open" : ""}" id="tc-hd-enh-pop">
+            <div class="tc-hd-enh-pop ${this.hdEnhancerOpen && !this.hdBarCollapsed ? "open" : ""}" id="tc-hd-enh-pop">
               <div style="font-weight:700;color:#fff;font-size:12px">Улучшайзер и громкость стрима</div>
               <div>
                 <div style="display:flex;justify-content:space-between;font-size:11px"><span>Резкость</span><span id="tc-enh-s-val">${hdP.sharpness ?? 0}%</span></div>
@@ -2653,19 +2733,20 @@
               </div>
               <button id="tc-enh-reset" class="tc-btn tc-btn-ghost" style="height:26px;font-size:11px">Сбросить фильтры</button>
             </div>
-            <div class="tc-hd-overlay-bot ${(this.hdEnhancerOpen || this.hdVolOpen) ? "pinned" : ""}">
+            <button type="button" id="tc-hd-bar-expand" class="tc-hd-bar-expand" data-act="hd-bar-toggle" title="Развернуть панель стрима">▲ Панель</button>
+            <div class="tc-hd-overlay-bot">
               <div style="display:flex;align-items:center;gap:8px">
                 ${isWatchingPeerHd ? `
                   <button class="tc-mini-ctl-btn" data-act="hd-mute" title="Звук стрима">${NS.HdRtc && NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
                   <input id="tc-hd-pvol" type="range" min="0" max="200" step="5" value="${stVolPct}" style="width:92px" title="Громкость стрима (0–200%)"/>
                   <span id="tc-hd-pvol-lbl" style="font-size:11px;color:#d1d5db;min-width:34px">${stVolPct}%</span>
-                ` : `<span style="font-size:11px;color:#b5bac1">${isVdoStream ? "Meshcast SFU 60 FPS" : "Локальное превью без эха"}</span>`}
+                ` : `<span style="font-size:11px;color:#b5bac1">Локальное превью без эха</span>`}
               </div>
               <div style="display:flex;align-items:center;gap:6px">
-                ${isVdoStream && vdoUrl ? `<button class="tc-btn tc-btn-ghost" style="height:26px;padding:0 9px;font-size:11px" data-act="open-vdo-ext" title="Открыть стрим в отдельном браузере">В браузере</button>` : ""}
                 <button class="tc-mini-ctl-btn ${this.hdVolOpen ? "active" : ""}" data-act="hd-vol-btn" title="Громкость стрима (0–200%)">${NS.HdRtc && NS.HdRtc.viewerMuted ? ICONS.volumeOff(15) : ICONS.volume(15)}</button>
                 <button class="tc-mini-ctl-btn ${this.hdEnhancerOpen ? "active" : ""}" data-act="hd-enh-btn" title="Улучшайзер (резкость, яркость, контраст, цвет, громкость)">${ICONS.sparkles(15)}</button>
-                <button class="tc-mini-ctl-btn" data-act="fs-btn" title="На весь экран">${ICONS.fullscreen(15)}</button>
+                <button class="tc-mini-ctl-btn ${this.stageMode === "fullscreen" ? "active" : ""}" data-act="fs-btn" title="${this.stageMode === "fullscreen" ? "Выйти из полного экрана (Esc)" : "На весь экран монитора"}">${this.stageMode === "fullscreen" ? ICONS.fullscreenExit(15) : ICONS.fullscreen(15)}</button>
+                <button type="button" class="tc-btn tc-btn-ghost" style="height:26px;padding:0 9px;font-size:11px" data-act="hd-bar-toggle" title="Скрыть нижнюю панель">▼ Скрыть</button>
                 <button class="tc-btn tc-btn-danger" style="height:26px;padding:0 10px;font-size:11px" data-act="${isSelfHd ? "stop-hd" : "unwatch-hd"}">${isSelfHd ? "Стоп" : "Закрыть"}</button>
               </div>
             </div>
@@ -2674,7 +2755,6 @@
 
         bodyHtml = `
           <div class="tc-call-stage">
-            <button type="button" class="tc-fs-exit-fab" data-act="fs-btn" title="Выйти из полного экрана (Esc)">${ICONS.fullscreenExit(14)} <span>Выйти из полного экрана</span></button>
             ${switcherHtml}
             ${hdBannerHtml}
             <div id="tc-dock-viewport">
@@ -2788,7 +2868,19 @@
         `;
       }
 
-      stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body">${bodyHtml}</div>`;
+      const existingBody = stg.querySelector(".tc-stage-body");
+      if (existingBody && bodyHtml === this._lastStageBodyHtml) {
+        this.renderStageHeader();
+        return;
+      }
+      this._lastStageBodyHtml = bodyHtml;
+      if (!stg.querySelector(".tc-stage-header") || !existingBody) {
+        this._lastStageHdrHtml = "";
+        this._lastActStripHtml = "";
+        stg.innerHTML = `<div class="tc-stage-header"></div><div class="tc-stage-body">${bodyHtml}</div>`;
+      } else {
+        existingBody.innerHTML = bodyHtml;
+      }
       this.renderStageHeader();
 
       stg.querySelectorAll("[data-act='join-room']").forEach((b) => {
@@ -2870,11 +2962,22 @@
           this.toast("Стрим остановлен", "info");
         };
       });
-      stg.querySelectorAll("[data-act='open-vdo-ext']").forEach((btn) => {
-        btn.onclick = () => {
-          const curObj = NS.Sync.selfHdStream || NS.Sync.watchingHdStream;
-          const u = curObj && (NS.Sync.selfHdStream ? curObj.pushUrl : curObj.viewUrl);
-          if (u) NS.Api.nativeOpenExternalUrl(u);
+      stg.querySelectorAll("[data-act='hd-bar-toggle']").forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          this.hdBarCollapsed = !this.hdBarCollapsed;
+          localStorage.setItem("tc_hd_bar_collapsed", this.hdBarCollapsed ? "1" : "0");
+          const pl = stg.querySelector("#tc-hd-player");
+          if (pl) pl.classList.toggle("bar-collapsed", this.hdBarCollapsed);
+          if (this.hdBarCollapsed) {
+            this.hdEnhancerOpen = false;
+            this.hdVolOpen = false;
+            const ep = stg.querySelector("#tc-hd-enh-pop");
+            const vp = stg.querySelector("#tc-hd-vol-pop");
+            if (ep) ep.classList.remove("open");
+            if (vp) vp.classList.remove("open");
+            stg.querySelectorAll("[data-act='hd-enh-btn'], [data-act='hd-vol-btn']").forEach((b) => b.classList.remove("active"));
+          }
         };
       });
 
@@ -2885,9 +2988,6 @@
           if (NS.HdRtc.viewing && NS.HdRtc.viewingInfo?.engine === "interactive" && NS.HdRtc.viewerCtrlGranted && NS.HdRtc.viewerCtrlActive) return;
           this.setStageMode(this.stageMode === "fullscreen" ? "embedded" : "fullscreen");
         };
-        this.applyHdVisualFilters();
-        this.updateHdHud();
-      } else if (stg.querySelector("#tc-vdo-frame")) {
         this.applyHdVisualFilters();
         this.updateHdHud();
       }
@@ -2901,10 +3001,8 @@
           if (this.hdVolOpen) this.hdEnhancerOpen = false;
           const vpop = stg.querySelector("#tc-hd-vol-pop");
           const epop = stg.querySelector("#tc-hd-enh-pop");
-          const bar = stg.querySelector(".tc-hd-overlay-bot");
           if (vpop) vpop.classList.toggle("open", this.hdVolOpen);
           if (epop) epop.classList.toggle("open", this.hdEnhancerOpen);
-          if (bar) bar.classList.toggle("pinned", this.hdVolOpen || this.hdEnhancerOpen);
           volBtn.classList.toggle("active", this.hdVolOpen);
           if (enhBtn) enhBtn.classList.toggle("active", this.hdEnhancerOpen);
         };
@@ -2915,10 +3013,8 @@
           if (this.hdEnhancerOpen) this.hdVolOpen = false;
           const pop = stg.querySelector("#tc-hd-enh-pop");
           const vpop = stg.querySelector("#tc-hd-vol-pop");
-          const bar = stg.querySelector(".tc-hd-overlay-bot");
           if (pop) pop.classList.toggle("open", this.hdEnhancerOpen);
           if (vpop) vpop.classList.toggle("open", this.hdVolOpen);
-          if (bar) bar.classList.toggle("pinned", this.hdEnhancerOpen || this.hdVolOpen);
           enhBtn.classList.toggle("active", this.hdEnhancerOpen);
           if (volBtn) volBtn.classList.toggle("active", this.hdVolOpen);
         };
@@ -3004,7 +3100,7 @@
     }
 
     applyHdVisualFilters() {
-      const vid = document.getElementById("tc-hd-video") || document.getElementById("tc-vdo-frame");
+      const vid = document.getElementById("tc-hd-video");
       if (!vid || !NS.HdRtc) return;
       const p = NS.HdRtc.prefs || {};
       const sharp = Math.max(0, Math.min(100, Number(p.sharpness ?? 0)));
@@ -3570,7 +3666,54 @@
           this.toast("Вы покинули канал", "info");
         }
       });
+      if (view.isAdmin) {
+        items.push({
+          label: "🗑️ Удалить канал навсегда",
+          danger: true,
+          onClick: () => this.openDeleteChannelConfirmModal(chatId)
+        });
+      }
       this.showContextMenu(e, items);
+    }
+
+    openDeleteChannelConfirmModal(chatId) {
+      const view = NS.Sync.getChannelView(chatId);
+      if (!view || !view.isAdmin) return;
+      const chName = (view.chat && view.chat.name) || "Канал";
+      const roomCount = Array.isArray(view.rooms) ? view.rooms.length : 0;
+      const body = `
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="font-size:14px;color:var(--tc-text-primary);line-height:1.45">
+            Вы действительно хотите <strong>полностью удалить канал «${esc(chName)}»</strong>?
+          </div>
+          <div style="font-size:12px;color:var(--tc-text-secondary);padding:10px 12px;border-radius:8px;background:rgba(218,55,60,0.12);border:1px solid rgba(218,55,60,0.35);line-height:1.45">
+            • Будут удалены все голосовые комнаты (${roomCount}), теневой чат консоли и настройки.<br/>
+            • Все участники будут отключены от комнат и исключены из канала.<br/>
+            • Публичная ссылка-приглашение станет недействительной.<br/>
+            • Это действие нельзя отменить.
+          </div>
+        </div>
+      `;
+      const foot = `
+        <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
+        <button id="tc-del-ch-ok" class="tc-btn tc-btn-danger">🗑️ Удалить навсегда</button>
+      `;
+      this.openModal("Удаление канала", body, foot, (root) => {
+        const okBtn = root.querySelector("#tc-del-ch-ok");
+        okBtn.onclick = async () => {
+          okBtn.disabled = true;
+          okBtn.textContent = "Удаление...";
+          try {
+            await NS.Sync.deleteChannelPermanently(chatId);
+            this.closeModal();
+            this.toast(`Канал «${chName}» полностью удалён`, "success");
+          } catch (err) {
+            okBtn.disabled = false;
+            okBtn.textContent = "🗑️ Удалить навсегда";
+            this.toast((err && err.message) || "Не удалось удалить канал", "error");
+          }
+        };
+      });
     }
 
     openRoomContextMenu(e, chatId, roomId) {
@@ -3642,8 +3785,7 @@
               } else {
                 if (NS.Sync.watchingHdStream) await NS.Sync.stopWatchingHdStream(false);
                 if (!this.docked) {
-                  this.docked = true;
-                  localStorage.setItem("tc_docked", "1");
+                  this.setStageMode("embedded");
                 }
                 this.renderStage();
                 this.forceSyncDockNow();
@@ -4337,6 +4479,15 @@
           <label class="tc-field-label">Описание</label>
           <input id="tc-chs-desc" class="tc-input" value="${esc((view.chat && view.chat.description) || "")}" maxlength="120"/>
         </div>
+        ${view.isAdmin ? `
+          <div style="margin-top:6px;padding-top:12px;border-top:1px solid rgba(218,55,60,0.3);display:flex;align-items:center;justify-content:space-between;gap:12px">
+            <div>
+              <div style="font-size:12px;font-weight:700;color:#f26b6e">Опасная зона</div>
+              <div style="font-size:11px;color:var(--tc-text-muted)">Удаляет канал, все комнаты и консоль для всех участников</div>
+            </div>
+            <button type="button" id="tc-chs-delete-ch" class="tc-btn tc-btn-danger" style="height:30px;padding:0 12px;font-size:12px;flex-shrink:0">🗑️ Удалить канал</button>
+          </div>
+        ` : ""}
       `;
       const foot = `
         <button class="tc-btn tc-btn-ghost" data-m-close>Отмена</button>
@@ -4384,6 +4535,11 @@
           fileIn.value = "";
           renderPreview(prevEl, "");
         };
+
+        const delChBtn = root.querySelector("#tc-chs-delete-ch");
+        if (delChBtn) {
+          delChBtn.onclick = () => this.openDeleteChannelConfirmModal(chatId);
+        }
 
         okBtn.onclick = async () => {
           const name = root.querySelector("#tc-chs-name").value.trim();
@@ -6080,7 +6236,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.1")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.2")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -6205,7 +6361,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.1")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.2")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>

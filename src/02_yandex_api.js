@@ -1264,9 +1264,94 @@
     async leaveChannel(chatId) {
       if (!this.apiClient) throw new Error("apiClient unavailable");
       const st = this.getState();
-      const chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      let chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      if (typeof this.apiClient.getGroupChatInfo === "function") {
+        try {
+          const fresh = await this.apiClient.getGroupChatInfo({ chatId });
+          if (fresh && fresh.chat_id) chat = fresh;
+        } catch {}
+      }
       this.extraChats.delete(chatId);
       return this.apiClient.leaveChat(chatId, (chat && chat.version) || 1);
+    }
+
+    async muteChatNotifications(chatId) {
+      if (!this.apiClient || !chatId) return;
+      try {
+        if (typeof this.apiClient.updateChatSettings === "function") {
+          await this.apiClient.updateChatSettings(chatId, { mute: true }).catch(() => {});
+        } else if (typeof this.apiClient.changeChatNotifications === "function") {
+          await this.apiClient.changeChatNotifications({ chat_id: chatId, mute: true }).catch(() => {});
+        } else if (typeof this.apiClient.muteChat === "function") {
+          await this.apiClient.muteChat(chatId, true).catch(() => {});
+        }
+      } catch {}
+    }
+
+    async deleteOrDisbandChat(chatId, memberGuids = []) {
+      if (!this.apiClient || !chatId) return { ok: false };
+      const myGuid = this.getMyGuid();
+      const st = this.getState();
+      let chat = (st && st.chats && st.chats[chatId]) || this.extraChats.get(chatId);
+      if (typeof this.apiClient.getGroupChatInfo === "function") {
+        try {
+          const fresh = await this.apiClient.getGroupChatInfo({ chatId });
+          if (fresh && fresh.chat_id) chat = fresh;
+        } catch {}
+      }
+      const ver = (chat && chat.version) || 1;
+      // 1. Try native chat delete API if exposed by current Telemost client
+      for (const fnName of ["deleteChat", "removeChat", "deleteGroupChat"]) {
+        if (typeof this.apiClient[fnName] === "function") {
+          try {
+            await this.apiClient[fnName](chatId, ver);
+            this.extraChats.delete(chatId);
+            return { ok: true, method: fnName };
+          } catch {}
+          try {
+            await this.apiClient[fnName]({ chat_id: chatId, chatId, version: ver });
+            this.extraChats.delete(chatId);
+            return { ok: true, method: fnName };
+          } catch {}
+        }
+      }
+      // 2. Revoke public invite link so no one can rejoin
+      try {
+        await this.setChatInfo(chatId, undefined, undefined, { public: false });
+      } catch {}
+      // 3. Remove all non-self members (batch first, fallback per-member)
+      const others = Array.from(new Set(
+        (Array.isArray(memberGuids) ? memberGuids : [])
+          .concat(Array.isArray(chat && chat.members) ? chat.members : [])
+          .filter((g) => g && g !== myGuid)
+      ));
+      if (others.length > 0 && typeof this.apiClient.changeChatMembers === "function") {
+        let freshVer = ver;
+        if (typeof this.apiClient.getGroupChatInfo === "function") {
+          try {
+            const f2 = await this.apiClient.getGroupChatInfo({ chatId });
+            if (f2 && f2.version) freshVer = f2.version;
+          } catch {}
+        }
+        try {
+          const res = await this.apiClient.changeChatMembers({
+            chat_id: chatId,
+            version: freshVer,
+            users: { add: [], remove: others }
+          });
+          if (res && res.chat && res.chat.version) freshVer = res.chat.version;
+        } catch {
+          for (const g of others) {
+            await this.kickMemberFromChat(chatId, g).catch(() => {});
+          }
+        }
+      }
+      // 4. Leave the disbanded chat as admin
+      try {
+        await this.leaveChannel(chatId);
+      } catch {}
+      this.extraChats.delete(chatId);
+      return { ok: true, method: "disband" };
     }
 
     async createRoomConference(chatId) {
@@ -1486,6 +1571,7 @@
     nativeMediaResolve(url) { return this.nativeCall("/api/media/resolve", "POST", { url }, 15000); }
     nativeMediaChunk(payload) { return this.nativeCall("/api/media/chunk", "POST", payload || {}, 15000); }
     nativeAuthReady() { return this.nativeCall("/api/auth/ready", "POST", {}); }
+    nativeWindowFullscreen(enabled) { return this.nativeCall("/api/window/fullscreen", "POST", { enabled: !!enabled }); }
     nativeGameActivity() { return this.nativeCall("/api/activity/current", "GET"); }
     nativeInteractiveState(cfg) { return this.nativeCall("/api/interactive/state", "POST", cfg || {}); }
     nativeInteractiveInput(evt) { return this.nativeCall("/api/interactive/input", "POST", evt || {}, 800); }

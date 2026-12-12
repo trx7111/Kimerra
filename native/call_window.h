@@ -57,6 +57,8 @@ public:
     void restoreAndPause();
     void toggleMainWindowVisibility();
     void setAuthReady(bool ready);
+    bool setMainFullscreen(bool enabled);
+    bool isMainFullscreen() const { return mainFullscreen_.load(); }
 
     static bool isScreencastButtonSharing(int toggleState, const std::wstring& nameLower, const std::wstring& helpLower);
 
@@ -129,6 +131,13 @@ private:
 
     std::mutex dockMtx_;
     DockConfig dockCfg_{};
+
+    std::mutex fsMtx_;
+    std::atomic<bool> mainFullscreen_{false};
+    WINDOWPLACEMENT savedMainPlacement_{};
+    LONG_PTR savedMainStyle_ = 0;
+    LONG_PTR savedMainExStyle_ = 0;
+    bool mainFsSaved_ = false;
 
     std::mutex reqMtx_;
     std::string pendingAction_;

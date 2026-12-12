@@ -141,7 +141,63 @@ void CallWindowManager::setAuthReady(bool ready) {
     }
 }
 
+bool CallWindowManager::setMainFullscreen(bool enabled) {
+    std::lock_guard<std::mutex> lk(fsMtx_);
+    HWND mh = mainHwnd_.load();
+    if (!mh || !IsWindow(mh)) {
+        if (!enabled) {
+            mainFullscreen_.store(false);
+            mainFsSaved_ = false;
+        }
+        return false;
+    }
+    if (enabled) {
+        if (!mainFullscreen_.load()) {
+            savedMainPlacement_.length = sizeof(WINDOWPLACEMENT);
+            GetWindowPlacement(mh, &savedMainPlacement_);
+            savedMainStyle_ = GetWindowLongPtrW(mh, GWL_STYLE);
+            savedMainExStyle_ = GetWindowLongPtrW(mh, GWL_EXSTYLE);
+            mainFsSaved_ = true;
+        }
+        HMONITOR mon = MonitorFromWindow(mh, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) return false;
+        LONG_PTR newStyle = savedMainStyle_ & ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+        LONG_PTR newExStyle = savedMainExStyle_ & ~static_cast<LONG_PTR>(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+        SetWindowLongPtrW(mh, GWL_STYLE, newStyle);
+        SetWindowLongPtrW(mh, GWL_EXSTYLE, newExStyle);
+        SetWindowPos(
+            mh,
+            HWND_TOP,
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+        );
+        mainFullscreen_.store(true);
+        return true;
+    } else {
+        if (mainFullscreen_.load() && mainFsSaved_) {
+            SetWindowLongPtrW(mh, GWL_STYLE, savedMainStyle_);
+            SetWindowLongPtrW(mh, GWL_EXSTYLE, savedMainExStyle_);
+            SetWindowPlacement(mh, &savedMainPlacement_);
+            SetWindowPos(
+                mh,
+                nullptr,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+            );
+        }
+        mainFullscreen_.store(false);
+        mainFsSaved_ = false;
+        return true;
+    }
+}
+
 void CallWindowManager::restoreAndPause() {
+    setMainFullscreen(false);
     if (!running_.load()) {
         paused_.store(true);
         return;
@@ -442,6 +498,48 @@ void CallWindowManager::refreshWindows() {
         if (foundCall) {
             if (appIconBig_) SendMessageW(foundCall, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
             if (appIconSmall_) SendMessageW(foundCall, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+        }
+    }
+
+    // Suppress stray original Yandex Telemost popup/rating/update/mini-PiP windows once logged in.
+    // Strictly preserve: mainHwnd, callHwnd, trayHwnd, Win32 file dialogs (#32770), login windows,
+    // and child dialogs owned by mh or foundCall (such as screen-share picker or file upload dialog).
+    if (authReady_.load() && mh) {
+        for (HWND h : ctx.hwnds) {
+            if (!h || h == mh || h == foundCall || h == foundTray || h == ownTrayHwnd_) continue;
+            if (!IsWindow(h) || !IsWindowVisible(h)) continue;
+            HWND owner = GetWindow(h, GW_OWNER);
+            if (owner == mh || (foundCall && owner == foundCall)) continue;
+            std::wstring clsLower = toLowerW(getWinClassW(h));
+            if (clsLower == L"#32770" || clsLower.find(L"qwindow") == std::wstring::npos) continue;
+            if (containsAny(clsLower, {L"tray", L"ime"})) continue;
+            std::wstring titleLower = toLowerW(getWinTextW(h));
+            if (titleLower == L"applicationfallbackwindow") continue;
+            if (containsAny(titleLower, {
+                    L"\u0432\u0445\u043e\u0434", L"\u0432\u043e\u0439\u0442\u0438", L"\u0430\u0432\u0442\u043e\u0440\u0438\u0437",
+                    L"\u044f\u043d\u0434\u0435\u043a\u0441 id", L"yandex id", L"passport", L"login", L"sign in",
+                    L"\u044d\u043a\u0440\u0430\u043d", L"screen", L"share", L"\u043f\u043e\u043a\u0430\u0437"
+                })) {
+                continue;
+            }
+            RECT rc{};
+            GetWindowRect(h, &rc);
+            int rw = rc.right - rc.left;
+            int rh = rc.bottom - rc.top;
+            bool isStrayPromo = containsAny(titleLower, {
+                L"\u043e\u0446\u0435\u043d",       // оцен (Оцените звонок)
+                L"\u043a\u0430\u0447\u0435\u0441\u0442\u0432", // качеств
+                L"\u043e\u0431\u043d\u043e\u0432\u043b", // обновл
+                L"update",
+                L"\u0447\u0442\u043e \u043d\u043e\u0432", // что нов
+                L"whats new"
+            });
+            bool isMiniFloatingCallPip = (owner == nullptr && rw > 80 && rw < 340 && rh > 60 && rh < 260 &&
+                containsAny(titleLower, {L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost", L"\u0437\u0432\u043e\u043d\u043e\u043a"}));
+            if (isStrayPromo || isMiniFloatingCallPip) {
+                ShowWindow(h, SW_HIDE);
+                if (isStrayPromo) PostMessageW(h, WM_CLOSE, 0, 0);
+            }
         }
     }
 }
@@ -829,6 +927,7 @@ void CallWindowManager::workerLoop() {
     );
 
     DWORD lastRefreshTick = 0;
+    DWORD lastGeomTick = 0;
     while (running_.load()) {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -844,16 +943,18 @@ void CallWindowManager::workerLoop() {
         }
 
         if (!paused_.load() && !appClosing_.load()) {
+            DWORD nowTick = GetTickCount();
             if (dirtyNow) {
+                lastGeomTick = nowTick;
                 syncDockGeometry();
             }
-            DWORD nowTick = GetTickCount();
-            if (!draggingNow && (!currentlyDocked_ || nowTick - lastRefreshTick >= 120)) {
+            if (!draggingNow && (!currentlyDocked_ || nowTick - lastRefreshTick >= 140)) {
                 lastRefreshTick = nowTick;
                 refreshWindows();
                 updateTrayIconState();
             }
-            if (!dirtyNow) {
+            if (!dirtyNow && currentlyDocked_ && !currentlyHidden_ && (nowTick - lastGeomTick >= 100)) {
+                lastGeomTick = nowTick;
                 syncDockGeometry();
             }
             HWND chNow = callHwnd_.load();
@@ -938,6 +1039,7 @@ void CallWindowManager::workerLoop() {
         winEventHook_ = nullptr;
     }
     sInstance_ = nullptr;
+    setMainFullscreen(false);
     restoreCallWindow();
     CoUninitialize();
 }

@@ -9,9 +9,7 @@
     preset: "fhd60",       // hd60 | fhd60 | qhd60 | native60
     fps: 60,               // 30 | 60
     bitrate: 15000,        // kbps (4000..35000)
-    codec: "H264",         // auto | H264 | VP9 | AV1 (DXGI / VDO)
-    vdoCodec: "h264",      // h264 | vp9 | av1 (VDO Meshcast)
-    meshcast: false,       // VDO.Ninja Meshcast SFU mode for 3+ viewers
+    codec: "H264",         // auto | H264 | VP9 | AV1 (DXGI)
     contentHint: "motion", // motion (игры 60 FPS) | detail (текст)
     audio: true,
     audioBitrate: 256,     // 128 | 192 | 256 | 320 kbps
@@ -215,12 +213,20 @@
       this.decodedFrames = 0;
       this.decodedAudioChunks = 0;
       this.viewerPeers = new Map(); // viewerGuid -> RTCPeerConnection
+      this.syncChannels = new Map(); // streamer: viewerGuid -> RTCDataChannel ("kimerra-sync")
+      this._hostDisconnectTimers = new Map();
       this._binWs = null;
+      this._binWsPort = 0;
+      this._binWsReconnectTimer = null;
+      this._hostLastFramesSent = 0;
+      this._hostLastDecodedFrames = 0;
+      this._hostStallSec = 0;
 
       // Viewer state
       this.viewing = false;
       this.viewingInfo = null;
       this.viewingPeer = null;
+      this.viewerSyncDc = null;
       this.remoteStream = null;
       this.audioCtx = null;
       this.audioSrc = null;
@@ -234,6 +240,10 @@
       this._viewerRetryTimer = null;
       this._viewerJoinRetryTimer = null;
       this._viewerPendingIce = [];
+      this._viewerLastDecoded = 0;
+      this._viewerStallSec = 0;
+      this._viewerZeroDimSec = 0;
+      this._lastKfReqAt = 0;
       this._peerIceQueues = new Map();
 
       // Interactive Remote Control state
@@ -399,13 +409,18 @@
 
     _connectBinaryWs(port, attempt = 0) {
       if (!port || port <= 0 || !this.streaming) return;
+      this._binWsPort = port;
+      if (this._binWsReconnectTimer) {
+        clearTimeout(this._binWsReconnectTimer);
+        this._binWsReconnectTimer = null;
+      }
       try {
         if (this._binWs) { try { this._binWs.close(); } catch {} this._binWs = null; }
         const ws = new WebSocket(`ws://127.0.0.1:${port}`);
         ws.binaryType = "arraybuffer";
-        let opened = false;
+        let curAttempt = attempt;
         ws.onopen = () => {
-          opened = true;
+          curAttempt = 0;
           this.needKeyframe = true;
           NS.Api.nativeHdKeyframe();
         };
@@ -427,12 +442,27 @@
         ws.onerror = () => {};
         ws.onclose = () => {
           if (this._binWs === ws) this._binWs = null;
-          if (!opened && this.streaming && attempt < 6) {
-            setTimeout(() => this._connectBinaryWs(port, attempt + 1), 250);
+          if (this.streaming && this._binWsPort === port && !this._binWsReconnectTimer) {
+            const delay = Math.min(250 * Math.pow(1.5, Math.min(curAttempt, 8)), 2000);
+            this._binWsReconnectTimer = setTimeout(() => {
+              this._binWsReconnectTimer = null;
+              if (this.streaming && this._binWsPort === port) {
+                this._connectBinaryWs(port, curAttempt + 1);
+              }
+            }, delay);
           }
         };
         this._binWs = ws;
-      } catch {}
+      } catch {
+        if (this.streaming && this._binWsPort === port && !this._binWsReconnectTimer) {
+          this._binWsReconnectTimer = setTimeout(() => {
+            this._binWsReconnectTimer = null;
+            if (this.streaming && this._binWsPort === port) {
+              this._connectBinaryWs(port, attempt + 1);
+            }
+          }, 500);
+        }
+      }
     }
 
     _installNativeReceivers() {
@@ -637,111 +667,6 @@
       return this.streamInfo;
     }
 
-    _normalizeVdoOpts(opts = {}) {
-      const p = { ...this.prefs, ...(opts || {}) };
-      const pr = PRESETS[p.preset] || PRESETS.qhd60;
-      const w = typeof opts.w === "number" ? opts.w : pr.w;
-      const h = typeof opts.h === "number" ? opts.h : pr.h;
-      const fps = Number(p.fps) === 30 ? 30 : 60;
-      const vb = Math.max(4000, Math.min(35000, parseInt(p.bitrate, 10) || 15000));
-      let codec = String(p.vdoCodec || p.codec || "h264").toLowerCase();
-      if (codec === "auto") codec = "h264";
-      const hint = p.contentHint === "detail" ? "detail" : "motion";
-      const audio = p.audio !== false;
-      const meshcast = !!p.meshcast;
-      return { pr, w, h, fps, vb, codec, hint, audio, meshcast };
-    }
-
-    buildVdoPushUrl(streamId, opts = {}) {
-      const { w, h, fps, vb, codec, hint, audio, meshcast } = this._normalizeVdoOpts(opts);
-      let url = `https://vdo.ninja/?push=${encodeURIComponent(streamId)}&quality=0`;
-      if (w > 0 && h > 0) url += `&width=${w}&height=${h}`;
-      url += `&framerate=${fps}&vb=${vb}&codec=${encodeURIComponent(codec)}&contenthint=${encodeURIComponent(hint)}`;
-      url += audio ? "&proaudio&stereo=1" : "&noaudio";
-      url += "&autostart&cleanoutput";
-      if (meshcast) url += "&meshcast";
-      return url;
-    }
-
-    buildVdoViewUrl(streamId, opts = {}) {
-      const { vb, codec, audio, meshcast } = this._normalizeVdoOpts(opts);
-      let url = `https://vdo.ninja/?view=${encodeURIComponent(streamId)}&vb=${vb}&codec=${encodeURIComponent(codec)}`;
-      url += audio ? "&stereo=1" : "&noaudio";
-      url += "&cleanoutput&autostart&noheader&scale=100";
-      if (meshcast) url += "&meshcast";
-      return url;
-    }
-
-    async startVdoStream(chatId, myGuid, opts = {}) {
-      // The external vdo.ninja <iframe> push mode cannot capture inside QtWebEngine subframes
-      // (no getDisplayMedia + CSP) and produced a black preview. All HD streams now use the
-      // native DXGI/MediaFoundation pipeline with WebRTC delivery.
-      const o = { ...(opts || {}) };
-      delete o.engine;
-      if (o.streamMode === "vdo") o.streamMode = "hd";
-      return this.startCapture(chatId, myGuid, o);
-    }
-
-    async _legacyStartVdoStream(chatId, myGuid, opts = {}) {
-      await this.stopAll();
-      const { pr, w, h, fps, vb, codec, hint, audio, meshcast } = this._normalizeVdoOpts(opts);
-      this.updatePrefs({ ...(opts || {}), streamMode: "hd", vdoCodec: codec, bitrate: vb, meshcast });
-      const streamId = "km" + Math.random().toString(36).slice(2, 10);
-      const pushUrl = this.buildVdoPushUrl(streamId, { w, h, fps, bitrate: vb, vdoCodec: codec, contentHint: hint, audio, meshcast });
-      const viewUrl = this.buildVdoViewUrl(streamId, { bitrate: vb, vdoCodec: codec, audio, meshcast });
-
-      this.chatId = chatId;
-      this.streaming = true;
-      this.streamInfo = {
-        id: streamId,
-        engine: "vdo",
-        label: `VDO ${pr.label} • ${fps} FPS`,
-        w,
-        h,
-        fps,
-        bitrate: vb,
-        codec,
-        audio,
-        meshcast,
-        pushUrl,
-        viewUrl
-      };
-      this.stats = {
-        width: w || 0,
-        height: h || 0,
-        fps,
-        mbps: Math.round((vb / 1000) * 10) / 10,
-        rttMs: 0,
-        codec: codec.toUpperCase(),
-        mode: meshcast ? "VDO.Ninja Meshcast SFU" : "VDO.Ninja P2P"
-      };
-      this._startStatsLoop();
-      this.emit();
-      return this.streamInfo;
-    }
-
-    async watchVdoStream(chatId, streamerGuid, hdInfo, userVol = 1.0, userMuted = false) {
-      await this.stopViewing();
-      this.chatId = chatId;
-      this.viewing = true;
-      const viewUrl = (hdInfo && hdInfo.viewUrl) || this.buildVdoViewUrl(hdInfo.id, hdInfo || {});
-      this.viewingInfo = { streamerGuid, ...(hdInfo || {}), engine: "vdo", viewUrl };
-      this.viewerMasterVol = Math.max(0, Math.min(2.0, Number(this.prefs.streamVolume ?? 100) / 100));
-      this.viewerUserVol = Math.max(0, Math.min(2.0, Number(userVol) ?? 1));
-      this.viewerMuted = !!userMuted;
-      this.stats = {
-        width: (hdInfo && hdInfo.w) || 0,
-        height: (hdInfo && hdInfo.h) || 0,
-        fps: (hdInfo && hdInfo.fps) || 60,
-        mbps: hdInfo && hdInfo.bitrate ? Math.round((hdInfo.bitrate / 1000) * 10) / 10 : 15,
-        rttMs: 0,
-        codec: String((hdInfo && hdInfo.codec) || "H264").toUpperCase(),
-        mode: (hdInfo && hdInfo.meshcast) ? "VDO.Ninja Meshcast SFU" : "VDO.Ninja P2P"
-      };
-      this._startStatsLoop();
-      this.emit();
-    }
-
     async joinRemoteStream(chatId, myGuid, streamerGuid, hdInfo, userVol = 1.0, userMuted = false) {
       await this.stopViewing();
       this.chatId = chatId;
@@ -751,6 +676,9 @@
       this.viewerUserVol = Math.max(0, Math.min(2.0, Number(userVol) ?? 1));
       this.viewerMuted = !!userMuted;
       this._viewerRetryCount = 0;
+      this._viewerLastDecoded = 0;
+      this._viewerStallSec = 0;
+      this._viewerZeroDimSec = 0;
 
       this._openViewerPeer(chatId, myGuid, streamerGuid, hdInfo);
       this._startStatsLoop();
@@ -761,7 +689,7 @@
       let joinRetries = 0;
       this._viewerJoinRetryTimer = setInterval(() => {
         if (!this.viewing || !this.viewingInfo || this.viewingInfo.id !== hdInfo.id ||
-            (this.viewingPeer && this.viewingPeer.remoteDescription) || joinRetries >= 5) {
+            (this.viewingPeer && this.viewingPeer.remoteDescription) || joinRetries >= 8) {
           clearInterval(this._viewerJoinRetryTimer);
           this._viewerJoinRetryTimer = null;
           return;
@@ -770,6 +698,26 @@
         this._sendSignal(chatId, myGuid, streamerGuid, { id: hdInfo.id, t: "join" }).catch(() => {});
       }, 2500);
       this.emit();
+    }
+
+    _requestHostKeyframe() {
+      if (!this.viewing || !this.viewingInfo) return;
+      if (this.viewerSyncDc && this.viewerSyncDc.readyState === "open") {
+        try {
+          this.viewerSyncDc.send(JSON.stringify({ t: "kf" }));
+          return;
+        } catch {}
+      }
+      const now = Date.now();
+      if (now - this._lastKfReqAt < 3000) return;
+      this._lastKfReqAt = now;
+      const myGuid = NS.Api.getMyGuid();
+      if (this.chatId && myGuid && this.viewingInfo.streamerGuid) {
+        this._sendSignal(this.chatId, myGuid, this.viewingInfo.streamerGuid, {
+          id: this.viewingInfo.id,
+          t: "kf"
+        }).catch(() => {});
+      }
     }
 
     _openViewerPeer(chatId, myGuid, streamerGuid, hdInfo) {
@@ -781,6 +729,10 @@
         try { this.viewerCtrlDc.close(); } catch {}
         this.viewerCtrlDc = null;
       }
+      if (this.viewerSyncDc) {
+        try { this.viewerSyncDc.close(); } catch {}
+        this.viewerSyncDc = null;
+      }
       this.viewerCtrlGranted = false;
       this.viewerCtrlActive = false;
       this.viewerCtrlAccessMode = "view_only";
@@ -788,6 +740,9 @@
       this.viewerCtrlAllowClip = false;
       this.viewerCtrlRequested = false;
       this._viewerPendingIce = [];
+      this._viewerLastDecoded = 0;
+      this._viewerStallSec = 0;
+      this._viewerZeroDimSec = 0;
       const pc = new RTCPeerConnection(this._getIceConfig());
       this.viewingPeer = pc;
       this.remoteStream = new MediaStream();
@@ -811,19 +766,30 @@
         if (this.remoteStream) {
           this.remoteStream.addTrack(ev.track);
         }
+        ev.track.onunmute = () => {
+          this._attachStreamIfMounted();
+          if (this._attachedVideoEl) this._attachedVideoEl.play().catch(() => {});
+        };
         this._attachStreamIfMounted();
         this._setupViewerAudioGain();
         this.emit();
       };
       pc.ondatachannel = (ev) => {
-        if (ev && ev.channel && ev.channel.label === "kimerra-ctrl") {
+        if (!ev || !ev.channel) return;
+        if (ev.channel.label === "kimerra-ctrl") {
           this._bindViewerCtrlDc(ev.channel);
+        } else if (ev.channel.label === "kimerra-sync") {
+          this.viewerSyncDc = ev.channel;
+          ev.channel.onclose = () => {
+            if (this.viewerSyncDc === ev.channel) this.viewerSyncDc = null;
+          };
         }
       };
       pc.oniceconnectionstatechange = () => {
         const st = pc.iceConnectionState;
         if (st === "connected" || st === "completed") {
           this._viewerRetryCount = 0;
+          this._viewerStallSec = 0;
           if (this._viewerDisconnectTimer) { clearTimeout(this._viewerDisconnectTimer); this._viewerDisconnectTimer = null; }
           if (this._viewerRetryTimer) { clearTimeout(this._viewerRetryTimer); this._viewerRetryTimer = null; }
           this.stats.mode = "P2P LIVE";
@@ -847,8 +813,8 @@
 
     _scheduleViewerReconnect() {
       if (!this.viewing || !this.viewingInfo || this._viewerRetryTimer) return;
-      if (this._viewerRetryCount >= 5) return;
       this._viewerRetryCount++;
+      const delay = Math.min(2000 + Math.min(this._viewerRetryCount - 1, 6) * 1000, 8000);
       const chId = this.chatId;
       const myGuid = NS.Api.getMyGuid();
       const info = this.viewingInfo;
@@ -858,7 +824,7 @@
         this._openViewerPeer(chId, myGuid, info.streamerGuid, info);
         this.emit();
         await this._sendSignal(chId, myGuid, info.streamerGuid, { id: info.id, t: "join" }).catch(() => {});
-      }, 2500);
+      }, delay);
     }
 
     async stopViewing() {
@@ -869,6 +835,9 @@
       this.viewingInfo = null;
       this._viewerRetryCount = 0;
       this._viewerPendingIce = [];
+      this._viewerLastDecoded = 0;
+      this._viewerStallSec = 0;
+      this._viewerZeroDimSec = 0;
       if (this._viewerJoinRetryTimer) { clearInterval(this._viewerJoinRetryTimer); this._viewerJoinRetryTimer = null; }
       if (this._viewerDisconnectTimer) { clearTimeout(this._viewerDisconnectTimer); this._viewerDisconnectTimer = null; }
       if (this._viewerRetryTimer) { clearTimeout(this._viewerRetryTimer); this._viewerRetryTimer = null; }
@@ -879,6 +848,10 @@
       if (this.viewerCtrlDc) {
         try { this.viewerCtrlDc.close(); } catch {}
         this.viewerCtrlDc = null;
+      }
+      if (this.viewerSyncDc) {
+        try { this.viewerSyncDc.close(); } catch {}
+        this.viewerSyncDc = null;
       }
       this.viewerCtrlGranted = false;
       this.viewerCtrlActive = false;
@@ -892,7 +865,7 @@
       }
       this._teardownAudioGain();
       this._stopStatsLoopIfIdle();
-      if (had && info && info.engine !== "vdo" && chId && NS.Api.getMyGuid()) {
+      if (had && info && chId && NS.Api.getMyGuid()) {
         this._sendSignal(chId, NS.Api.getMyGuid(), info.streamerGuid, { id: info.id, t: "bye" }).catch(() => {});
       }
       if (had) this.emit();
@@ -900,14 +873,27 @@
 
     async stopAll() {
       const wasStreaming = this.streaming;
-      const wasVdo = !!(this.streamInfo && this.streamInfo.engine === "vdo");
       const wasInt = !!(this.streamInfo && this.streamInfo.engine === "interactive");
       this.streaming = false;
       this.streamInfo = null;
+      this._binWsPort = 0;
+      if (this._binWsReconnectTimer) {
+        clearTimeout(this._binWsReconnectTimer);
+        this._binWsReconnectTimer = null;
+      }
+      this._hostLastFramesSent = 0;
+      this._hostLastDecodedFrames = 0;
+      this._hostStallSec = 0;
+      for (const tm of this._hostDisconnectTimers.values()) clearTimeout(tm);
+      this._hostDisconnectTimers.clear();
       for (const dc of this.ctrlChannels.values()) {
         try { dc.close(); } catch {}
       }
       this.ctrlChannels.clear();
+      for (const dc of this.syncChannels.values()) {
+        try { dc.close(); } catch {}
+      }
+      this.syncChannels.clear();
       this.grantedControllers.clear();
       this.pendingCtrlRequests.clear();
       this.remoteCursors.clear();
@@ -918,9 +904,7 @@
         try { this._binWs.close(); } catch {}
         this._binWs = null;
       }
-      if (!wasVdo) {
-        await NS.Api.nativeHdStreamStop().catch(() => {});
-      }
+      await NS.Api.nativeHdStreamStop().catch(() => {});
 
       for (const pc of this.viewerPeers.values()) {
         try { pc.close(); } catch {}
@@ -949,6 +933,24 @@
       if (wasStreaming) this.emit();
     }
 
+    _cleanupHostViewer(viewerGuid) {
+      const tm = this._hostDisconnectTimers.get(viewerGuid);
+      if (tm) { clearTimeout(tm); this._hostDisconnectTimers.delete(viewerGuid); }
+      const pc = this.viewerPeers.get(viewerGuid);
+      this.viewerPeers.delete(viewerGuid);
+      this._peerIceQueues.delete(viewerGuid);
+      const dc = this.ctrlChannels.get(viewerGuid);
+      if (dc) { try { dc.close(); } catch {} this.ctrlChannels.delete(viewerGuid); }
+      const sdc = this.syncChannels.get(viewerGuid);
+      if (sdc) { try { sdc.close(); } catch {} this.syncChannels.delete(viewerGuid); }
+      const wasCtrl = this.grantedControllers.delete(viewerGuid);
+      this.pendingCtrlRequests.delete(viewerGuid);
+      this.remoteCursors.delete(viewerGuid);
+      if (wasCtrl) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+      try { pc && pc.close(); } catch {}
+      if (wasCtrl) this.emit();
+    }
+
     async handleSignal(chatId, fromGuid, payload) {
       if (!payload || !payload.t) return;
       const myGuid = NS.Api.getMyGuid();
@@ -957,6 +959,8 @@
 
       if (payload.t === "join" && this.streaming && this.streamInfo && payload.id === this.streamInfo.id) {
         await this._handleViewerJoin(chatId, myGuid, fromGuid);
+      } else if (payload.t === "kf" && this.streaming && this.streamInfo && payload.id === this.streamInfo.id) {
+        await NS.Api.nativeHdKeyframe();
       } else if (payload.t === "answer" && this.streaming && this.viewerPeers.has(fromGuid)) {
         const pc = this.viewerPeers.get(fromGuid);
         if (pc && payload.sdp && pc.signalingState === "have-local-offer") {
@@ -977,17 +981,7 @@
           this._peerIceQueues.set(fromGuid, q);
         }
       } else if (payload.t === "bye" && this.viewerPeers.has(fromGuid)) {
-        const pc = this.viewerPeers.get(fromGuid);
-        this.viewerPeers.delete(fromGuid);
-        this._peerIceQueues.delete(fromGuid);
-        const dc = this.ctrlChannels.get(fromGuid);
-        if (dc) { try { dc.close(); } catch {} this.ctrlChannels.delete(fromGuid); }
-        const wasCtrl = this.grantedControllers.delete(fromGuid);
-        this.pendingCtrlRequests.delete(fromGuid);
-        this.remoteCursors.delete(fromGuid);
-        if (wasCtrl) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
-        try { pc && pc.close(); } catch {}
-        if (wasCtrl) this.emit();
+        this._cleanupHostViewer(fromGuid);
       } else if (payload.t === "offer" && this.viewing && this.viewingInfo && payload.id === this.viewingInfo.id) {
         if (this._viewerJoinRetryTimer) { clearInterval(this._viewerJoinRetryTimer); this._viewerJoinRetryTimer = null; }
         const pc = this.viewingPeer;
@@ -1015,9 +1009,7 @@
     }
 
     async _handleViewerJoin(chatId, myGuid, viewerGuid) {
-      const old = this.viewerPeers.get(viewerGuid);
-      if (old) { try { old.close(); } catch {} }
-      this._peerIceQueues.delete(viewerGuid);
+      this._cleanupHostViewer(viewerGuid);
 
       const pc = new RTCPeerConnection(this._getIceConfig());
       this.viewerPeers.set(viewerGuid, pc);
@@ -1044,6 +1036,21 @@
           pc.addTrack(trk, this.localStream);
         }
       }
+      try {
+        const sdc = pc.createDataChannel("kimerra-sync", { ordered: true });
+        this.syncChannels.set(viewerGuid, sdc);
+        sdc.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data || ""));
+            if (msg && msg.t === "kf" && this.streaming) {
+              NS.Api.nativeHdKeyframe();
+            }
+          } catch {}
+        };
+        sdc.onclose = () => {
+          if (this.syncChannels.get(viewerGuid) === sdc) this.syncChannels.delete(viewerGuid);
+        };
+      } catch {}
       if (this.streamInfo && this.streamInfo.engine === "interactive") {
         try {
           const dc = pc.createDataChannel("kimerra-ctrl", { ordered: true });
@@ -1055,20 +1062,25 @@
       this._tuneSenders(pc);
 
       pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+        if (this.viewerPeers.get(viewerGuid) !== pc) return;
+        const st = pc.iceConnectionState;
+        if (st === "connected" || st === "completed") {
+          const tm = this._hostDisconnectTimers.get(viewerGuid);
+          if (tm) { clearTimeout(tm); this._hostDisconnectTimers.delete(viewerGuid); }
           this._tuneSenders(pc);
           NS.Api.nativeHdKeyframe();
-        } else if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed") {
-          this.viewerPeers.delete(viewerGuid);
-          this._peerIceQueues.delete(viewerGuid);
-          const dc = this.ctrlChannels.get(viewerGuid);
-          if (dc) { try { dc.close(); } catch {} this.ctrlChannels.delete(viewerGuid); }
-          const wasCtrl = this.grantedControllers.delete(viewerGuid);
-          this.pendingCtrlRequests.delete(viewerGuid);
-          this.remoteCursors.delete(viewerGuid);
-          if (wasCtrl) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
-          try { pc.close(); } catch {}
-          if (wasCtrl) this.emit();
+        } else if (st === "disconnected") {
+          if (!this._hostDisconnectTimers.has(viewerGuid)) {
+            this._hostDisconnectTimers.set(viewerGuid, setTimeout(() => {
+              this._hostDisconnectTimers.delete(viewerGuid);
+              if (this.viewerPeers.get(viewerGuid) === pc &&
+                  (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed")) {
+                this._cleanupHostViewer(viewerGuid);
+              }
+            }, 10000));
+          }
+        } else if (st === "failed" || st === "closed") {
+          this._cleanupHostViewer(viewerGuid);
         }
       };
 
@@ -1215,15 +1227,6 @@
 
     _applyGain() {
       const eff = this.viewerMuted ? 0 : Math.max(0, Math.min(2.5, this.viewerMasterVol * this.viewerUserVol));
-      if (this.viewing && this.viewingInfo && this.viewingInfo.engine === "vdo") {
-        const frame = document.getElementById("tc-vdo-frame");
-        if (frame && frame.contentWindow) {
-          try {
-            frame.contentWindow.postMessage({ volume: Math.min(1.0, eff), mute: eff === 0 }, "https://vdo.ninja");
-          } catch {}
-        }
-        return;
-      }
       const ctxRunning = !!(this.audioGain && this.audioCtx && this.audioCtx.state === "running");
       if (this.audioGain && this.audioCtx) {
         this.audioGain.gain.setValueAtTime(eff, this.audioCtx.currentTime);
@@ -1269,18 +1272,19 @@
           return;
         }
         const now = Date.now();
-        if (this.viewing && this.viewingInfo && this.viewingInfo.engine === "vdo") {
-          return;
-        } else if (this.viewing && this.viewingPeer) {
+        if (this.viewing && this.viewingPeer) {
           try {
-            const rep = await this.viewingPeer.getStats();
-            let width = 0, height = 0, fps = 0, bytes = 0, rttMs = 0, codec = "";
+            const pc = this.viewingPeer;
+            const iceSt = pc.iceConnectionState;
+            const rep = await pc.getStats();
+            let width = 0, height = 0, fps = 0, bytes = 0, rttMs = 0, codec = "", framesDecoded = 0;
             rep.forEach((s) => {
               if (s.type === "inbound-rtp" && s.kind === "video") {
                 width = s.frameWidth || width;
                 height = s.frameHeight || height;
                 fps = Math.round(s.framesPerSecond || fps);
                 bytes = s.bytesReceived || bytes;
+                framesDecoded = s.framesDecoded || framesDecoded;
                 if (s.codecId && rep.get(s.codecId)) {
                   codec = String(rep.get(s.codecId).mimeType || "").replace("video/", "").toUpperCase();
                 }
@@ -1295,14 +1299,60 @@
               : 0;
             this._prevBytes = bytes;
             this._prevStatsAt = now;
-            this.stats = { width, height, fps, mbps, rttMs, codec: codec || "P2P", mode: "P2P LIVE" };
+
+            // Viewer frozen-video / black-screen watchdog
+            let modeLabel = (iceSt === "connected" || iceSt === "completed") ? "P2P LIVE" : (this.stats.mode || "Подключение...");
+            if (iceSt === "connected" || iceSt === "completed") {
+              if (framesDecoded > this._viewerLastDecoded) {
+                this._viewerLastDecoded = framesDecoded;
+                this._viewerStallSec = 0;
+                this._viewerRetryCount = 0;
+              } else {
+                this._viewerStallSec++;
+              }
+              const el = this._attachedVideoEl;
+              if (el && el.srcObject && el.videoWidth === 0) {
+                this._viewerZeroDimSec++;
+              } else {
+                this._viewerZeroDimSec = 0;
+              }
+              if (this._viewerStallSec === 4 || this._viewerZeroDimSec === 4) {
+                this._requestHostKeyframe();
+                this._attachStreamIfMounted();
+                if (el) el.play().catch(() => {});
+                modeLabel = "Синхр. кадра...";
+              } else if (this._viewerStallSec >= 9 || this._viewerZeroDimSec >= 9) {
+                this._viewerStallSec = 0;
+                this._viewerZeroDimSec = 0;
+                modeLabel = "Восстановление...";
+                this._scheduleViewerReconnect();
+              }
+            }
+            this.stats = { width, height, fps, mbps, rttMs, codec: codec || "P2P", mode: modeLabel };
             this.emit();
           } catch {}
-        } else if (this.streaming && this.streamInfo && this.streamInfo.engine === "vdo") {
-          return;
         } else if (this.streaming) {
+          if ((!this._binWs || this._binWs.readyState >= WebSocket.CLOSING) && this._binWsPort > 0 && !this._binWsReconnectTimer) {
+            this._connectBinaryWs(this._binWsPort, 0);
+          }
           const st = await NS.Api.nativeHdStreamStatus();
           if (st && st.ok) {
+            const fs = Number(st.framesSent || 0);
+            if (fs > this._hostLastFramesSent && this.decodedFrames === this._hostLastDecodedFrames) {
+              this._hostStallSec++;
+              if (this._hostStallSec === 4) {
+                NS.Api.nativeHdKeyframe();
+              } else if (this._hostStallSec >= 7) {
+                this._hostStallSec = 0;
+                this._decFallbackTries = 0;
+                this._advanceDecoderFallback(new Error("decoder_stall_watchdog"));
+              }
+            } else {
+              this._hostStallSec = 0;
+            }
+            this._hostLastFramesSent = fs;
+            this._hostLastDecodedFrames = this.decodedFrames;
+
             this.stats = {
               width: st.width || (this.streamInfo && this.streamInfo.w) || 0,
               height: st.height || (this.streamInfo && this.streamInfo.h) || 0,

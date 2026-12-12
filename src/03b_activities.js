@@ -186,6 +186,7 @@
 
   // ---- Shared media helpers (Cinema + DJ) ----
   const isLocalUrl = (u) => /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(String(u || ""));
+  const serverNowMs = () => (NS.Api && typeof NS.Api.getServerNowMs === "function") ? NS.Api.getServerNowMs() : Date.now();
 
   // Removes machine-local (127.0.0.1 proxy) URLs before broadcasting media to peers: each
   // client resolves the stream through its OWN native proxy (signed CDN links are per-IP).
@@ -194,7 +195,7 @@
     const out = {};
     for (const [k, v] of Object.entries(m)) {
       if (typeof v === "string" && isLocalUrl(v)) continue;
-      if (k === "__pending") continue;
+      if (k === "__pending" || k === "qualities") continue;
       out[k] = v;
     }
     return out;
@@ -273,20 +274,34 @@
 
   // HLS: uses native HLS if available, otherwise loads hls.js (preferring our local MediaProxy /hls.js
   // endpoint backed by WinHTTP system proxy, with CDN fallbacks). Returns a destroy function.
-  function attachHls(mediaEl, src, onFatal) {
+  function attachHls(mediaEl, src, onFatal, onInst) {
     if (mediaEl.canPlayType("application/vnd.apple.mpegurl")) {
       mediaEl.src = src;
       return () => {};
     }
     let inst = null;
     let dead = false;
+    const notifyInst = () => {
+      if (!dead && inst && typeof onInst === "function") {
+        try { onInst(inst); } catch (_) {}
+      }
+    };
     const start = () => {
       if (dead) return true;
       if (window.Hls && window.Hls.isSupported()) {
         inst = new window.Hls({ enableWorker: false, lowLatencyMode: true, maxBufferLength: 24 });
         inst.loadSource(src);
         inst.attachMedia(mediaEl);
-        inst.on(window.Hls.Events.MANIFEST_PARSED, () => { mediaEl.play().catch(() => {}); });
+        notifyInst();
+        inst.on(window.Hls.Events.MANIFEST_PARSED, () => {
+          notifyInst();
+          mediaEl.play().catch(() => {});
+        });
+        if (window.Hls.Events.LEVEL_SWITCHED) inst.on(window.Hls.Events.LEVEL_SWITCHED, notifyInst);
+        if (window.Hls.Events.AUDIO_TRACKS_UPDATED) inst.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, notifyInst);
+        if (window.Hls.Events.AUDIO_TRACK_SWITCHED) inst.on(window.Hls.Events.AUDIO_TRACK_SWITCHED, notifyInst);
+        if (window.Hls.Events.SUBTITLE_TRACKS_UPDATED) inst.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, notifyInst);
+        if (window.Hls.Events.SUBTITLE_TRACK_SWITCH) inst.on(window.Hls.Events.SUBTITLE_TRACK_SWITCH, notifyInst);
         inst.on(window.Hls.Events.ERROR, (_, data) => {
           if (!data || !data.fatal) return;
           if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) { try { inst.recoverMediaError(); return; } catch (_) {} }
@@ -345,6 +360,8 @@
 
       this._mounted = null; // { chatId, tab, container, cleanup }
       this._rtcSend = null;
+      this._cinRuntime = null; // Persistent Cinema player across tab switches
+      this.cinemaPrefQuality = localStorage.getItem("tc_cin_pref_q") || "auto";
       this._djResolvedCache = new Map();
       this._djHlsDestroy = null;
       this._djBlobCancel = null;
@@ -370,9 +387,71 @@
       this._rtcSend = typeof fn === "function" ? fn : null;
     }
 
+    calcCinPos(c) {
+      if (!c) return 0;
+      return Math.max(0, (Number(c.baseTimeSec) || 0) + (c.playing && c.updatedAtMs ? ((serverNowMs() - c.updatedAtMs) / 1000) * (c.rate || 1) : 0));
+    }
+
     calcDjPos(d) {
       if (!d) return 0;
-      return Math.max(0, (Number(d.baseTimeSec) || 0) + (d.playing && d.updatedAtMs ? (Date.now() - d.updatedAtMs) / 1000 : 0));
+      return Math.max(0, (Number(d.baseTimeSec) || 0) + (d.playing && d.updatedAtMs ? (serverNowMs() - d.updatedAtMs) / 1000 : 0));
+    }
+
+    isCinemaActive(chatId) {
+      const rt = this._cinRuntime;
+      return !!(rt && rt.chatId === chatId && rt.url && rt.videoEl);
+    }
+
+    isCinemaPlayingInBg(chatId) {
+      const rt = this._cinRuntime;
+      if (!rt || rt.chatId !== chatId || !rt.url || !rt.videoEl) return false;
+      const onCinTab = !!(this._mounted && this._mounted.chatId === chatId && this._mounted.tab === "cinema");
+      return !onCinTab && !rt.videoEl.paused;
+    }
+
+    _ensureCinBgHost() {
+      let host = document.getElementById("tc-cin-bg-host");
+      if (!host) {
+        host = document.createElement("div");
+        host.id = "tc-cin-bg-host";
+        host.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:16px;height:9px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;";
+        document.body.appendChild(host);
+      }
+      return host;
+    }
+
+    _stopCinemaPairAudio(rt) {
+      if (!rt || !rt.audioEl) return;
+      try { rt.audioEl.pause(); rt.audioEl.src = ""; rt.audioEl.remove(); } catch {}
+      rt.audioEl = null;
+      rt.pairedAudioSrc = "";
+    }
+
+    _stopCinemaRuntime(onlyChatId = null) {
+      const rt = this._cinRuntime;
+      if (!rt) return;
+      if (onlyChatId && rt.chatId !== onlyChatId) return;
+      this._cinRuntime = null;
+      if (rt.syncTimer) { clearInterval(rt.syncTimer); rt.syncTimer = null; }
+      if (rt.stallTimer) { clearTimeout(rt.stallTimer); rt.stallTimer = null; }
+      if (rt.hlsDestroy) { try { rt.hlsDestroy(); } catch {} rt.hlsDestroy = null; }
+      rt.hlsInst = null;
+      if (rt.blobCancel) { try { rt.blobCancel(); } catch {} rt.blobCancel = null; }
+      this._stopCinemaPairAudio(rt);
+      if (rt.videoEl) {
+        try {
+          if (document.pictureInPictureElement === rt.videoEl) document.exitPictureInPicture().catch(() => {});
+        } catch {}
+        try { rt.videoEl.pause(); rt.videoEl.src = ""; rt.videoEl.remove(); } catch {}
+        rt.videoEl = null;
+      }
+      this.emit();
+    }
+
+    stopChannelMedia(chatId) {
+      if (!chatId) return;
+      if (this._djActiveChatId === chatId) this._stopDjAudio();
+      this._stopCinemaRuntime(chatId);
     }
 
     getCatalog() {
@@ -432,20 +511,12 @@
     _teardownRuntimeForTab(chatId, actId) {
       if (actId === "dj") {
         this._stopDjAudio();
+      } else if (actId === "cinema") {
+        this._stopCinemaRuntime(chatId);
       }
       if (this._mounted && this._mounted.chatId === chatId && this._mounted.tab === actId && typeof this._mounted.cleanup === "function") {
         try { this._mounted.cleanup(); } catch {}
       }
-    }
-
-    _removeDjEmbed() {
-      const host = document.getElementById("tc-dj-embed-host");
-      if (host) {
-        const fr = host.querySelector("#tc-dj-embed-frame");
-        if (fr) { try { fr.src = "about:blank"; } catch {} }
-        host.remove();
-      }
-      this._djEmbedUrl = "";
     }
 
     _stopDjAudio() {
@@ -473,7 +544,6 @@
         }
         this._djInPeer = null;
       }
-      this._removeDjEmbed();
       if (this._djSrcNode) { try { this._djSrcNode.disconnect(); } catch {} this._djSrcNode = null; }
       if (this._djGain) { try { this._djGain.disconnect(); } catch {} this._djGain = null; }
       if (this._djAnalyser) { try { this._djAnalyser.disconnect(); } catch {} this._djAnalyser = null; }
@@ -511,6 +581,9 @@
       }
       if (changed) {
         this.syncRoomPlayback(chatId);
+        if (this._cinRuntime && this._cinRuntime.chatId === chatId) {
+          this._syncCinemaRuntimeState(chatId);
+        }
         if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
           try { this._mounted.onSync(); } catch {}
         }
@@ -531,19 +604,26 @@
       const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
       if (this._applyOp(chatId, op, fromGuid, view, false)) {
         if (op.tab === "dj") this.syncRoomPlayback(chatId);
+        if (op.tab === "cinema" && this._cinRuntime && this._cinRuntime.chatId === chatId) {
+          this._syncCinemaRuntimeState(chatId, op);
+        }
         if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
-          try { this._mounted.onSync(); } catch {}
+          try { this._mounted.onSync(op); } catch {}
         }
       }
     }
 
     async _sendOp(chatId, tab, opBody, persist = true) {
       const myGuid = NS.Api.getMyGuid();
-      const op = { id: uid(), tab, from: myGuid, ts: Date.now(), ...opBody };
+      const sNow = Math.round(serverNowMs());
+      const op = { id: uid(), tab, from: myGuid, ts: Date.now(), sts: sNow, ...opBody };
       this.seenOps.add(op.id);
       const view = NS.Sync ? NS.Sync.getChannelView(chatId) : null;
       this._applyOp(chatId, op, myGuid, view, false);
       if (tab === "dj") this.syncRoomPlayback(chatId);
+      if (tab === "cinema" && this._cinRuntime && this._cinRuntime.chatId === chatId) {
+        this._syncCinemaRuntimeState(chatId, op);
+      }
       if (this._mounted && this._mounted.chatId === chatId && typeof this._mounted.onSync === "function") {
         try { this._mounted.onSync(op); } catch {}
       }
@@ -606,6 +686,7 @@
 
       if (tab === "cinema") {
         const c = s.cinema;
+        const opMs = Number(op.sts || op.ts || serverNowMs());
         if (op.a === "load") {
           const media = op.media || resolveMediaSource(op.url);
           if (!media) return false;
@@ -614,15 +695,24 @@
           c.media = media;
           c.playing = op.playing !== false;
           c.baseTimeSec = Number(op.t || 0) || 0;
-          c.updatedAtMs = Number(op.ts || now);
+          c.updatedAtMs = opMs;
           c.rate = Number(op.rate || 1) || 1;
           c.byName = op.byName || "";
           return true;
         } else if (op.a === "ctrl") {
           if (typeof op.playing === "boolean") c.playing = op.playing;
           if (typeof op.t === "number") c.baseTimeSec = Math.max(0, op.t);
-          if (typeof op.rate === "number") c.rate = Math.max(0.5, Math.min(2.0, op.rate));
-          c.updatedAtMs = Number(op.ts || now);
+          if (typeof op.rate === "number") c.rate = Math.max(0.25, Math.min(2.0, op.rate));
+          c.updatedAtMs = opMs;
+          return true;
+        } else if (op.a === "stop") {
+          c.url = "";
+          c.title = "";
+          c.media = null;
+          c.playing = false;
+          c.baseTimeSec = 0;
+          c.updatedAtMs = opMs;
+          this._stopCinemaRuntime(chatId);
           return true;
         } else if (op.a === "qadd" && op.url) {
           if (!c.queue.some((q) => q.id === op.qid)) {
@@ -645,6 +735,7 @@
 
       if (tab === "dj") {
         const d = s.dj;
+        const opMs = Number(op.sts || op.ts || serverNowMs());
         if (op.a === "add" && op.track && op.track.url) {
           if (!d.queue.some((t) => t.id === op.track.id)) {
             d.queue.push(op.track);
@@ -653,7 +744,7 @@
               if ((op.playing === true || op.autoPlay !== false) && !isHistorical) {
                 d.playing = true;
                 d.baseTimeSec = 0;
-                d.updatedAtMs = Number(op.ts || now);
+                d.updatedAtMs = opMs;
               }
             }
             return true;
@@ -676,7 +767,7 @@
           if (typeof op.volume === "number") d.volume = Math.max(0, Math.min(100, op.volume));
           if (typeof op.shuffle === "boolean") d.shuffle = op.shuffle;
           if (typeof op.loop === "string") d.loop = op.loop;
-          d.updatedAtMs = Number(op.ts || now);
+          d.updatedAtMs = opMs;
           return true;
         } else if (op.a === "del" && op.tid) {
           const actor = fromGuid || op.from;
@@ -1419,120 +1510,496 @@
       setTimeout(() => { try { el.remove(); } catch {} }, 6600);
     }
 
+    _buildCinemaCandidates(m) {
+      if (!m) return [];
+      const out = [];
+      const push = (mode, src, label, extra = {}) => {
+        if (!src || out.some((x) => x.mode === mode && x.src === src)) return;
+        out.push({ mode, src, label, ...extra });
+      };
+      if (m.kind === "video" || m.kind === "hls" || m.kind === "audio") {
+        const isHls = m.kind === "hls" || /\.m3u8(\?|$)/i.test(m.playUrl || m.directUrl || "");
+        push(isHls ? "hls" : "video", m.playUrl || m.directUrl || m.url, m.provider || (isHls ? "HLS" : "Video"), { muxed: true });
+        if (m.altEmbedUrl && (/\.m3u8/i.test(m.altEmbedUrl) || /\/proxy\?/.test(m.altEmbedUrl))) {
+          push("hls", m.altEmbedUrl, "HLS Alt", { muxed: true });
+        }
+        if (m.directUrl && m.directUrl !== (m.playUrl || m.url)) {
+          push(isHls ? "hls" : "video", m.directUrl, "Direct", { muxed: true });
+        }
+      }
+      return out;
+    }
+
+    _describeCinemaError(m) {
+      const isEn = !!(NS.I18n && NS.I18n.lang === "en");
+      const err = String((m && m.error) || "");
+      if (err === "twitch_offline") {
+        return isEn ? "This Twitch channel is currently offline." : "Этот канал Twitch сейчас офлайн.";
+      }
+      if (err === "twitch_vod_unavailable") {
+        return isEn ? "This Twitch VOD is unavailable or subscriber-only." : "Эта запись Twitch недоступна или открыта только подписчикам.";
+      }
+      if (m && m.provider === "YouTube") {
+        if (m.id && m.id.length !== 11) {
+          return isEn
+            ? `Invalid YouTube video ID ("${m.id}" — must be 11 characters). Please check the link.`
+            : `Некорректный ID видео YouTube («${m.id}» — должно быть 11 символов). Проверьте ссылку.`;
+        }
+        return err
+          ? `YouTube: ${err}`
+          : (isEn
+              ? "Could not extract video stream from YouTube (video may be private, age-restricted or blocked)."
+              : "Не удалось получить видеопоток с YouTube (возможно, видео закрыто, ограничено или ссылка неверна).");
+      }
+      if (err) return err;
+      return isEn
+        ? "Could not extract a direct video/HLS stream from this page. Supported: YouTube, Twitch (live/VOD/clips), Rutube, VK Video, Vimeo, direct MP4/WebM/M3U8."
+        : "Не удалось извлечь прямой видеопоток с этой страницы. Поддерживаются: YouTube, Twitch (стримы/VOD/клипы), Rutube, VK Видео, Vimeo, прямые MP4/WebM/M3U8.";
+    }
+
+    _applyCinemaVolumeToRt(rt) {
+      if (!rt || !rt.videoEl) return;
+      const vol01 = (NS.Sync && NS.Sync.selfDeafened) ? 0 : Math.max(0, Math.min(1, this.cinemaLocalVol / 100));
+      if (rt.audioEl) {
+        rt.videoEl.muted = true;
+        rt.audioEl.muted = vol01 === 0;
+        rt.audioEl.volume = vol01;
+      } else {
+        rt.videoEl.muted = vol01 === 0;
+        rt.videoEl.volume = vol01;
+      }
+    }
+
+    _syncCinemaPairedAudio(rt, forceSeek = false) {
+      if (!rt || !rt.videoEl || !rt.audioEl) return;
+      const vid = rt.videoEl;
+      const aud = rt.audioEl;
+      const c = this.getState(rt.chatId).cinema;
+      this._applyCinemaVolumeToRt(rt);
+      try { aud.playbackRate = vid.playbackRate || c.rate || 1; } catch {}
+      if (isFinite(vid.currentTime)) {
+        const diff = Math.abs((aud.currentTime || 0) - vid.currentTime);
+        if (forceSeek || diff > 0.09) {
+          try { aud.currentTime = vid.currentTime; } catch {}
+        }
+      }
+      const shouldPlay = c.playing && !vid.paused && !vid.ended && vid.readyState >= 2;
+      if (shouldPlay) {
+        if (aud.paused) aud.play().catch(() => {});
+      } else {
+        if (!aud.paused) aud.pause();
+      }
+    }
+
+    _applyCinemaPlaybackState(rt, forceSeek = false) {
+      if (!rt || !rt.videoEl) return;
+      const c = this.getState(rt.chatId).cinema;
+      const vid = rt.videoEl;
+      rt.suppressUntil = Date.now() + 450;
+      this._applyCinemaVolumeToRt(rt);
+      const targetT = this.calcCinPos(c);
+      const isVod = isFinite(vid.duration) && vid.duration > 0;
+      const curT = vid.currentTime || 0;
+      if (isVod && isFinite(targetT) && (forceSeek ? Math.abs(curT - targetT) > 0.35 : Math.abs(curT - targetT) > 1.2)) {
+        const clamped = Math.max(0, Math.min(vid.duration - 0.1, targetT));
+        try { vid.currentTime = clamped; } catch {}
+      }
+      try { vid.playbackRate = c.rate || 1; } catch {}
+      if (c.playing) {
+        if (vid.paused) vid.play().catch(() => {});
+      } else {
+        if (!vid.paused) vid.pause();
+      }
+      this._syncCinemaPairedAudio(rt, forceSeek);
+    }
+
+    _syncCinemaRuntimeState(chatId, op = null) {
+      const rt = this._cinRuntime;
+      if (!rt || rt.chatId !== chatId) return;
+      if (this.isMuted(chatId, "cinema")) {
+        this._stopCinemaRuntime(chatId);
+        return;
+      }
+      const c = this.getState(chatId).cinema;
+      if (!c.url) {
+        this._stopCinemaRuntime(chatId);
+        return;
+      }
+      if (rt.url !== c.url) {
+        this._startCinemaPlayback(chatId, c.url, null, true);
+        return;
+      }
+      this._applyCinemaPlaybackState(rt, !!(op && op.a === "ctrl"));
+      if (rt.uiHook) {
+        try { rt.uiHook(); } catch {}
+      }
+    }
+
+    _pickCinemaQuality(m, prefLabel) {
+      if (!m || !Array.isArray(m.qualities) || !m.qualities.length) return null;
+      const pref = String(prefLabel || "auto");
+      if (pref !== "auto") {
+        const exact = m.qualities.find((q) => q.label === pref);
+        if (exact) return exact;
+        const targetH = parseInt(pref, 10) || 0;
+        if (targetH > 0) {
+          const near = m.qualities.find((q) => q.height <= targetH) || m.qualities[m.qualities.length - 1];
+          if (near) return near;
+        }
+      }
+      // Auto: prefer highest muxed stream >= 720p, else highest muxed stream (reliable single-file start)
+      const bestMuxed = m.qualities.find((q) => q.muxed && q.height >= 720) || m.qualities.find((q) => q.muxed);
+      return bestMuxed || m.qualities[0];
+    }
+
+    _attachCinemaMediaSource(rt, opts = {}) {
+      if (!rt || this._cinRuntime !== rt) return;
+      const chatId = rt.chatId;
+      const c = this.getState(chatId).cinema;
+      const m = rt.media;
+
+      if (rt.stallTimer) { clearTimeout(rt.stallTimer); rt.stallTimer = null; }
+      if (rt.hlsDestroy) { try { rt.hlsDestroy(); } catch {} rt.hlsDestroy = null; }
+      rt.hlsInst = null;
+      if (rt.blobCancel) { try { rt.blobCancel(); } catch {} rt.blobCancel = null; }
+      this._stopCinemaPairAudio(rt);
+
+      const cands = this._buildCinemaCandidates(m);
+      const hasQuals = !!(m && m.kind !== "hls" && Array.isArray(m.qualities) && m.qualities.length > 0);
+      let chosenQ = hasQuals ? this._pickCinemaQuality(m, rt.selectedQuality) : null;
+      let picked = null;
+      if (chosenQ && rt.altStep === 0) {
+        picked = {
+          mode: "video",
+          src: chosenQ.playUrl || chosenQ.directUrl,
+          directUrl: chosenQ.directUrl || chosenQ.playUrl,
+          muxed: chosenQ.muxed !== false,
+          audioSrc: chosenQ.muxed === false ? (chosenQ.audioPlayUrl || chosenQ.audioDirectUrl || m.audioPlayUrl || m.audioDirectUrl || "") : "",
+          label: chosenQ.label
+        };
+      } else if (cands.length > 0) {
+        const base = cands[rt.altStep % cands.length];
+        picked = { ...base, directUrl: m.directUrl || base.src, muxed: true, audioSrc: "" };
+      }
+
+      if (!picked || !picked.src) {
+        rt.status = "error";
+        rt.errorMsg = this._describeCinemaError(m);
+        if (rt.videoEl) { try { rt.videoEl.pause(); rt.videoEl.src = ""; } catch {} }
+        if (rt.uiHook) { try { rt.uiHook(true); } catch {} }
+        this.emit();
+        return;
+      }
+
+      const preserveTime = typeof opts.resumeAt === "number" && isFinite(opts.resumeAt) ? opts.resumeAt : null;
+      let vid = rt.videoEl;
+      if (!vid) {
+        vid = document.createElement("video");
+        vid.id = "tc-cin-video";
+        vid.playsInline = true;
+        vid.autoplay = true;
+        vid.preload = "auto";
+        vid.style.cssText = "width:100%;height:100%;background:#000;object-fit:contain;display:block;";
+        rt.videoEl = vid;
+      }
+      vid.__tcBlobTried = false;
+      vid.__tcBlobFallback = false;
+      delete vid.dataset.tcBlobComplete;
+
+      rt.status = "buffering";
+      rt.errorMsg = "";
+      rt.activeQualityLabel = picked.label || "Авто";
+      rt.activeMode = picked.mode;
+
+      // Mount into live slot if Cinema tab is visible, otherwise keep playing in hidden background host
+      const liveSlot = (this._mounted && this._mounted.chatId === chatId && this._mounted.tab === "cinema")
+        ? this._mounted.container.querySelector("#tc-cin-player-slot")
+        : null;
+      if (liveSlot) {
+        if (vid.parentNode !== liveSlot) liveSlot.appendChild(vid);
+      } else {
+        const bg = this._ensureCinBgHost();
+        if (vid.parentNode !== bg) bg.appendChild(vid);
+      }
+
+      const failOver = () => {
+        if (this._cinRuntime !== rt) return;
+        // If adaptive HD paired stream failed, fall back to best muxed stream first!
+        if (!picked.muxed && m && Array.isArray(m.qualities)) {
+          const mux = m.qualities.find((q) => q.muxed);
+          if (mux) {
+            rt.selectedQuality = mux.label;
+            this._attachCinemaMediaSource(rt, { resumeAt: vid.currentTime || this.calcCinPos(c) });
+            return;
+          }
+        }
+        if (picked.mode === "video" && picked.muxed) {
+          const direct = picked.directUrl || (m && (m.directUrl || (!isLocalUrl(m.playUrl) ? m.playUrl : "")));
+          if (direct && !vid.__tcBlobTried) {
+            vid.__tcBlobTried = true;
+            if (rt.blobCancel) { try { rt.blobCancel(); } catch {} }
+            rt.blobCancel = attachCdpBlobFallback(vid, direct, (m && (m.finalUrl || m.url)) || "", (m && m.uaProfile) || "", () => {
+              if (this._cinRuntime !== rt) return;
+              if (cands.length > 1 && rt.altStep < cands.length - 1) {
+                rt.altStep++;
+                this._attachCinemaMediaSource(rt);
+              } else {
+                rt.status = "error";
+                rt.errorMsg = this._describeCinemaError(m);
+                if (rt.uiHook) { try { rt.uiHook(true); } catch {} }
+              }
+            });
+            return;
+          }
+        }
+        if (cands.length > 1 && rt.altStep < cands.length - 1) {
+          rt.altStep++;
+          this._attachCinemaMediaSource(rt);
+        } else {
+          rt.status = "error";
+          rt.errorMsg = this._describeCinemaError(m);
+          if (rt.uiHook) { try { rt.uiHook(true); } catch {} }
+        }
+      };
+
+      if (picked.mode === "hls") {
+        rt.hlsDestroy = attachHls(vid, picked.src, failOver, (inst) => {
+          if (this._cinRuntime !== rt) return;
+          rt.hlsInst = inst;
+          if (rt.hlsLevel >= 0 && inst.levels && rt.hlsLevel < inst.levels.length) {
+            try { inst.currentLevel = rt.hlsLevel; } catch {}
+          }
+          if (rt.uiHook) { try { rt.uiHook(false); } catch {} }
+        });
+      } else {
+        vid.src = picked.src;
+        if (!picked.muxed && picked.audioSrc) {
+          const aud = document.createElement("audio");
+          aud.id = "tc-cin-pair-audio";
+          aud.preload = "auto";
+          aud.src = picked.audioSrc;
+          this._ensureCinBgHost().appendChild(aud);
+          rt.audioEl = aud;
+          rt.pairedAudioSrc = picked.audioSrc;
+          aud.onerror = () => {
+            if (this._cinRuntime !== rt || rt.audioEl !== aud) return;
+            // Audio stream error -> fall back cleanly to best muxed quality so sound never breaks
+            const mux = m && Array.isArray(m.qualities) && m.qualities.find((q) => q.muxed);
+            if (mux) {
+              rt.selectedQuality = mux.label;
+              this._attachCinemaMediaSource(rt, { resumeAt: vid.currentTime || this.calcCinPos(c) });
+            }
+          };
+          aud.oncanplay = () => {
+            if (this._cinRuntime !== rt || rt.audioEl !== aud) return;
+            this._syncCinemaPairedAudio(rt, true);
+          };
+        }
+      }
+
+      vid.onerror = () => {
+        if (this._cinRuntime !== rt) return;
+        if (!vid.__tcBlobFallback || !vid.dataset.tcBlobComplete) failOver();
+      };
+      rt.stallTimer = setTimeout(() => {
+        rt.stallTimer = null;
+        if (this._cinRuntime === rt && vid.readyState < 2) failOver();
+      }, 13000);
+
+      vid.onloadedmetadata = () => {
+        if (this._cinRuntime !== rt) return;
+        const targetT = preserveTime !== null ? preserveTime : this.calcCinPos(c);
+        if (isFinite(targetT) && targetT > 0.5 && isFinite(vid.duration) && targetT < vid.duration - 0.5) {
+          rt.suppressUntil = Date.now() + 500;
+          try { vid.currentTime = targetT; } catch {}
+          if (rt.audioEl) { try { rt.audioEl.currentTime = targetT; } catch {} }
+        }
+        if (rt.uiHook) { try { rt.uiHook(false); } catch {} }
+      };
+      vid.ondurationchange = () => {
+        if (this._cinRuntime === rt && rt.uiHook) { try { rt.uiHook(false); } catch {} }
+      };
+      vid.oncanplay = () => {
+        if (this._cinRuntime !== rt) return;
+        rt.status = "playing";
+        if (rt.stallTimer) { clearTimeout(rt.stallTimer); rt.stallTimer = null; }
+        this._applyCinemaVolumeToRt(rt);
+        try { vid.playbackRate = c.rate || 1; } catch {}
+        if (c.playing && vid.paused) vid.play().catch(() => {});
+        this._syncCinemaPairedAudio(rt, true);
+        if (rt.uiHook) { try { rt.uiHook(false); } catch {} }
+        this.emit();
+      };
+      vid.onplaying = () => {
+        if (this._cinRuntime !== rt) return;
+        rt.status = "playing";
+        this._syncCinemaPairedAudio(rt, false);
+        if (rt.uiHook) { try { rt.uiHook(false); } catch {} }
+        this.emit();
+      };
+      vid.onwaiting = () => {
+        if (this._cinRuntime === rt && rt.audioEl && !rt.audioEl.paused) {
+          try { rt.audioEl.pause(); } catch {}
+        }
+      };
+      vid.ontimeupdate = () => {
+        if (this._cinRuntime !== rt) return;
+        if (rt.status === "buffering") rt.status = "playing";
+        if (rt.uiHook) { try { rt.uiHook(false); } catch {} }
+      };
+      vid.onplay = () => {
+        if (this._cinRuntime !== rt) return;
+        this._syncCinemaPairedAudio(rt, false);
+        if (Date.now() < rt.suppressUntil || c.playing) { this.emit(); return; }
+        const t = Math.round((vid.currentTime || 0) * 10) / 10;
+        this._sendOp(chatId, "cinema", { a: "ctrl", playing: true, t, rate: vid.playbackRate || 1 });
+        this.emit();
+      };
+      vid.onpause = () => {
+        if (this._cinRuntime !== rt) return;
+        if (rt.audioEl && !rt.audioEl.paused) { try { rt.audioEl.pause(); } catch {} }
+        if (Date.now() < rt.suppressUntil || !c.playing || vid.ended) { this.emit(); return; }
+        const t = Math.round((vid.currentTime || 0) * 10) / 10;
+        this._sendOp(chatId, "cinema", { a: "ctrl", playing: false, t, rate: vid.playbackRate || 1 });
+        this.emit();
+      };
+      vid.onseeked = () => {
+        if (this._cinRuntime !== rt) return;
+        this._syncCinemaPairedAudio(rt, true);
+        if (Date.now() < rt.suppressUntil) return;
+        const t = Math.round((vid.currentTime || 0) * 10) / 10;
+        this._sendOp(chatId, "cinema", { a: "ctrl", playing: c.playing, t, rate: vid.playbackRate || 1 });
+      };
+
+      if (!rt.syncTimer) {
+        rt.syncTimer = setInterval(() => {
+          if (this._cinRuntime !== rt) return;
+          const st = this.getState(rt.chatId).cinema;
+          if (!st.url) { this._stopCinemaRuntime(rt.chatId); return; }
+          if (rt.videoEl && rt.videoEl.readyState >= 2) {
+            const target = this.calcCinPos(st);
+            if (isFinite(rt.videoEl.duration) && rt.videoEl.duration > 0 && Math.abs((rt.videoEl.currentTime || 0) - target) > 1.35) {
+              rt.suppressUntil = Date.now() + 450;
+              try { rt.videoEl.currentTime = Math.max(0, Math.min(rt.videoEl.duration - 0.1, target)); } catch {}
+            }
+            if (Math.abs((rt.videoEl.playbackRate || 1) - (st.rate || 1)) > 0.01) {
+              try { rt.videoEl.playbackRate = st.rate || 1; } catch {}
+            }
+            if (st.playing && rt.videoEl.paused) rt.videoEl.play().catch(() => {});
+            else if (!st.playing && !rt.videoEl.paused) rt.videoEl.pause();
+            this._syncCinemaPairedAudio(rt, false);
+          }
+        }, 1500);
+      }
+
+      if (rt.uiHook) { try { rt.uiHook(true); } catch {} }
+    }
+
+    _startCinemaPlayback(chatId, url, preResolvedMedia = null, forceResolve = false) {
+      if (!chatId || !url) {
+        this._stopCinemaRuntime(chatId);
+        return;
+      }
+      if (this._cinRuntime && this._cinRuntime.chatId !== chatId) {
+        this._stopCinemaRuntime();
+      }
+      let rt = this._cinRuntime;
+      const sameUrl = !!(rt && rt.chatId === chatId && rt.url === url);
+      if (sameUrl && !forceResolve && rt.media && rt.videoEl && rt.status !== "error") {
+        this._applyCinemaPlaybackState(rt, false);
+        if (rt.uiHook) { try { rt.uiHook(true); } catch {} }
+        return;
+      }
+
+      const prevUiHook = rt && rt.chatId === chatId ? rt.uiHook : null;
+      this._stopCinemaRuntime();
+      rt = {
+        chatId,
+        url,
+        media: preResolvedMedia || null,
+        resolving: !preResolvedMedia,
+        videoEl: null,
+        audioEl: null,
+        pairedAudioSrc: "",
+        hlsInst: null,
+        hlsDestroy: null,
+        blobCancel: null,
+        stallTimer: null,
+        syncTimer: null,
+        altStep: 0,
+        selectedQuality: this.cinemaPrefQuality || "auto",
+        hlsLevel: -1,
+        activeQualityLabel: "Авто",
+        activeMode: "video",
+        status: preResolvedMedia ? "buffering" : "resolving",
+        errorMsg: "",
+        suppressUntil: 0,
+        uiHook: prevUiHook
+      };
+      this._cinRuntime = rt;
+
+      if (preResolvedMedia) {
+        this._attachCinemaMediaSource(rt);
+        return;
+      }
+
+      if (rt.uiHook) { try { rt.uiHook(true); } catch {} }
+      const c = this.getState(chatId).cinema;
+      const baseMedia = c.media || resolveMediaSource(url) || null;
+      const finish = (nat) => {
+        if (this._cinRuntime !== rt) return;
+        rt.resolving = false;
+        rt.media = (nat && (nat.ok || nat.error) && (nat.playUrl || nat.directUrl || nat.error))
+          ? { ...(baseMedia || {}), ...nat, url }
+          : baseMedia;
+        this._attachCinemaMediaSource(rt);
+      };
+      if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
+        NS.Api.nativeMediaResolve(url).then(finish).catch(() => finish(null));
+      } else {
+        finish(null);
+      }
+    }
+
     _mountCinema(containerEl, chatId) {
       const c = this.getState(chatId).cinema;
       let dmColor = "#ffffff";
       let drawerMode = null; // null | "emoji" | "gif"
-      let mountedKey = "__init__";
-      let altStep = 0;
-      let suppressVidEventsUntil = 0;
-      let resolving = false;
-      let hlsInstance = null;
-      let hlsDestroy = null;
-      let blobCancel = null;
-      let stallTimer = null;
-      let localRes = { url: null, media: null, pending: false };
+      let settingsOpen = false;
+      let resolvingInput = false;
 
+      const isEn = () => !!(NS.I18n && NS.I18n.lang === "en");
       const myName = () => {
         const g = NS.Api.getMyGuid();
         return (NS.Sync && NS.Sync.getDisplayName(chatId, g)) || "Участник";
       };
 
-      const calcPos = () => Math.max(0, (c.baseTimeSec || 0) + (c.playing && c.updatedAtMs ? ((Date.now() - c.updatedAtMs) / 1000) * (c.rate || 1) : 0));
-
-      // Strictly native in-app video/HLS candidates only: NEVER mount <iframe src="http(s)://...">
-      // because Yandex Telemost intercepts subframe http(s) navigations into the external desktop browser.
-      const buildCandidates = (m) => {
-        if (!m) return [];
-        const out = [];
-        const push = (mode, src, label) => {
-          if (!src || out.some((x) => x.mode === mode && x.src === src)) return;
-          out.push({ mode, src, label });
-        };
-        if (m.kind === "video" || m.kind === "hls" || m.kind === "audio") {
-          const isHls = m.kind === "hls" || /\.m3u8(\?|$)/i.test(m.playUrl || m.directUrl || "");
-          push(isHls ? "hls" : "video", m.playUrl || m.directUrl || m.url, m.provider || (isHls ? "HLS" : "Video"));
-          if (m.altEmbedUrl && (/\.m3u8/i.test(m.altEmbedUrl) || /\/proxy\?/.test(m.altEmbedUrl))) {
-            push("hls", m.altEmbedUrl, "HLS Alt");
-          }
-          if (m.directUrl && m.directUrl !== (m.playUrl || m.url)) {
-            push(isHls ? "hls" : "video", m.directUrl, "Direct");
-          }
-        }
-        return out;
-      };
-
-      const describeCinemaError = (m) => {
-        const err = String((m && m.error) || "");
-        if (err === "twitch_offline") {
-          return isEn()
-            ? "This Twitch channel is currently offline."
-            : "Этот канал Twitch сейчас офлайн.";
-        }
-        if (err === "twitch_vod_unavailable") {
-          return isEn()
-            ? "This Twitch VOD is unavailable or subscriber-only."
-            : "Эта запись Twitch недоступна или открыта только подписчикам.";
-        }
-        if (m && m.provider === "YouTube") {
-          if (m.id && m.id.length !== 11) {
-            return isEn()
-              ? `Invalid YouTube video ID ("${m.id}" — must be 11 characters). Please check the link.`
-              : `Некорректный ID видео YouTube («${m.id}» — должно быть 11 символов). Проверьте ссылку.`;
-          }
-          return err
-            ? (isEn() ? `YouTube: ${err}` : `YouTube: ${err}`)
-            : (isEn()
-                ? "Could not extract video stream from YouTube (video may be private, age-restricted or blocked)."
-                : "Не удалось получить видеопоток с YouTube (возможно, видео закрыто, ограничено или ссылка неверна).");
-        }
-        if (err) return err;
-        return isEn()
-          ? "Could not extract a direct video/HLS stream from this page. Supported: YouTube, Twitch (live/VOD/clips), Rutube, VK Video, Vimeo, direct MP4/WebM/M3U8."
-          : "Не удалось извлечь прямой видеопоток с этой страницы. Поддерживаются: YouTube, Twitch (стримы/VOD/клипы), Rutube, VK Видео, Vimeo, прямые MP4/WebM/M3U8.";
-      };
-
-      const destroyPlayerNode = () => {
-        if (hlsInstance && typeof hlsInstance.destroy === "function") {
-          try { hlsInstance.destroy(); } catch {}
-          hlsInstance = null;
-        }
-        if (hlsDestroy) { try { hlsDestroy(); } catch {} hlsDestroy = null; }
-        if (blobCancel) { try { blobCancel(); } catch {} blobCancel = null; }
-        if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
-        const slot = containerEl.querySelector("#tc-cin-player-slot");
-        if (!slot) return;
-        const vid = slot.querySelector("#tc-cin-video");
-        if (vid) { try { vid.pause(); vid.src = ""; } catch {} }
-        const frm = slot.querySelector("#tc-cin-frame");
-        if (frm) { try { frm.src = "about:blank"; } catch {} }
-        slot.innerHTML = "";
-      };
-
       containerEl.innerHTML = `
         <div class="tc-cin-wrap">
-          <div class="tc-cin-topbar">
-            <input id="tc-cin-url" class="tc-input" placeholder="Ссылка на видео, поток (.m3u8/.mp4), любой сайт или <iframe>..." value="${esc(c.url || "")}" style="flex:1;height:32px;font-size:12px"/>
+          <div class="tc-cin-topbar tc-cin-top">
+            <input id="tc-cin-url" class="tc-input" placeholder="Ссылка на видео, поток (.m3u8/.mp4), YouTube, Twitch, Rutube, VK..." value="${esc(c.url || "")}" style="flex:1;height:32px;font-size:12px"/>
             <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-load" style="height:32px;font-size:12px">Открыть</button>
             <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-qadd" style="height:32px;font-size:12px" title="Добавить в очередь">+ Очередь</button>
             <button type="button" class="tc-pill-btn ${this.danmakuEnabled ? "active" : ""}" id="tc-cin-dm-tog" title="Вкл./выкл. летящий чат поверх видео">💬 Danmaku: ${this.danmakuEnabled ? "Вкл" : "Выкл"}</button>
           </div>
           <div class="tc-cin-stage" id="tc-cin-stage">
             <div id="tc-cin-player-slot" style="width:100%;height:100%;position:relative;display:flex;align-items:center;justify-content:center"></div>
+            <div id="tc-cin-overlay" class="tc-cin-overlay" style="display:none"></div>
             <div id="tc-cin-danmaku" class="tc-danmaku-layer ${this.danmakuEnabled ? "" : "is-hidden"}" style="display:${this.danmakuEnabled ? "block" : "none"}"></div>
+            <div id="tc-cin-settings-pop" class="tc-cin-settings-pop"></div>
           </div>
           <div class="tc-cin-controls">
             <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-play" style="height:28px;font-size:12px">${c.playing ? "⏸ Пауза" : "▶ Играть"}</button>
-            <input id="tc-cin-seek" type="range" min="0" max="7200" step="1" value="${Math.round(calcPos())}" style="flex:1"/>
-            <span id="tc-cin-time" style="font-size:11px;color:var(--tc-text-muted);min-width:44px">0:00</span>
-            <select id="tc-cin-rate" class="tc-input" style="height:26px;font-size:11px;width:64px;padding:0 4px">
-              ${[0.5, 1, 1.25, 1.5, 2].map((r) => `<option value="${r}">${r}x</option>`).join("")}
-            </select>
-            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-sync" style="height:28px;font-size:11px">🔄 Синхр.</button>
-            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-alt" style="height:28px;font-size:11px;display:none" title="Переключить резервный плеер / прокси (если сайт не открывается)">🔀 Альт. плеер</button>
-            <span id="tc-cin-src-chip" style="font-size:11px;color:var(--tc-text-muted);max-width:140px;display:none" class="tc-ellipsis" data-tc-no-i18n="1"></span>
+            <input id="tc-cin-seek" type="range" min="0" max="7200" step="1" value="${Math.round(this.calcCinPos(c))}" style="flex:1"/>
+            <span id="tc-cin-time" style="font-size:11px;color:var(--tc-text-muted);min-width:74px;text-align:center;font-variant-numeric:tabular-nums">0:00</span>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-sync" style="height:28px;padding:0 8px;font-size:11px" title="Синхронизировать с комнатой">🔄</button>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-stop" style="height:28px;padding:0 8px;font-size:11px;display:none" title="Остановить видео для всех">⏹</button>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-gear" style="height:28px;padding:0 9px;font-size:11px;gap:4px" title="Настройки видео (качество, скорость, дорожки)">⚙️ <span id="tc-cin-q-badge" data-tc-no-i18n="1">Авто</span></button>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-pip" style="height:28px;padding:0 8px;font-size:11px" title="Картинка в картинке (PiP)">⧉</button>
+            <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-fs" style="height:28px;padding:0 8px;font-size:11px" title="На весь экран монитора">⛶</button>
+            <span id="tc-cin-src-chip" style="font-size:11px;color:var(--tc-text-muted);max-width:120px;display:none" class="tc-ellipsis" data-tc-no-i18n="1"></span>
             <span style="font-size:11px;color:var(--tc-text-muted)">🔊</span>
-            <input id="tc-cin-vol" type="range" min="0" max="100" value="${this.cinemaLocalVol}" style="width:70px" title="Локальная громкость"/>
+            <input id="tc-cin-vol" type="range" min="0" max="100" value="${this.cinemaLocalVol}" style="width:66px" title="Локальная громкость"/>
           </div>
           <div class="tc-cin-danmaku-bar">
             <input id="tc-cin-dm-in" class="tc-input" placeholder="Написать Danmaku поверх видео..." maxlength="80" style="flex:1;height:30px;font-size:12px"/>
@@ -1550,255 +2017,366 @@
       const urlIn = containerEl.querySelector("#tc-cin-url");
       const loadBtn = containerEl.querySelector("#tc-cin-load");
       const slot = containerEl.querySelector("#tc-cin-player-slot");
+      const overlay = containerEl.querySelector("#tc-cin-overlay");
+      const settingsPop = containerEl.querySelector("#tc-cin-settings-pop");
       const dmLayer = containerEl.querySelector("#tc-cin-danmaku");
       const dmTogBtn = containerEl.querySelector("#tc-cin-dm-tog");
       const playBtn = containerEl.querySelector("#tc-cin-play");
       const seekIn = containerEl.querySelector("#tc-cin-seek");
       const timeLbl = containerEl.querySelector("#tc-cin-time");
-      const rateSel = containerEl.querySelector("#tc-cin-rate");
-      const altBtn = containerEl.querySelector("#tc-cin-alt");
+      const stopBtn = containerEl.querySelector("#tc-cin-stop");
+      const gearBtn = containerEl.querySelector("#tc-cin-gear");
+      const qBadge = containerEl.querySelector("#tc-cin-q-badge");
+      const pipBtn = containerEl.querySelector("#tc-cin-pip");
+      const fsBtn = containerEl.querySelector("#tc-cin-fs");
       const srcChip = containerEl.querySelector("#tc-cin-src-chip");
       const volIn = containerEl.querySelector("#tc-cin-vol");
       const drawer = containerEl.querySelector("#tc-cin-drawer");
-      const isEn = () => !!(NS.I18n && NS.I18n.lang === "en");
 
-      const applyPlaybackState = () => {
-        const vid = slot.querySelector("#tc-cin-video");
-        const frm = slot.querySelector("#tc-cin-frame");
-        if (vid) {
-          suppressVidEventsUntil = Date.now() + 350;
-          vid.volume = this.cinemaLocalVol / 100;
-          const targetT = calcPos();
-          if (Math.abs((vid.currentTime || 0) - targetT) > 1.8 && isFinite(targetT)) {
-            try { vid.currentTime = targetT; } catch {}
-          }
-          try { vid.playbackRate = c.rate || 1; } catch {}
-          if (c.playing) vid.play().catch(() => {}); else vid.pause();
-        } else if (frm && c.media && c.media.kind === "youtube") {
-          const cmd = (f, args = []) => {
-            try { frm.contentWindow && frm.contentWindow.postMessage(JSON.stringify({ event: "command", func: f, args }), "*"); } catch {}
-          };
-          setTimeout(() => {
-            cmd(c.playing ? "playVideo" : "pauseVideo");
-            cmd("setVolume", [this.cinemaLocalVol]);
-          }, 350);
+      const getRt = () => (this._cinRuntime && this._cinRuntime.chatId === chatId ? this._cinRuntime : null);
+
+      const getQualityBadgeText = (rt) => {
+        if (!rt) return isEn() ? "Auto" : "Авто";
+        if (rt.hlsInst && Array.isArray(rt.hlsInst.levels) && rt.hlsInst.levels.length > 0) {
+          const curIdx = rt.hlsInst.currentLevel >= 0 ? rt.hlsInst.currentLevel : rt.hlsInst.loadLevel;
+          const lv = rt.hlsInst.levels[curIdx];
+          const hTxt = lv && lv.height ? `${lv.height}p${lv.frameRate >= 48 ? Math.round(lv.frameRate) : ""}` : "";
+          if (rt.hlsLevel < 0) return hTxt ? `${isEn() ? "Auto" : "Авто"} (${hTxt})` : (isEn() ? "Auto" : "Авто");
+          return hTxt || (isEn() ? "Auto" : "Авто");
         }
+        if (rt.activeQualityLabel && rt.activeQualityLabel !== "Авто") return rt.activeQualityLabel;
+        const vid = rt.videoEl;
+        if (vid && vid.videoHeight > 0) return `${vid.videoHeight}p`;
+        return isEn() ? "Auto" : "Авто";
       };
 
-      // Per-client stream resolution: every participant resolves the shared page URL through its
-      // own native extractor/proxy (signed CDN links and 127.0.0.1 proxy ports are per-machine).
-      const getLocalMedia = () => {
-        const url = c.url || "";
-        if (!url) return c.media || null;
-        const baseMedia = () => c.media || resolveMediaSource(url) || null;
-        if (localRes.url === url && localRes.media) return localRes.media;
-        if (localRes.url !== url) {
-          localRes = { url, media: null, pending: true };
-          const finish = (nat) => {
-            if (localRes.url !== url) return;
-            localRes.pending = false;
-            localRes.media = (nat && nat.ok && (nat.playUrl || nat.embedUrl || nat.directUrl))
-              ? { ...(baseMedia() || {}), ...nat, url }
-              : baseMedia();
-            if (slot.isConnected) { altStep = 0; render(true); }
-          };
-          if (NS.Api && typeof NS.Api.nativeMediaResolve === "function") {
-            NS.Api.nativeMediaResolve(url).then(finish).catch(() => finish(null));
-          } else {
-            finish(null);
-          }
+      const renderSettingsMenu = () => {
+        if (!settingsOpen) {
+          settingsPop.classList.remove("open");
+          gearBtn.classList.remove("active");
+          return;
         }
-        if (localRes.pending) return { ...stripLocalMedia(baseMedia() || {}), __pending: true };
-        return localRes.media || baseMedia();
-      };
+        settingsPop.classList.add("open");
+        gearBtn.classList.add("active");
+        const rt = getRt();
+        const sections = [];
 
-      const showCinemaErrorOverlay = (m, extraMsg = "") => {
-        destroyPlayerNode();
-        const reason = extraMsg || describeCinemaError(m);
-        slot.innerHTML = `
-          <div class="tc-cin-empty">
-            <div style="font-size:34px">⚠️</div>
-            <div style="font-size:15px;font-weight:700;color:#fff">${isEn() ? "Stream unavailable" : "Не удалось открыть поток"}</div>
-            <div style="font-size:12px;color:var(--tc-text-muted);max-width:460px;line-height:1.45">${esc(reason)}</div>
-            <div style="display:flex;gap:8px;margin-top:6px">
-              <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-retry-btn" style="height:30px;font-size:12px">🔄 ${isEn() ? "Retry" : "Повторить"}</button>
+        // 1. Quality options (HLS levels OR multi-quality MP4/YouTube/VK/Vimeo ladder)
+        if (rt && rt.hlsInst && Array.isArray(rt.hlsInst.levels) && rt.hlsInst.levels.length > 0) {
+          const lvls = rt.hlsInst.levels
+            .map((lv, idx) => ({
+              idx,
+              height: lv.height || 0,
+              fps: Math.round(lv.frameRate || 0),
+              br: lv.bitrate || 0,
+              label: lv.height ? `${lv.height}p${lv.frameRate >= 48 ? Math.round(lv.frameRate) : ""}` : (lv.name || `${Math.round((lv.bitrate || 0) / 1000)}k`)
+            }))
+            .sort((a, b) => (b.height - a.height) || (b.fps - a.fps) || (b.br - a.br));
+          const seen = new Set();
+          const uniqueLvls = lvls.filter((x) => {
+            if (seen.has(x.label)) return false;
+            seen.add(x.label);
+            return true;
+          });
+          sections.push(`
+            <div class="tc-cin-set-sec">
+              <div class="tc-cin-set-title">${isEn() ? "Quality" : "Качество видео"}</div>
+              <div class="tc-cin-set-grid">
+                <button type="button" class="tc-cin-set-opt ${rt.hlsLevel < 0 ? "active" : ""}" data-hls-lvl="-1">${isEn() ? "Auto" : "Авто"}</button>
+                ${uniqueLvls.map((l) => `<button type="button" class="tc-cin-set-opt ${rt.hlsLevel === l.idx ? "active" : ""}" data-hls-lvl="${l.idx}">${esc(l.label)}${l.height >= 720 ? `<span class="tc-cin-hd-tag">HD</span>` : ""}</button>`).join("")}
+              </div>
+            </div>
+          `);
+        } else if (rt && rt.media && Array.isArray(rt.media.qualities) && rt.media.qualities.length > 0) {
+          sections.push(`
+            <div class="tc-cin-set-sec">
+              <div class="tc-cin-set-title">${isEn() ? "Quality" : "Качество видео"}</div>
+              <div class="tc-cin-set-grid">
+                <button type="button" class="tc-cin-set-opt ${rt.selectedQuality === "auto" ? "active" : ""}" data-mp4-q="auto">${isEn() ? "Auto" : "Авто"}</button>
+                ${rt.media.qualities.map((q) => `<button type="button" class="tc-cin-set-opt ${rt.selectedQuality === q.label ? "active" : ""}" data-mp4-q="${esc(q.label)}">${esc(q.label)}${q.height >= 720 ? `<span class="tc-cin-hd-tag">HD</span>` : ""}</button>`).join("")}
+              </div>
+            </div>
+          `);
+        } else {
+          const curRes = rt && rt.videoEl && rt.videoEl.videoHeight ? `${rt.videoEl.videoHeight}p` : (isEn() ? "Source" : "Исходное");
+          sections.push(`
+            <div class="tc-cin-set-sec">
+              <div class="tc-cin-set-title">${isEn() ? "Quality" : "Качество видео"}</div>
+              <div style="font-size:11px;color:var(--tc-text-muted)">${esc(curRes)}</div>
+            </div>
+          `);
+        }
+
+        // 2. Playback Speed (synced across room)
+        const rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+        sections.push(`
+          <div class="tc-cin-set-sec">
+            <div class="tc-cin-set-title">${isEn() ? "Playback speed (synced)" : "Скорость (синхронно)"}</div>
+            <div class="tc-cin-set-grid">
+              ${rates.map((r) => `<button type="button" class="tc-cin-set-opt ${(c.rate || 1) === r ? "active" : ""}" data-cin-rate="${r}">${r === 1 ? (isEn() ? "Normal" : "1x") : `${r}x`}</button>`).join("")}
             </div>
           </div>
-        `;
-        const rb = slot.querySelector("#tc-cin-retry-btn");
-        if (rb) rb.onclick = () => {
-          localRes = { url: null, media: null, pending: false };
-          altStep = 0;
-          mountedKey = "__retry__";
-          render(true);
-        };
-      };
+        `);
 
-      const startBlobFallback = (vid, m) => {
-        const direct = m && (m.directUrl || (!isLocalUrl(m.playUrl) ? m.playUrl : ""));
-        if (!direct || vid.__tcBlobTried) return false;
-        vid.__tcBlobTried = true;
-        if (blobCancel) { try { blobCancel(); } catch {} }
-        blobCancel = attachCdpBlobFallback(vid, direct, m.finalUrl || m.url || "", m.uaProfile || "", () => {
-          const cands = buildCandidates(m);
-          if (cands.length > 1 && altStep < cands.length - 1) { altStep++; syncStageMedia(true); }
-          else showCinemaErrorOverlay(m);
-        });
-        return true;
-      };
-
-      const syncStageMedia = (forceRemount = false) => {
-        const m = getLocalMedia();
-        const cands = (m && m.__pending) ? [] : buildCandidates(m);
-        const picked = cands.length ? cands[altStep % cands.length] : null;
-        const nextKey = (m && m.__pending)
-          ? `__pending__|${c.url || ""}`
-          : (picked ? `${c.url || ""}|${picked.mode}|${picked.src}` : (c.url ? `__err__|${c.url}|${(m && m.error) || ""}` : "__empty__"));
-
-        if (forceRemount || nextKey !== mountedKey) {
-          destroyPlayerNode();
-          mountedKey = nextKey;
-          if (m && m.__pending) {
-            slot.innerHTML = `
-              <div class="tc-cin-empty">
-                <div style="font-size:30px">⏳</div>
-                <div style="font-size:13px;color:var(--tc-text-muted)">${isEn() ? "Resolving video stream…" : "Получаем видеопоток…"}</div>
+        // 3. HLS Audio Tracks (when multiple exist)
+        if (rt && rt.hlsInst && Array.isArray(rt.hlsInst.audioTracks) && rt.hlsInst.audioTracks.length > 1) {
+          const curA = rt.hlsInst.audioTrack;
+          sections.push(`
+            <div class="tc-cin-set-sec">
+              <div class="tc-cin-set-title">${isEn() ? "Audio track" : "Аудиодорожка"}</div>
+              <div class="tc-cin-set-grid">
+                ${rt.hlsInst.audioTracks.map((tr, i) => `<button type="button" class="tc-cin-set-opt ${curA === i ? "active" : ""}" data-hls-aud="${i}">${esc(tr.name || tr.lang || `#${i + 1}`)}</button>`).join("")}
               </div>
-            `;
-          } else if (!c.url) {
-            slot.innerHTML = `
-              <div class="tc-cin-empty">
-                <div style="font-size:38px">🎬</div>
-                <div style="font-size:15px;font-weight:700;color:#fff">${isEn() ? "Kimerra Cinema" : "Кинотеатр Kimerra"}</div>
-                <div style="font-size:12px;color:var(--tc-text-muted)">${isEn()
-                  ? "Paste a link (YouTube, Twitch, Rutube, VK Video, Vimeo, MP4/WebM/M3U8) — everyone watches & controls together"
-                  : "Вставьте ссылку (YouTube, Twitch, Rutube, VK Видео, Vimeo, MP4/WebM/M3U8) — Кинотеатр воспроизводит и синхронизирует видео прямо внутри Kimerra"}</div>
-              </div>
-            `;
-          } else if (!picked) {
-            showCinemaErrorOverlay(m);
-          } else {
-            slot.innerHTML = `
-              <video id="tc-cin-video" playsinline autoplay preload="auto" style="width:100%;height:100%;background:#000;object-fit:contain"></video>
-              <div id="tc-cin-buf" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;font-size:13px;color:#e5e7eb;background:rgba(0,0,0,0.35)">⏳ ${isEn() ? "Buffering stream…" : "Загрузка видеопотока…"}</div>
-            `;
-            const vid = slot.querySelector("#tc-cin-video");
-            const bufEl = slot.querySelector("#tc-cin-buf");
-            const hideBuf = () => { if (bufEl) bufEl.style.display = "none"; };
-            const failOver = () => {
-              if (!slot.contains(vid)) return;
-              if (picked.mode === "video" && startBlobFallback(vid, m)) return;
-              if (cands.length > 1 && altStep < cands.length - 1) {
-                altStep++;
-                syncStageMedia(true);
-              } else {
-                showCinemaErrorOverlay(m);
-              }
-            };
-            if (picked.mode === "hls") {
-              hlsDestroy = attachHls(vid, picked.src, failOver);
-            } else {
-              vid.src = picked.src;
-            }
-            vid.onerror = () => { if (!vid.__tcBlobFallback || !vid.dataset.tcBlobComplete) failOver(); };
-            // Stall watchdog: no decodable data within 13s -> native chunk bridge / next candidate / error UI.
-            stallTimer = setTimeout(() => {
-              stallTimer = null;
-              if (slot.contains(vid) && vid.readyState < 2) failOver();
-            }, 13000);
-            const updDur = () => {
-              const d = vid.duration;
-              if (isFinite(d) && d > 0) seekIn.max = String(Math.max(1, Math.floor(d)));
-            };
-            vid.onloadedmetadata = () => {
-              updDur();
-              const targetT = calcPos();
-              if (isFinite(targetT) && targetT > 1 && isFinite(vid.duration) && targetT < vid.duration - 1) {
-                suppressVidEventsUntil = Date.now() + 450;
-                try { vid.currentTime = targetT; } catch {}
-              }
-            };
-            vid.ondurationchange = updDur;
-            vid.oncanplay = () => {
-              hideBuf();
-              if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
-              vid.volume = this.cinemaLocalVol / 100;
-              try { vid.playbackRate = c.rate || 1; } catch {}
-              if (c.playing && vid.paused) vid.play().catch(() => {});
-            };
-            vid.onplaying = hideBuf;
-            vid.ontimeupdate = () => {
-              hideBuf();
-              if (document.activeElement !== seekIn) seekIn.value = String(Math.floor(vid.currentTime || 0));
-              const d = isFinite(vid.duration) ? vid.duration : 0;
-              timeLbl.textContent = d ? `${fmtTime(vid.currentTime)} / ${fmtTime(d)}` : fmtTime(vid.currentTime);
-            };
-            vid.onclick = () => playBtn.click();
-            vid.onplay = () => {
-              if (Date.now() < suppressVidEventsUntil || c.playing) return;
-              this._sendOp(chatId, "cinema", { a: "ctrl", playing: true, t: vid.currentTime || 0, rate: vid.playbackRate || 1 });
-              syncControlsUi();
-            };
-            vid.onpause = () => {
-              if (Date.now() < suppressVidEventsUntil || !c.playing || vid.ended) return;
-              this._sendOp(chatId, "cinema", { a: "ctrl", playing: false, t: vid.currentTime || 0, rate: vid.playbackRate || 1 });
-              syncControlsUi();
-            };
-            vid.onseeked = () => {
-              if (Date.now() < suppressVidEventsUntil) return;
-              this._sendOp(chatId, "cinema", { a: "ctrl", playing: c.playing, t: Math.round(vid.currentTime || 0), rate: vid.playbackRate || 1 });
-            };
-          }
+            </div>
+          `);
         }
-        applyPlaybackState();
+
+        // 4. Subtitles (HLS or native textTracks)
+        if (rt && rt.hlsInst && Array.isArray(rt.hlsInst.subtitleTracks) && rt.hlsInst.subtitleTracks.length > 0) {
+          const curS = rt.hlsInst.subtitleTrack;
+          sections.push(`
+            <div class="tc-cin-set-sec">
+              <div class="tc-cin-set-title">${isEn() ? "Subtitles" : "Субтитры"}</div>
+              <div class="tc-cin-set-grid">
+                <button type="button" class="tc-cin-set-opt ${curS < 0 ? "active" : ""}" data-hls-sub="-1">${isEn() ? "Off" : "Выкл"}</button>
+                ${rt.hlsInst.subtitleTracks.map((tr, i) => `<button type="button" class="tc-cin-set-opt ${curS === i ? "active" : ""}" data-hls-sub="${i}">${esc(tr.name || tr.lang || `#${i + 1}`)}</button>`).join("")}
+              </div>
+            </div>
+          `);
+        } else if (rt && rt.videoEl && rt.videoEl.textTracks && rt.videoEl.textTracks.length > 0) {
+          const tracks = Array.from(rt.videoEl.textTracks);
+          const anyShowing = tracks.some((t) => t.mode === "showing");
+          sections.push(`
+            <div class="tc-cin-set-sec">
+              <div class="tc-cin-set-title">${isEn() ? "Subtitles" : "Субтитры"}</div>
+              <div class="tc-cin-set-grid">
+                <button type="button" class="tc-cin-set-opt ${!anyShowing ? "active" : ""}" data-txt-sub="-1">${isEn() ? "Off" : "Выкл"}</button>
+                ${tracks.map((tr, i) => `<button type="button" class="tc-cin-set-opt ${tr.mode === "showing" ? "active" : ""}" data-txt-sub="${i}">${esc(tr.label || tr.language || `#${i + 1}`)}</button>`).join("")}
+              </div>
+            </div>
+          `);
+        }
+
+        // 5. Fallback source switch if multiple candidates exist
+        const cands = rt && rt.media ? this._buildCinemaCandidates(rt.media) : [];
+        if (cands.length > 1) {
+          sections.push(`
+            <div class="tc-cin-set-sec" style="display:flex;justify-content:space-between;align-items:center">
+              <span class="tc-cin-set-title" style="margin:0">${isEn() ? "Stream source" : "Резервный поток"}</span>
+              <button type="button" class="tc-btn tc-btn-ghost" id="tc-cin-alt-btn" style="height:24px;padding:0 8px;font-size:11px">🔀 ${isEn() ? "Switch" : "Переключить"}</button>
+            </div>
+          `);
+        }
+
+        settingsPop.innerHTML = sections.join("");
+
+        settingsPop.querySelectorAll("[data-hls-lvl]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const r = getRt();
+            if (!r || !r.hlsInst) return;
+            const lv = parseInt(b.dataset.hlsLvl, 10);
+            r.hlsLevel = isNaN(lv) ? -1 : lv;
+            try { r.hlsInst.currentLevel = r.hlsLevel; } catch {}
+            renderSettingsMenu();
+            syncControlsUi();
+          };
+        });
+        settingsPop.querySelectorAll("[data-mp4-q]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const r = getRt();
+            if (!r) return;
+            const q = b.dataset.mp4Q || "auto";
+            r.selectedQuality = q;
+            r.altStep = 0;
+            this.cinemaPrefQuality = q;
+            try { localStorage.setItem("tc_cin_pref_q", q); } catch {}
+            const curT = r.videoEl && isFinite(r.videoEl.currentTime) ? r.videoEl.currentTime : this.calcCinPos(c);
+            this._attachCinemaMediaSource(r, { resumeAt: curT });
+            settingsOpen = false;
+            renderSettingsMenu();
+            syncControlsUi();
+          };
+        });
+        settingsPop.querySelectorAll("[data-cin-rate]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const rate = parseFloat(b.dataset.cinRate) || 1;
+            const r = getRt();
+            const t = r && r.videoEl && isFinite(r.videoEl.currentTime) ? Math.round(r.videoEl.currentTime * 10) / 10 : Math.round(this.calcCinPos(c) * 10) / 10;
+            this._sendOp(chatId, "cinema", { a: "ctrl", rate, t });
+            renderSettingsMenu();
+            syncControlsUi();
+          };
+        });
+        settingsPop.querySelectorAll("[data-hls-aud]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const r = getRt();
+            if (r && r.hlsInst) { try { r.hlsInst.audioTrack = parseInt(b.dataset.hlsAud, 10) || 0; } catch {} }
+            renderSettingsMenu();
+          };
+        });
+        settingsPop.querySelectorAll("[data-hls-sub]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const r = getRt();
+            if (r && r.hlsInst) { try { r.hlsInst.subtitleTrack = parseInt(b.dataset.hlsSub, 10); } catch {} }
+            renderSettingsMenu();
+          };
+        });
+        settingsPop.querySelectorAll("[data-txt-sub]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const r = getRt();
+            const idx = parseInt(b.dataset.txtSub, 10);
+            if (r && r.videoEl && r.videoEl.textTracks) {
+              Array.from(r.videoEl.textTracks).forEach((tr, i) => { tr.mode = (i === idx ? "showing" : "disabled"); });
+            }
+            renderSettingsMenu();
+          };
+        });
+        const altBtn = settingsPop.querySelector("#tc-cin-alt-btn");
+        if (altBtn) {
+          altBtn.onclick = (e) => {
+            e.stopPropagation();
+            const r = getRt();
+            if (r) {
+              r.altStep++;
+              this._attachCinemaMediaSource(r, { resumeAt: r.videoEl ? r.videoEl.currentTime : this.calcCinPos(c) });
+            }
+            settingsOpen = false;
+            renderSettingsMenu();
+          };
+        }
+      };
+
+      const renderOverlay = () => {
+        const rt = getRt();
+        if (!c.url) {
+          if (slot.firstChild) slot.innerHTML = "";
+          overlay.style.display = "flex";
+          overlay.innerHTML = `
+            <div class="tc-cin-empty">
+              <div style="font-size:38px">🎬</div>
+              <div style="font-size:15px;font-weight:700;color:#fff">${isEn() ? "Kimerra Cinema" : "Кинотеатр Kimerra"}</div>
+              <div style="font-size:12px;color:var(--tc-text-muted)">${isEn()
+                ? "Paste a link (YouTube, Twitch, Rutube, VK Video, Vimeo, MP4/WebM/M3U8) — everyone watches & controls together"
+                : "Вставьте ссылку (YouTube, Twitch, Rutube, VK Видео, Vimeo, MP4/WebM/M3U8) — видео продолжает играть в фоне при переходе на другие вкладки"}</div>
+            </div>
+          `;
+          return;
+        }
+        if (rt && rt.videoEl && rt.videoEl.parentNode !== slot) {
+          slot.innerHTML = "";
+          slot.appendChild(rt.videoEl);
+          rt.videoEl.onclick = () => playBtn.click();
+          rt.videoEl.ondblclick = () => {
+            if (NS.UI) NS.UI.setStageMode(NS.UI.stageMode === "fullscreen" ? "embedded" : "fullscreen");
+          };
+        }
+        if (!rt || rt.status === "resolving") {
+          overlay.style.display = "flex";
+          overlay.innerHTML = `
+            <div class="tc-cin-empty">
+              <div style="font-size:30px">⏳</div>
+              <div style="font-size:13px;color:var(--tc-text-muted)">${isEn() ? "Resolving video stream…" : "Получаем видеопоток…"}</div>
+            </div>
+          `;
+        } else if (rt.status === "buffering") {
+          overlay.style.display = "flex";
+          overlay.innerHTML = `<div style="font-size:13px;color:#e5e7eb;padding:8px 14px;border-radius:8px;background:rgba(0,0,0,0.6)">⏳ ${isEn() ? "Buffering stream…" : "Загрузка видеопотока…"}</div>`;
+        } else if (rt.status === "error") {
+          overlay.style.display = "flex";
+          overlay.innerHTML = `
+            <div class="tc-cin-empty">
+              <div style="font-size:34px">⚠️</div>
+              <div style="font-size:15px;font-weight:700;color:#fff">${isEn() ? "Stream unavailable" : "Не удалось открыть поток"}</div>
+              <div style="font-size:12px;color:var(--tc-text-muted);max-width:460px;line-height:1.45">${esc(rt.errorMsg || this._describeCinemaError(rt.media))}</div>
+              <div style="display:flex;gap:8px;margin-top:6px">
+                <button type="button" class="tc-btn tc-btn-primary" id="tc-cin-retry-btn" style="height:30px;font-size:12px">🔄 ${isEn() ? "Retry" : "Повторить"}</button>
+              </div>
+            </div>
+          `;
+          const rb = overlay.querySelector("#tc-cin-retry-btn");
+          if (rb) rb.onclick = () => this._startCinemaPlayback(chatId, c.url, null, true);
+        } else {
+          overlay.style.display = "none";
+          overlay.innerHTML = "";
+        }
       };
 
       const syncControlsUi = () => {
+        const rt = getRt();
+        const vid = rt && rt.videoEl;
         if (document.activeElement !== urlIn && c.url && !urlIn.value) urlIn.value = c.url;
         playBtn.textContent = c.playing ? (isEn() ? "⏸ Pause" : "⏸ Пауза") : (isEn() ? "▶ Play" : "▶ Играть");
-        const pos = Math.round(calcPos());
-        const vidEl = slot.querySelector("#tc-cin-video");
-        const durS = vidEl && isFinite(vidEl.duration) && vidEl.duration > 0 ? vidEl.duration : 0;
+        const curPos = (vid && vid.readyState >= 1 && isFinite(vid.currentTime)) ? vid.currentTime : this.calcCinPos(c);
+        const durS = vid && isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
         if (durS) seekIn.max = String(Math.max(1, Math.floor(durS)));
-        if (document.activeElement !== seekIn) seekIn.value = String(pos);
-        timeLbl.textContent = durS ? `${fmtTime(pos)} / ${fmtTime(durS)}` : fmtTime(pos);
-        rateSel.value = String(c.rate || 1);
+        if (document.activeElement !== seekIn) seekIn.value = String(Math.floor(curPos));
+        timeLbl.textContent = durS ? `${fmtTime(curPos)} / ${fmtTime(durS)}` : fmtTime(curPos);
+        if (stopBtn) stopBtn.style.display = c.url ? "" : "none";
+        if (qBadge) qBadge.textContent = getQualityBadgeText(rt);
         dmTogBtn.classList.toggle("active", this.danmakuEnabled);
         dmTogBtn.textContent = `💬 Danmaku: ${this.danmakuEnabled ? (isEn() ? "On" : "Вкл") : (isEn() ? "Off" : "Выкл")}`;
         dmLayer.style.display = this.danmakuEnabled ? "block" : "none";
         dmLayer.classList.toggle("is-hidden", !this.danmakuEnabled);
-
-        const cands = buildCandidates((localRes.url === c.url && localRes.media) || c.media);
-        if (altBtn) altBtn.style.display = cands.length > 1 ? "" : "none";
         if (srcChip) {
-          if (c.media) {
-            const pLbl = c.media.provider || "Web";
-            srcChip.textContent = c.media.title ? `${pLbl}: ${c.media.title}` : pLbl;
+          const m = (rt && rt.media) || c.media;
+          if (m && c.url) {
+            const pLbl = m.provider || "Web";
+            srcChip.textContent = m.title ? `${pLbl}: ${m.title}` : pLbl;
             srcChip.title = srcChip.textContent;
             srcChip.style.display = "";
           } else {
             srcChip.style.display = "none";
           }
         }
+        if (settingsOpen) renderSettingsMenu();
       };
 
-      const render = (forceRemount = false) => {
-        syncStageMedia(forceRemount);
+      const refreshView = (withOverlay = false) => {
+        if (!containerEl.isConnected) return;
+        if (withOverlay) renderOverlay();
+        else if (getRt() && getRt().status === "playing" && overlay.style.display !== "none") renderOverlay();
         syncControlsUi();
       };
 
+      // Reuse already-running Cinema runtime for this channel (zero interruption on tab switch!),
+      // or start playback if the channel has a shared URL and runtime isn't active yet.
+      if (c.url) {
+        const existingRt = getRt();
+        if (existingRt && existingRt.url === c.url && existingRt.videoEl) {
+          existingRt.uiHook = refreshView;
+          slot.innerHTML = "";
+          slot.appendChild(existingRt.videoEl);
+          existingRt.videoEl.onclick = () => playBtn.click();
+          existingRt.videoEl.ondblclick = () => {
+            if (NS.UI) NS.UI.setStageMode(NS.UI.stageMode === "fullscreen" ? "embedded" : "fullscreen");
+          };
+          this._applyCinemaPlaybackState(existingRt, false);
+        } else {
+          this._startCinemaPlayback(chatId, c.url, null, false);
+          const nr = getRt();
+          if (nr) nr.uiHook = refreshView;
+        }
+      }
+      renderOverlay();
+      syncControlsUi();
+
       const loadUrlFn = async (rawInput) => {
         const raw = String(rawInput || "").trim();
-        if (!raw || resolving) return;
+        if (!raw || resolvingInput) return;
         const quick = resolveMediaSource(raw);
         if (!quick) return NS.UI && NS.UI.toast("Некорректная ссылка на видео/стрим", "warn");
-        resolving = true;
+        resolvingInput = true;
         loadBtn.disabled = true;
         const prevBtnTxt = loadBtn.textContent;
         loadBtn.textContent = isEn() ? "Loading..." : "Загрузка...";
-        destroyPlayerNode();
-        mountedKey = "__resolving__";
-        slot.innerHTML = `
+        overlay.style.display = "flex";
+        overlay.innerHTML = `
           <div class="tc-cin-empty">
             <div style="font-size:30px">⏳</div>
             <div style="font-size:13px;color:var(--tc-text-muted)">${isEn() ? "Resolving video stream…" : "Получаем видеопоток…"}</div>
@@ -1813,17 +2391,25 @@
             }
           }
         } finally {
-          resolving = false;
+          resolvingInput = false;
           loadBtn.disabled = false;
           loadBtn.textContent = prevBtnTxt;
         }
-        altStep = 0;
-        mountedKey = "__force__";
         const sharedUrl = resolved.url || raw;
-        // Keep the locally resolved stream for us; peers get only portable fields and resolve themselves.
-        localRes = { url: sharedUrl, media: { ...resolved, url: sharedUrl }, pending: false };
-        this._sendOp(chatId, "cinema", { a: "load", url: sharedUrl, media: stripLocalMedia(resolved), title: resolved.title || resolved.provider, playing: true, t: 0, rate: 1, byName: myName() });
-        if (mountedKey === "__force__") render(true);
+        await this._sendOp(chatId, "cinema", {
+          a: "load",
+          url: sharedUrl,
+          media: stripLocalMedia(resolved),
+          title: resolved.title || resolved.provider,
+          playing: true,
+          t: 0,
+          rate: 1,
+          byName: myName()
+        });
+        this._startCinemaPlayback(chatId, sharedUrl, { ...resolved, url: sharedUrl }, true);
+        const nr = getRt();
+        if (nr) nr.uiHook = refreshView;
+        refreshView(true);
       };
 
       loadBtn.onclick = () => loadUrlFn(urlIn.value);
@@ -1837,32 +2423,71 @@
         syncControlsUi();
       };
       playBtn.onclick = () => {
-        const vid = slot.querySelector("#tc-cin-video");
-        const t = vid ? vid.currentTime : calcPos();
+        const rt = getRt();
+        const vid = rt && rt.videoEl;
+        const t = vid && isFinite(vid.currentTime) ? Math.round(vid.currentTime * 10) / 10 : Math.round(this.calcCinPos(c) * 10) / 10;
         this._sendOp(chatId, "cinema", { a: "ctrl", playing: !c.playing, t, rate: c.rate || 1 });
-        render(false);
+        refreshView(false);
       };
       seekIn.onchange = (e) => {
         const t = parseInt(e.target.value, 10) || 0;
-        this._sendOp(chatId, "cinema", { a: "ctrl", t, playing: c.playing });
-        render(false);
+        this._sendOp(chatId, "cinema", { a: "ctrl", t, playing: c.playing, rate: c.rate || 1 });
+        refreshView(false);
       };
-      rateSel.onchange = (e) => {
-        this._sendOp(chatId, "cinema", { a: "ctrl", rate: parseFloat(e.target.value) || 1, t: calcPos() });
-        render(false);
+      containerEl.querySelector("#tc-cin-sync").onclick = () => {
+        const rt = getRt();
+        if (rt && rt.videoEl) {
+          this._applyCinemaPlaybackState(rt, true);
+        } else if (c.url) {
+          this._startCinemaPlayback(chatId, c.url, null, true);
+          const nr = getRt();
+          if (nr) nr.uiHook = refreshView;
+        }
+        refreshView(true);
       };
-      containerEl.querySelector("#tc-cin-sync").onclick = () => render(true);
-      if (altBtn) {
-        altBtn.onclick = () => {
-          altStep++;
-          render(true);
+      if (stopBtn) {
+        stopBtn.onclick = () => {
+          this._sendOp(chatId, "cinema", { a: "stop" });
+          urlIn.value = "";
+          refreshView(true);
+        };
+      }
+      if (gearBtn) {
+        gearBtn.onclick = (e) => {
+          e.stopPropagation();
+          settingsOpen = !settingsOpen;
+          renderSettingsMenu();
+        };
+      }
+      containerEl.addEventListener("click", (e) => {
+        if (settingsOpen && !settingsPop.contains(e.target) && !gearBtn.contains(e.target)) {
+          settingsOpen = false;
+          renderSettingsMenu();
+        }
+      });
+      if (pipBtn) {
+        pipBtn.onclick = async () => {
+          const rt = getRt();
+          const vid = rt && rt.videoEl;
+          if (!vid || typeof vid.requestPictureInPicture !== "function") {
+            return NS.UI && NS.UI.toast("Картинка в картинке недоступна для этого видео", "warn");
+          }
+          try {
+            if (document.pictureInPictureElement === vid) await document.exitPictureInPicture();
+            else await vid.requestPictureInPicture();
+          } catch {}
+        };
+      }
+      if (fsBtn) {
+        fsBtn.onclick = () => {
+          if (NS.UI) NS.UI.setStageMode(NS.UI.stageMode === "fullscreen" ? "embedded" : "fullscreen");
         };
       }
       volIn.oninput = (e) => {
         this.cinemaLocalVol = parseInt(e.target.value, 10) || 0;
         try { localStorage.setItem("tc_cinema_vol", String(this.cinemaLocalVol)); } catch {}
-        const vid = slot.querySelector("#tc-cin-video");
-        if (vid) vid.volume = this.cinemaLocalVol / 100;
+        const rt = getRt();
+        if (rt) this._applyCinemaVolumeToRt(rt);
       };
 
       containerEl.querySelectorAll("[data-dm-clr]").forEach((b) => {
@@ -1907,17 +2532,37 @@
       containerEl.querySelector("#tc-cin-dm-emo").onclick = () => toggleDrawer("emoji");
       containerEl.querySelector("#tc-cin-dm-gif").onclick = () => toggleDrawer("gif");
 
-      render(false);
       this._mounted = {
         chatId,
         tab: "cinema",
         container: containerEl,
         onSync: (op) => {
           if (op && op.a === "danmaku") return;
-          if (op && op.a === "load") { altStep = 0; }
-          render(false);
+          const rt = getRt();
+          if (c.url) {
+            if (!rt || rt.url !== c.url) {
+              this._startCinemaPlayback(chatId, c.url, null, true);
+              const nr = getRt();
+              if (nr) nr.uiHook = refreshView;
+            } else {
+              rt.uiHook = refreshView;
+              this._applyCinemaPlaybackState(rt, !!(op && op.a === "ctrl"));
+            }
+          }
+          refreshView(true);
         },
-        cleanup: () => destroyPlayerNode()
+        cleanup: () => {
+          // Continuous background playback: reparent live <video> into hidden bg host instead of stopping!
+          const rt = getRt();
+          if (rt) {
+            rt.uiHook = null;
+            if (!this.isMuted(chatId, "cinema") && rt.videoEl && c.url) {
+              const bg = this._ensureCinBgHost();
+              if (rt.videoEl.parentNode !== bg) bg.appendChild(rt.videoEl);
+            }
+          }
+          this.emit();
+        }
       };
     }
 
@@ -2032,7 +2677,6 @@
     }
 
     _syncDjAudioElement(chatId, d) {
-      this._removeDjEmbed();
       if (this.isMuted(chatId, "dj")) {
         this._stopDjAudio();
         return;

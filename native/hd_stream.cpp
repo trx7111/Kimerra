@@ -1111,23 +1111,6 @@ std::string HdStreamManager::listSourcesJson(DWORD excludePid) {
 }
 
 bool HdStreamManager::pushJsFast(const std::string& expr) {
-    {
-        std::lock_guard<std::mutex> lk(wsMtx_);
-        HINTERNET hWs = static_cast<HINTERNET>(wsHandle_);
-        if (hWs) {
-            int id = wsCmdId_.fetch_add(1);
-            std::string cdpCmd = "{\"id\":" + std::to_string(id) +
-                                 ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" +
-                                 jsonEscape(expr) + ",\"awaitPromise\":false}}";
-            DWORD err = WinHttpWebSocketSend(
-                hWs,
-                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                const_cast<char*>(cdpCmd.data()),
-                static_cast<DWORD>(cdpCmd.size())
-            );
-            if (err == ERROR_SUCCESS) return true;
-        }
-    }
     std::function<void(const std::string&)> cb;
     {
         std::lock_guard<std::mutex> lk(evalCbMtx_);
@@ -1192,12 +1175,53 @@ void HdStreamManager::binWsAcceptLoop() {
     while (capturing_.load()) {
         SOCKET ls = static_cast<SOCKET>(binListenSock_);
         if (ls == INVALID_SOCKET) break;
+        SOCKET curCs = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lk(binWsMtx_);
+            curCs = static_cast<SOCKET>(binClientSock_);
+        }
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(ls, &fds);
-        timeval tv{0, 150000};
+        if (curCs != INVALID_SOCKET) FD_SET(curCs, &fds);
+        timeval tv{0, 100000};
         int sel = select(0, &fds, nullptr, nullptr, &tv);
         if (sel <= 0 || !capturing_.load()) continue;
+
+        if (curCs != INVALID_SOCKET && FD_ISSET(curCs, &fds)) {
+            uint8_t cbuf[512];
+            int n = recv(curCs, reinterpret_cast<char*>(cbuf), sizeof(cbuf), 0);
+            if (n <= 0) {
+                std::lock_guard<std::mutex> lk(binWsMtx_);
+                if (static_cast<SOCKET>(binClientSock_) == curCs) {
+                    closesocket(curCs);
+                    binClientSock_ = static_cast<uintptr_t>(INVALID_SOCKET);
+                    binWsHasClient_.store(false);
+                }
+            } else {
+                uint8_t opcode = cbuf[0] & 0x0F;
+                if (opcode == 0x8) {
+                    // RFC 6455 Close frame: reply with Close + tear down socket immediately
+                    std::lock_guard<std::mutex> lk(binWsMtx_);
+                    if (static_cast<SOCKET>(binClientSock_) == curCs) {
+                        const uint8_t closeReply[2] = {0x88, 0x00};
+                        send(curCs, reinterpret_cast<const char*>(closeReply), 2, 0);
+                        closesocket(curCs);
+                        binClientSock_ = static_cast<uintptr_t>(INVALID_SOCKET);
+                        binWsHasClient_.store(false);
+                    }
+                } else if (opcode == 0x9) {
+                    // RFC 6455 Ping frame: reply with Pong
+                    std::lock_guard<std::mutex> lk(binWsMtx_);
+                    if (static_cast<SOCKET>(binClientSock_) == curCs) {
+                        const uint8_t pong[2] = {0x8A, 0x00};
+                        send(curCs, reinterpret_cast<const char*>(pong), 2, 0);
+                    }
+                }
+            }
+        }
+
+        if (!FD_ISSET(ls, &fds)) continue;
 
         SOCKET cs = accept(ls, nullptr, nullptr);
         if (cs == INVALID_SOCKET) continue;
@@ -1206,6 +1230,10 @@ void HdStreamManager::binWsAcceptLoop() {
         setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
         int sndBuf = 2 * 1024 * 1024;
         setsockopt(cs, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
+        DWORD sndTo = 1500;
+        setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTo), sizeof(sndTo));
+        DWORD rcvTo = 1500;
+        setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTo), sizeof(rcvTo));
 
         std::string req;
         char buf[2048];
@@ -1372,12 +1400,6 @@ bool HdStreamManager::testEncoderInit(int w, int h, int fps, int bitrateBps) {
 std::string HdStreamManager::stopCapture() {
     capturing_.store(false);
     stopBinaryWsServer();
-    {
-        std::lock_guard<std::mutex> lk(wsMtx_);
-        if (wsHandle_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsHandle_)); wsHandle_ = nullptr; }
-        if (wsConn_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsConn_)); wsConn_ = nullptr; }
-        if (wsSess_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsSess_)); wsSess_ = nullptr; }
-    }
     if (audioThread_.joinable()) audioThread_.join();
     if (videoThread_.joinable()) videoThread_.join();
     encoderOk_.store(false);
@@ -1404,37 +1426,15 @@ std::string HdStreamManager::getStatusJson() {
            ",\"audioChunksSent\":" + std::to_string(audioChunksSent_.load()) + "}";
 }
 
-void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::string wsUrl) {
+void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int /*cdpPort*/, std::string /*wsUrl*/) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-    HINTERNET hSess = nullptr;
-    HINTERNET hConn = nullptr;
-    HINTERNET hWs = nullptr;
-    size_t pathPos = wsUrl.find("/devtools/");
-    if (cdpPort > 0 && pathPos != std::string::npos) {
-        std::wstring wPath = utf8ToWide(wsUrl.substr(pathPos));
-        hSess = WinHttpOpen(L"Kimerra/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-        hConn = hSess ? WinHttpConnect(hSess, L"127.0.0.1", static_cast<INTERNET_PORT>(cdpPort), 0) : nullptr;
-        HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", wPath.c_str(), nullptr, nullptr, nullptr, 0) : nullptr;
-        if (hReq &&
-            WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
-            WinHttpSendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
-            WinHttpReceiveResponse(hReq, nullptr)) {
-            hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
-        }
-        if (hReq) WinHttpCloseHandle(hReq);
-        if (!hWs) {
-            if (hConn) { WinHttpCloseHandle(hConn); hConn = nullptr; }
-            if (hSess) { WinHttpCloseHandle(hSess); hSess = nullptr; }
-        }
-    }
 
     bool hasEvalCb = false;
     {
         std::lock_guard<std::mutex> lk(evalCbMtx_);
         hasEvalCb = static_cast<bool>(evalCallback_);
     }
-    if (!hWs && binWsPort_.load() <= 0 && !hasEvalCb) {
+    if (binWsPort_.load() <= 0 && !hasEvalCb) {
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
             lastError_ = "no_transport";
@@ -1443,24 +1443,6 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
         capturing_.store(false);
         CoUninitialize();
         return;
-    }
-
-    if (hWs) {
-        {
-            std::lock_guard<std::mutex> lk(wsMtx_);
-            wsSess_ = hSess;
-            wsConn_ = hConn;
-            wsHandle_ = hWs;
-        }
-        wsDrainThread_ = std::thread([this, hWs]() {
-            char buf[4096];
-            while (capturing_.load()) {
-                DWORD read = 0;
-                WINHTTP_WEB_SOCKET_BUFFER_TYPE btype{};
-                DWORD err = WinHttpWebSocketReceive(hWs, buf, sizeof(buf), &read, &btype);
-                if (err != ERROR_SUCCESS || btype == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
-            }
-        });
     }
 
     // Resolve monitor or window target
@@ -1538,13 +1520,6 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
         initFinished_.store(true);
         dxgi.release();
         capturing_.store(false);
-        {
-            std::lock_guard<std::mutex> lk(wsMtx_);
-            if (wsHandle_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsHandle_)); wsHandle_ = nullptr; }
-            if (wsConn_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsConn_)); wsConn_ = nullptr; }
-            if (wsSess_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsSess_)); wsSess_ = nullptr; }
-        }
-        if (wsDrainThread_.joinable()) wsDrainThread_.join();
         CoUninitialize();
         return;
     }
@@ -1585,6 +1560,8 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
     std::vector<uint8_t> bgraBuf;
     std::vector<uint8_t> nv12Buf(static_cast<size_t>(outW) * outH * 3 / 2);
     std::vector<uint8_t> auBuf;
+    bool hasValidNv12 = false;
+    int consecutiveEncFails = 0;
     DWORD lastDxgiRetryTick = 0;
     DWORD lastThumbTick = 0;
     ULONG_PTR gdiLoopToken = 0;
@@ -1605,42 +1582,63 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
     while (capturing_.load()) {
         int capW = srcW, capH = srcH;
         uint8_t* framePtr = nullptr;
+        bool reuseLastNv12 = false;
         CursorPatchBackup cursorBkp{};
 
         if (isWin) {
             if (!IsWindow(targetHwnd)) break;
             RECT wr{};
             GetWindowRect(targetHwnd, &wr);
-            capW = std::max(64, static_cast<int>(wr.right - wr.left));
-            capH = std::max(64, static_cast<int>(wr.bottom - wr.top));
-            if (ensureDib(capW, capH)) {
-                HGDIOBJ old = SelectObject(memDc, dibBmp);
-                BOOL ok = PrintWindow(targetHwnd, memDc, PW_RENDERFULLCONTENT);
-                if (!ok) ok = PrintWindow(targetHwnd, memDc, 0);
-                if (!ok) BitBlt(memDc, 0, 0, capW, capH, scrDc, wr.left, wr.top, SRCCOPY);
-                GdiFlush();
-                SelectObject(memDc, old);
-                bgraBuf.resize(static_cast<size_t>(capW) * capH * 4);
-                std::memcpy(bgraBuf.data(), dibBits, bgraBuf.size());
-                if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, wr.left, wr.top);
-                framePtr = bgraBuf.data();
+            int rawW = static_cast<int>(wr.right - wr.left);
+            int rawH = static_cast<int>(wr.bottom - wr.top);
+            if (IsIconic(targetHwnd) || rawW < 16 || rawH < 16) {
+                reuseLastNv12 = hasValidNv12;
+            } else {
+                capW = std::max(64, rawW);
+                capH = std::max(64, rawH);
+                if (ensureDib(capW, capH)) {
+                    HGDIOBJ old = SelectObject(memDc, dibBmp);
+                    BOOL ok = PrintWindow(targetHwnd, memDc, PW_RENDERFULLCONTENT);
+                    if (!ok) ok = PrintWindow(targetHwnd, memDc, 0);
+                    if (!ok) BitBlt(memDc, 0, 0, capW, capH, scrDc, wr.left, wr.top, SRCCOPY);
+                    GdiFlush();
+                    SelectObject(memDc, old);
+                    bgraBuf.resize(static_cast<size_t>(capW) * capH * 4);
+                    std::memcpy(bgraBuf.data(), dibBits, bgraBuf.size());
+                    if (cfg.showCursor) compositeCursorBgra(bgraBuf.data(), capW, capH, wr.left, wr.top);
+                    framePtr = bgraBuf.data();
+                }
             }
-        } else if (useDxgi) {
-            int ar = dxgi.acquire(framePtr, capW, capH);
-            if (ar < 0) {
-                dxgi.release();
-                framePtr = nullptr;
+        } else {
+            if (!useDxgi) {
                 DWORD nowTick = GetTickCount();
-                if (nowTick - lastDxgiRetryTick > 250) {
+                if (nowTick - lastDxgiRetryTick >= 3000) {
                     lastDxgiRetryTick = nowTick;
-                    useDxgi = dxgi.init(targetHMon);
+                    if (dxgi.init(targetHMon)) {
+                        useDxgi = true;
+                        std::lock_guard<std::mutex> lk(cfgMtx_);
+                        captureMode_ = "DXGI";
+                    }
                 }
-                {
-                    std::lock_guard<std::mutex> lk(cfgMtx_);
-                    captureMode_ = useDxgi ? "DXGI" : "BitBlt";
+            }
+            if (useDxgi) {
+                int ar = dxgi.acquire(framePtr, capW, capH);
+                if (ar < 0) {
+                    dxgi.release();
+                    useDxgi = false;
+                    framePtr = nullptr;
+                    DWORD nowTick = GetTickCount();
+                    if (nowTick - lastDxgiRetryTick >= 500) {
+                        lastDxgiRetryTick = nowTick;
+                        useDxgi = dxgi.init(targetHMon);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(cfgMtx_);
+                        captureMode_ = useDxgi ? "DXGI" : "BitBlt";
+                    }
+                } else if (framePtr && capW > 0 && capH > 0) {
+                    if (cfg.showCursor) compositeCursorBgra(framePtr, capW, capH, monRect.left, monRect.top, &cursorBkp);
                 }
-            } else if (framePtr && capW > 0 && capH > 0) {
-                if (cfg.showCursor) compositeCursorBgra(framePtr, capW, capH, monRect.left, monRect.top, &cursorBkp);
             }
         }
 
@@ -1659,72 +1657,76 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
             }
         }
 
-        if (framePtr && capW > 0 && capH > 0) {
-            DWORD nowThumbTick = GetTickCount();
-            if (gdiLoopOk && (lastThumbTick == 0 || nowThumbTick - lastThumbTick >= 9000)) {
-                lastThumbTick = nowThumbTick;
-                auto makeCompactThumb = [&](int tw, int th, ULONG q) -> std::string {
-                    std::vector<uint8_t> tb(static_cast<size_t>(tw) * th * 4);
-                    for (int y = 0; y < th; ++y) {
-                        int sy = std::min(capH - 1, (y * capH) / th);
-                        const uint8_t* sr = framePtr + static_cast<size_t>(sy) * (capW * 4);
-                        uint8_t* dr = tb.data() + static_cast<size_t>(y) * (tw * 4);
-                        for (int x = 0; x < tw; ++x) {
-                            int sx = std::min(capW - 1, (x * capW) / tw);
-                            dr[x * 4 + 0] = sr[sx * 4 + 0];
-                            dr[x * 4 + 1] = sr[sx * 4 + 1];
-                            dr[x * 4 + 2] = sr[sx * 4 + 2];
-                            dr[x * 4 + 3] = 255;
+        if ((framePtr && capW > 0 && capH > 0) || reuseLastNv12) {
+            if (framePtr && capW > 0 && capH > 0) {
+                DWORD nowThumbTick = GetTickCount();
+                if (gdiLoopOk && (lastThumbTick == 0 || nowThumbTick - lastThumbTick >= 9000)) {
+                    lastThumbTick = nowThumbTick;
+                    auto makeCompactThumb = [&](int tw, int th, ULONG q) -> std::string {
+                        std::vector<uint8_t> tb(static_cast<size_t>(tw) * th * 4);
+                        for (int y = 0; y < th; ++y) {
+                            int sy = std::min(capH - 1, (y * capH) / th);
+                            const uint8_t* sr = framePtr + static_cast<size_t>(sy) * (capW * 4);
+                            uint8_t* dr = tb.data() + static_cast<size_t>(y) * (tw * 4);
+                            for (int x = 0; x < tw; ++x) {
+                                int sx = std::min(capW - 1, (x * capW) / tw);
+                                dr[x * 4 + 0] = sr[sx * 4 + 0];
+                                dr[x * 4 + 1] = sr[sx * 4 + 1];
+                                dr[x * 4 + 2] = sr[sx * 4 + 2];
+                                dr[x * 4 + 3] = 255;
+                            }
                         }
-                    }
-                    Gdiplus::Bitmap bmp(tw, th, tw * 4, PixelFormat32bppARGB, tb.data());
-                    IStream* istm = nullptr;
-                    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &istm)) || !istm) return {};
-                    Gdiplus::EncoderParameters ep{};
-                    ep.Count = 1;
-                    ep.Parameter[0].Guid = Gdiplus::EncoderQuality;
-                    ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
-                    ep.Parameter[0].NumberOfValues = 1;
-                    ep.Parameter[0].Value = &q;
-                    std::string out;
-                    if (bmp.Save(istm, &jpgClsidLoop, &ep) == Gdiplus::Ok) {
-                        STATSTG st{};
-                        if (SUCCEEDED(istm->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 && st.cbSize.QuadPart < 4096) {
-                            HGLOBAL hMem = nullptr;
-                            if (SUCCEEDED(GetHGlobalFromStream(istm, &hMem)) && hMem) {
-                                void* p = GlobalLock(hMem);
-                                if (p) {
-                                    out = "data:image/jpeg;base64," + base64EncodeBytes(static_cast<const uint8_t*>(p), static_cast<size_t>(st.cbSize.QuadPart));
-                                    GlobalUnlock(hMem);
+                        Gdiplus::Bitmap bmp(tw, th, tw * 4, PixelFormat32bppARGB, tb.data());
+                        IStream* istm = nullptr;
+                        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &istm)) || !istm) return {};
+                        Gdiplus::EncoderParameters ep{};
+                        ep.Count = 1;
+                        ep.Parameter[0].Guid = Gdiplus::EncoderQuality;
+                        ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+                        ep.Parameter[0].NumberOfValues = 1;
+                        ep.Parameter[0].Value = &q;
+                        std::string out;
+                        if (bmp.Save(istm, &jpgClsidLoop, &ep) == Gdiplus::Ok) {
+                            STATSTG st{};
+                            if (SUCCEEDED(istm->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 && st.cbSize.QuadPart < 4096) {
+                                HGLOBAL hMem = nullptr;
+                                if (SUCCEEDED(GetHGlobalFromStream(istm, &hMem)) && hMem) {
+                                    void* p = GlobalLock(hMem);
+                                    if (p) {
+                                        out = "data:image/jpeg;base64," + base64EncodeBytes(static_cast<const uint8_t*>(p), static_cast<size_t>(st.cbSize.QuadPart));
+                                        GlobalUnlock(hMem);
+                                    }
                                 }
                             }
                         }
+                        istm->Release();
+                        return out;
+                    };
+                    std::string thumbUrl = makeCompactThumb(192, 108, 36);
+                    if (thumbUrl.empty() || thumbUrl.size() > 2800) {
+                        thumbUrl = makeCompactThumb(160, 90, 24);
                     }
-                    istm->Release();
-                    return out;
-                };
-                std::string thumbUrl = makeCompactThumb(192, 108, 36);
-                if (thumbUrl.empty() || thumbUrl.size() > 2800) {
-                    thumbUrl = makeCompactThumb(160, 90, 24);
+                    if (!thumbUrl.empty() && thumbUrl.size() <= 2800) {
+                        std::lock_guard<std::mutex> lk(cfgMtx_);
+                        lastThumbDataUrl_ = std::move(thumbUrl);
+                    }
                 }
-                if (!thumbUrl.empty() && thumbUrl.size() <= 2800) {
-                    std::lock_guard<std::mutex> lk(cfgMtx_);
-                    lastThumbDataUrl_ = std::move(thumbUrl);
-                }
+                scalerPool.scale(framePtr, capW, capH, capW * 4, nv12Buf.data(), outW, outH);
+                restoreCursorPatch(framePtr, cursorBkp);
+                hasValidNv12 = true;
             }
-            scalerPool.scale(framePtr, capW, capH, capW * 4, nv12Buf.data(), outW, outH);
-            restoreCursorPatch(framePtr, cursorBkp);
             QueryPerformanceCounter(&tNow);
             int64_t tsUs = ((tNow.QuadPart - tStart.QuadPart) * 1000000LL) / freq.QuadPart;
             LONGLONG ptsHns = tsUs * 10LL;
-            bool forceKey = keyframeRequested_.exchange(false) || (frameIdx % (fps * 4) == 0);
+            bool forceKey = keyframeRequested_.exchange(false) || (frameIdx % (fps * 3) == 0);
             bool isKey = false;
             if (enc.encodeFrame(nv12Buf.data(), nv12Buf.size(), ptsHns, forceKey, auBuf, isKey)) {
+                consecutiveEncFails = 0;
                 bool sent = false;
                 if (hasBinaryClient()) {
                     sent = sendBinaryStreamFrame(1, tsUs, isKey ? 1 : 0, static_cast<uint16_t>(outW), static_cast<uint16_t>(outH), auBuf.data(), auBuf.size());
-                } else if (tsUs > 1500000LL) {
-                    // Fallback over CDP only after binWs grace period (1.5s) so startup never floods CDP
+                } else if (binWsPort_.load() <= 0 && tsUs > 1500000LL) {
+                    // Fallback over CDP only if binary WebSocket server could not bind
                     std::string b64 = base64EncodeBytes(auBuf.data(), auBuf.size());
                     std::string js = "window.__tcHdOnVideo&&window.__tcHdOnVideo(\"" + b64 + "\"," +
                                      std::to_string(tsUs) + "," + (isKey ? "true" : "false") + "," +
@@ -1732,6 +1734,17 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
                     sent = pushJsFast(js);
                 }
                 if (sent) framesSent_.fetch_add(1);
+            } else {
+                ++consecutiveEncFails;
+                if (consecutiveEncFails >= 12) {
+                    enc.release();
+                    if (enc.init(outW, outH, fps, mfBitrate)) {
+                        consecutiveEncFails = 0;
+                        keyframeRequested_.store(true);
+                    } else {
+                        consecutiveEncFails = 0;
+                    }
+                }
             }
         }
 
@@ -1755,151 +1768,151 @@ void HdStreamManager::videoCaptureLoop(HdCaptureConfig cfg, int cdpPort, std::st
     dxgi.release();
     encoderOk_.store(false);
     capturing_.store(false);
-    {
-        std::lock_guard<std::mutex> lk(wsMtx_);
-        if (wsHandle_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsHandle_)); wsHandle_ = nullptr; }
-        if (wsConn_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsConn_)); wsConn_ = nullptr; }
-        if (wsSess_) { WinHttpCloseHandle(static_cast<HINTERNET>(wsSess_)); wsSess_ = nullptr; }
-    }
-    if (wsDrainThread_.joinable()) wsDrainThread_.join();
     CoUninitialize();
 }
 
 void HdStreamManager::audioCaptureLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    IMMDeviceEnumerator* en = nullptr;
-    IMMDevice* dev = nullptr;
-    IAudioClient* ac = nullptr;
-    IAudioCaptureClient* cap = nullptr;
-    WAVEFORMATEX* pwfx = nullptr;
+    uint64_t totalAudioFramesSent = 0;
+    const size_t chunkSamples = 960 * 2; // 20ms @ 48kHz stereo
 
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) || !en) {
-        CoUninitialize();
-        return;
-    }
-    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) {
-        en->Release();
-        CoUninitialize();
-        return;
-    }
-    if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) || !ac) {
-        dev->Release();
-        en->Release();
-        CoUninitialize();
-        return;
-    }
-    if (FAILED(ac->GetMixFormat(&pwfx)) || !pwfx) {
-        ac->Release();
-        dev->Release();
-        en->Release();
-        CoUninitialize();
-        return;
-    }
+    while (capturing_.load()) {
+        IMMDeviceEnumerator* en = nullptr;
+        IMMDevice* dev = nullptr;
+        IAudioClient* ac = nullptr;
+        IAudioCaptureClient* cap = nullptr;
+        WAVEFORMATEX* pwfx = nullptr;
 
-    REFERENCE_TIME dur = 400000; // 40ms buffer
-    if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, dur, 0, pwfx, nullptr)) ||
-        FAILED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cap))) || !cap) {
+        bool ready =
+            SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                       __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en &&
+            SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev &&
+            SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac &&
+            SUCCEEDED(ac->GetMixFormat(&pwfx)) && pwfx;
+
+        REFERENCE_TIME dur = 400000; // 40ms buffer
+        if (ready) {
+            ready = SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, dur, 0, pwfx, nullptr)) &&
+                    SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cap))) && cap;
+        }
+
+        if (!ready) {
+            if (cap) cap->Release();
+            if (pwfx) CoTaskMemFree(pwfx);
+            if (ac) ac->Release();
+            if (dev) dev->Release();
+            if (en) en->Release();
+            Sleep(500);
+            continue;
+        }
+
+        int inRate = static_cast<int>(pwfx->nSamplesPerSec);
+        int inCh = static_cast<int>(pwfx->nChannels);
+        bool isFloat = (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+        if (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && pwfx->cbSize >= 22) {
+            auto* ex = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(pwfx);
+            if (ex->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) isFloat = true;
+        }
+
+        ac->Start();
+
+        std::vector<int16_t> outPcm;
+        outPcm.reserve(960 * 2 * 2);
+        bool deviceLost = false;
+
+        while (capturing_.load() && !deviceLost) {
+            Sleep(10);
+            UINT32 pktLen = 0;
+            HRESULT hrNext = cap->GetNextPacketSize(&pktLen);
+            if (FAILED(hrNext)) {
+                deviceLost = true;
+                break;
+            }
+            while (capturing_.load() && pktLen > 0) {
+                BYTE* data = nullptr;
+                UINT32 frames = 0;
+                DWORD flags = 0;
+                HRESULT hrBuf = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+                if (FAILED(hrBuf)) {
+                    if (hrBuf == AUDCLNT_E_DEVICE_INVALIDATED) deviceLost = true;
+                    break;
+                }
+
+                bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+                auto readSample = [&](UINT32 f, int c) -> float {
+                    if (silent || inCh <= 0) return 0.0f;
+                    int ch = std::min(c, inCh - 1);
+                    if (isFloat) {
+                        const float* pf = reinterpret_cast<const float*>(data);
+                        return std::clamp(pf[f * inCh + ch], -1.0f, 1.0f);
+                    }
+                    const int16_t* pi = reinterpret_cast<const int16_t*>(data);
+                    return static_cast<float>(pi[f * inCh + ch]) / 32768.0f;
+                };
+
+                if (inRate == 48000) {
+                    for (UINT32 f = 0; f < frames; ++f) {
+                        float l = readSample(f, 0);
+                        float r = (inCh > 1) ? readSample(f, 1) : l;
+                        outPcm.push_back(static_cast<int16_t>(l * 32767.0f));
+                        outPcm.push_back(static_cast<int16_t>(r * 32767.0f));
+                    }
+                } else if (frames > 0) {
+                    uint32_t outFrames = std::max<uint32_t>(1, static_cast<uint32_t>((static_cast<uint64_t>(frames) * 48000ULL) / inRate));
+                    for (uint32_t of = 0; of < outFrames; ++of) {
+                        double srcPos = (static_cast<double>(of) * inRate) / 48000.0;
+                        UINT32 f0 = std::min(frames - 1, static_cast<UINT32>(srcPos));
+                        UINT32 f1 = std::min(frames - 1, f0 + 1);
+                        float t = static_cast<float>(srcPos - f0);
+                        float l = readSample(f0, 0) * (1.0f - t) + readSample(f1, 0) * t;
+                        float r = (inCh > 1) ? (readSample(f0, 1) * (1.0f - t) + readSample(f1, 1) * t) : l;
+                        outPcm.push_back(static_cast<int16_t>(l * 32767.0f));
+                        outPcm.push_back(static_cast<int16_t>(r * 32767.0f));
+                    }
+                }
+
+                cap->ReleaseBuffer(frames);
+
+                while (outPcm.size() >= chunkSamples && capturing_.load()) {
+                    int64_t tsUs = static_cast<int64_t>((totalAudioFramesSent * 1000000ULL) / 48000ULL);
+                    bool sent = false;
+                    if (hasBinaryClient()) {
+                        sent = sendBinaryStreamFrame(
+                            2,
+                            tsUs,
+                            0,
+                            2,
+                            48000,
+                            reinterpret_cast<const uint8_t*>(outPcm.data()),
+                            chunkSamples * sizeof(int16_t)
+                        );
+                    } else if (binWsPort_.load() <= 0 && tsUs > 1500000LL) {
+                        std::string b64 = base64EncodeBytes(reinterpret_cast<const uint8_t*>(outPcm.data()), chunkSamples * sizeof(int16_t));
+                        std::string js = "window.__tcHdOnAudio&&window.__tcHdOnAudio(\"" + b64 + "\"," +
+                                         std::to_string(tsUs) + ",48000,2)";
+                        sent = pushJsFast(js);
+                    }
+                    totalAudioFramesSent += 960ULL;
+                    if (sent) audioChunksSent_.fetch_add(1);
+                    outPcm.erase(outPcm.begin(), outPcm.begin() + chunkSamples);
+                }
+                if (FAILED(cap->GetNextPacketSize(&pktLen))) {
+                    deviceLost = true;
+                    break;
+                }
+            }
+        }
+
+        ac->Stop();
+        cap->Release();
         CoTaskMemFree(pwfx);
         ac->Release();
         dev->Release();
         en->Release();
-        CoUninitialize();
-        return;
+        if (deviceLost && capturing_.load()) Sleep(300);
     }
 
-    int inRate = static_cast<int>(pwfx->nSamplesPerSec);
-    int inCh = static_cast<int>(pwfx->nChannels);
-    bool isFloat = (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
-    if (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && pwfx->cbSize >= 22) {
-        auto* ex = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(pwfx);
-        if (ex->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) isFloat = true;
-    }
-
-    ac->Start();
-
-    std::vector<int16_t> outPcm;
-    outPcm.reserve(960 * 2 * 2);
-    const size_t chunkSamples = 960 * 2; // 20ms @ 48kHz stereo
-    uint64_t totalAudioFramesSent = 0;
-
-    while (capturing_.load()) {
-        Sleep(10);
-        UINT32 pktLen = 0;
-        while (capturing_.load() && SUCCEEDED(cap->GetNextPacketSize(&pktLen)) && pktLen > 0) {
-            BYTE* data = nullptr;
-            UINT32 frames = 0;
-            DWORD flags = 0;
-            if (FAILED(cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-
-            bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
-            auto readSample = [&](UINT32 f, int c) -> float {
-                if (silent || inCh <= 0) return 0.0f;
-                int ch = std::min(c, inCh - 1);
-                if (isFloat) {
-                    const float* pf = reinterpret_cast<const float*>(data);
-                    return std::clamp(pf[f * inCh + ch], -1.0f, 1.0f);
-                }
-                const int16_t* pi = reinterpret_cast<const int16_t*>(data);
-                return static_cast<float>(pi[f * inCh + ch]) / 32768.0f;
-            };
-
-            if (inRate == 48000) {
-                for (UINT32 f = 0; f < frames; ++f) {
-                    float l = readSample(f, 0);
-                    float r = (inCh > 1) ? readSample(f, 1) : l;
-                    outPcm.push_back(static_cast<int16_t>(l * 32767.0f));
-                    outPcm.push_back(static_cast<int16_t>(r * 32767.0f));
-                }
-            } else if (frames > 0) {
-                uint32_t outFrames = std::max<uint32_t>(1, static_cast<uint32_t>((static_cast<uint64_t>(frames) * 48000ULL) / inRate));
-                for (uint32_t of = 0; of < outFrames; ++of) {
-                    double srcPos = (static_cast<double>(of) * inRate) / 48000.0;
-                    UINT32 f0 = std::min(frames - 1, static_cast<UINT32>(srcPos));
-                    UINT32 f1 = std::min(frames - 1, f0 + 1);
-                    float t = static_cast<float>(srcPos - f0);
-                    float l = readSample(f0, 0) * (1.0f - t) + readSample(f1, 0) * t;
-                    float r = (inCh > 1) ? (readSample(f0, 1) * (1.0f - t) + readSample(f1, 1) * t) : l;
-                    outPcm.push_back(static_cast<int16_t>(l * 32767.0f));
-                    outPcm.push_back(static_cast<int16_t>(r * 32767.0f));
-                }
-            }
-
-            cap->ReleaseBuffer(frames);
-
-            while (outPcm.size() >= chunkSamples && capturing_.load()) {
-                int64_t tsUs = static_cast<int64_t>((totalAudioFramesSent * 1000000ULL) / 48000ULL);
-                bool sent = false;
-                if (hasBinaryClient()) {
-                    sent = sendBinaryStreamFrame(
-                        2,
-                        tsUs,
-                        0,
-                        2,
-                        48000,
-                        reinterpret_cast<const uint8_t*>(outPcm.data()),
-                        chunkSamples * sizeof(int16_t)
-                    );
-                } else if (tsUs > 1500000LL) {
-                    std::string b64 = base64EncodeBytes(reinterpret_cast<const uint8_t*>(outPcm.data()), chunkSamples * sizeof(int16_t));
-                    std::string js = "window.__tcHdOnAudio&&window.__tcHdOnAudio(\"" + b64 + "\"," +
-                                     std::to_string(tsUs) + ",48000,2)";
-                    pushJsFast(js);
-                }
-                totalAudioFramesSent += 960ULL;
-                audioChunksSent_.fetch_add(1);
-                outPcm.erase(outPcm.begin(), outPcm.begin() + chunkSamples);
-            }
-        }
-    }
-
-    ac->Stop();
-    cap->Release();
-    CoTaskMemFree(pwfx);
-    ac->Release();
-    dev->Release();
-    en->Release();
     CoUninitialize();
 }
 

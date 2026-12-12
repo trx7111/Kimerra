@@ -643,6 +643,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             callMgr.setAuthReady(true);
             return R"({"ok":true})";
         }
+        if (path == "/api/window/fullscreen") {
+            bool enabled = tc::extractJsonBool(body, "enabled", false);
+            bool ok = callMgr.setMainFullscreen(enabled);
+            return std::string("{\"ok\":") + (ok ? "true" : "false") +
+                   ",\"fullscreen\":" + (callMgr.isMainFullscreen() ? "true" : "false") + "}";
+        }
         if (path == "/api/activity/current") {
             return gameDetector.detectCurrentJson();
         }
@@ -681,7 +687,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (path == "/api/open-url") {
             std::string url = tc::extractJsonString(body, "url");
-            if (url.rfind("https://vdo.ninja/", 0) != 0) {
+            if (url.rfind("https://github.com/trx7111/Kimerra", 0) != 0) {
                 return R"({"ok":false,"error":"blocked_url"})";
             }
             std::wstring wurl = tc::utf8ToWide(url);

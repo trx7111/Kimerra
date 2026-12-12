@@ -24,6 +24,17 @@
 
 namespace tc {
 
+struct MediaQuality {
+    std::string label;
+    int height = 0;
+    int fps = 0;
+    std::string playUrl;
+    std::string directUrl;
+    std::string audioPlayUrl;
+    std::string audioDirectUrl;
+    bool muxed = true;
+};
+
 struct ResolvedMedia {
     bool ok = false;
     std::string kind = "iframe"; // video | audio | hls | youtube | iframe
@@ -37,10 +48,10 @@ struct ResolvedMedia {
     std::string audioDirectUrl;
     std::string audioPlayUrl;
     std::string uaProfile = "web";
-    std::string proxyFrameUrl;
     std::string title;
     std::string id;
     std::string error;
+    std::vector<MediaQuality> qualities;
 };
 
 class MediaProxyServer {
@@ -223,11 +234,6 @@ public:
         return out;
     }
 
-    static std::string makeProxyFrameUrl(const std::string& proxyBase, const std::string& targetUrl) {
-        if (proxyBase.empty() || targetUrl.empty()) return targetUrl;
-        return proxyBase + "/frame?u=" + urlEncode(targetUrl);
-    }
-
     static std::wstring userAgentForProfile(const std::string& uaProfile) {
         if (uaProfile == "vr") {
             return L"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
@@ -283,38 +289,11 @@ public:
         return oss.str();
     }
 
-    static std::string injectHtmlBase(std::string html, const std::string& finalUrl) {
-        if (finalUrl.empty()) return html;
-        size_t sc = finalUrl.find("://");
-        if (sc == std::string::npos) return html;
-        size_t q = finalUrl.find('?', sc + 3);
-        std::string noQ = q == std::string::npos ? finalUrl : finalUrl.substr(0, q);
-        size_t lastSlash = noQ.rfind('/');
-        std::string baseHref = (lastSlash != std::string::npos && lastSlash > sc + 2) ? noQ.substr(0, lastSlash + 1) : (urlOrigin(finalUrl) + "/");
-        std::string baseTag = "<base href=\"" + baseHref + "\" target=\"_self\">";
-        std::string low = toLowerAscii(html);
-        size_t headPos = low.find("<head>");
-        if (headPos != std::string::npos) {
-            html.insert(headPos + 6, baseTag);
-            return html;
-        }
-        size_t headOpen = low.find("<head ");
-        if (headOpen != std::string::npos) {
-            size_t gt = low.find('>', headOpen);
-            if (gt != std::string::npos) {
-                html.insert(gt + 1, baseTag);
-                return html;
-            }
-        }
-        return baseTag + html;
-    }
-
     static ResolvedMedia resolveFromHtml(const std::string& inputUrl, const std::string& contentType, const std::string& html, const std::string& proxyBase) {
         ResolvedMedia res;
         res.ok = true;
         res.url = inputUrl;
         res.finalUrl = inputUrl;
-        res.proxyFrameUrl = makeProxyFrameUrl(proxyBase, inputUrl);
 
         std::string urlLow = toLowerAscii(inputUrl);
         std::string ctLow = toLowerAscii(contentType);
@@ -415,7 +394,6 @@ public:
                 pParam = "?p=" + urlEncode(pm[1].str());
             }
             res.embedUrl = "https://rutube.ru/play/embed/" + urlEncode(res.id) + pParam;
-            res.altEmbedUrl = res.proxyFrameUrl;
             return res;
         }
         // VK Video / Clip (scrapes hash from HTML when present)
@@ -441,7 +419,6 @@ public:
             }
             res.embedUrl = "https://vk.com/video_ext.php?oid=" + urlEncode(oid) + "&id=" + urlEncode(vid) +
                            (hash.empty() ? "" : ("&hash=" + urlEncode(hash))) + "&hd=2&autoplay=1";
-            res.altEmbedUrl = res.proxyFrameUrl;
             return res;
         }
         // OK.ru
@@ -541,7 +518,6 @@ public:
                         res.kind = "iframe";
                         res.provider = "Embedded Player";
                         res.embedUrl = absU;
-                        res.altEmbedUrl = makeProxyFrameUrl(proxyBase, absU);
                         return true;
                     }
                     return false;
@@ -596,18 +572,15 @@ public:
                         res.kind = "iframe";
                         res.provider = "Page Embed";
                         res.embedUrl = absU;
-                        res.altEmbedUrl = makeProxyFrameUrl(proxyBase, absU);
                         return res;
                     }
                 }
             } catch (...) {}
         }
 
-        // 4. Fallback: allow both direct iframe and stripped proxy frame
         res.kind = "iframe";
         res.provider = "Web";
         res.embedUrl = inputUrl;
-        res.altEmbedUrl = res.proxyFrameUrl;
         return res;
     }
 
@@ -625,11 +598,23 @@ public:
         out += ",\"audioDirectUrl\":" + jsonEscape(r.audioDirectUrl);
         out += ",\"audioPlayUrl\":" + jsonEscape(r.audioPlayUrl);
         out += ",\"uaProfile\":" + jsonEscape(r.uaProfile);
-        out += ",\"proxyFrameUrl\":" + jsonEscape(r.proxyFrameUrl);
         out += ",\"title\":" + jsonEscape(r.title);
         out += ",\"id\":" + jsonEscape(r.id);
         out += ",\"error\":" + jsonEscape(r.error);
-        out += "}";
+        out += ",\"qualities\":[";
+        for (size_t i = 0; i < r.qualities.size(); ++i) {
+            const auto& q = r.qualities[i];
+            if (i > 0) out += ",";
+            out += "{\"label\":" + jsonEscape(q.label) +
+                   ",\"height\":" + std::to_string(q.height) +
+                   ",\"fps\":" + std::to_string(q.fps) +
+                   ",\"muxed\":" + (q.muxed ? "true" : "false") +
+                   ",\"playUrl\":" + jsonEscape(q.playUrl) +
+                   ",\"directUrl\":" + jsonEscape(q.directUrl) +
+                   ",\"audioPlayUrl\":" + jsonEscape(q.audioPlayUrl) +
+                   ",\"audioDirectUrl\":" + jsonEscape(q.audioDirectUrl) + "}";
+        }
+        out += "]}";
         return out;
     }
 
@@ -673,6 +658,15 @@ public:
             int bestVideoScore = -1;
             std::string bestAudioUrl;
             int bestAudioScore = -1;
+            struct YtCand {
+                int height = 0;
+                int fps = 30;
+                int codecScore = 0;
+                int bitrate = 0;
+                bool muxed = false;
+                std::string url;
+            };
+            std::vector<YtCand> rawCands;
 
             auto scanFormatArray = [&](const std::string& key, bool isMuxed) {
                 size_t aPos = 0;
@@ -689,6 +683,7 @@ public:
                     if (u.empty()) continue;
                     std::string mime = toLowerAscii(extractJsonString(obj, "mimeType"));
                     int h = extractJsonInt(obj, "height", 0);
+                    int fps = extractJsonInt(obj, "fps", 30);
                     int br = extractJsonInt(obj, "bitrate", 0);
                     if (isMuxed && (mime.rfind("video/mp4", 0) == 0 || mime.rfind("video/webm", 0) == 0)) {
                         int score = h * 100 + (mime.rfind("video/mp4", 0) == 0 ? 50 : 0);
@@ -696,12 +691,21 @@ public:
                             bestVideoScore = score;
                             bestVideoUrl = u;
                         }
+                        if (h >= 144) {
+                            rawCands.push_back({h, fps, mime.rfind("video/mp4", 0) == 0 ? 40 : 20, br, true, u});
+                        }
                     } else if (!isMuxed && mime.rfind("audio/", 0) == 0) {
                         int score = (mime.find("audio/mp4") != std::string::npos ? 10000000 : 5000000) + br;
                         if (score > bestAudioScore) {
                             bestAudioScore = score;
                             bestAudioUrl = u;
                         }
+                    } else if (!isMuxed && h >= 144 && (mime.rfind("video/mp4", 0) == 0 || mime.rfind("video/webm", 0) == 0)) {
+                        int cScore = 10;
+                        if (mime.find("avc1") != std::string::npos) cScore = 50;
+                        else if (mime.find("vp9") != std::string::npos || mime.find("vp09") != std::string::npos) cScore = 30;
+                        else if (mime.find("av01") != std::string::npos) cScore = 5;
+                        rawCands.push_back({h, fps, cScore, br, false, u});
                     }
                 }
             };
@@ -716,6 +720,44 @@ public:
                 res.audioDirectUrl = bestAudioUrl;
                 res.audioPlayUrl = makeProxyUrl(proxyBase, bestAudioUrl, "https://www.youtube.com/", uaProf);
             }
+
+            // Build deduplicated sorted quality ladder (2160p .. 240p)
+            res.qualities.clear();
+            std::vector<YtCand> bestPerBucket;
+            for (const auto& c : rawCands) {
+                if (!c.muxed && bestAudioUrl.empty()) continue;
+                int fpsBucket = (c.fps >= 48) ? 60 : 30;
+                auto it = std::find_if(bestPerBucket.begin(), bestPerBucket.end(), [&](const YtCand& x) {
+                    return x.height == c.height && ((x.fps >= 48) ? 60 : 30) == fpsBucket;
+                });
+                auto rankOf = [](const YtCand& x) {
+                    return (x.muxed ? 1000000 : 0) + x.codecScore * 1000 + (std::min)(999, x.bitrate / 10000);
+                };
+                if (it == bestPerBucket.end()) {
+                    bestPerBucket.push_back(c);
+                } else if (rankOf(c) > rankOf(*it)) {
+                    *it = c;
+                }
+            }
+            std::sort(bestPerBucket.begin(), bestPerBucket.end(), [](const YtCand& a, const YtCand& b) {
+                if (a.height != b.height) return a.height > b.height;
+                return a.fps > b.fps;
+            });
+            for (const auto& c : bestPerBucket) {
+                MediaQuality mq;
+                mq.height = c.height;
+                mq.fps = c.fps;
+                mq.muxed = c.muxed;
+                mq.label = std::to_string(c.height) + "p" + (c.fps >= 48 ? std::to_string(c.fps) : "");
+                mq.directUrl = c.url;
+                mq.playUrl = makeProxyUrl(proxyBase, c.url, "https://www.youtube.com/", uaProf);
+                if (!c.muxed && !bestAudioUrl.empty()) {
+                    mq.audioDirectUrl = bestAudioUrl;
+                    mq.audioPlayUrl = res.audioPlayUrl;
+                }
+                res.qualities.push_back(std::move(mq));
+            }
+
             if (!bestVideoUrl.empty()) {
                 res.kind = "video";
                 res.provider = "YouTube";
@@ -739,6 +781,13 @@ public:
                     res.audioDirectUrl = hlsUrl;
                     res.audioPlayUrl = res.playUrl;
                 }
+                return true;
+            }
+            if (!res.qualities.empty()) {
+                res.kind = "video";
+                res.provider = "YouTube";
+                res.directUrl = res.qualities.front().directUrl;
+                res.playUrl = res.qualities.front().playUrl;
                 return true;
             }
             return false;
@@ -824,9 +873,17 @@ public:
         }
         if (body.empty()) return false;
         std::string un = unescapeHtmlAndJs(body);
-        const char* keys[] = {"\"url1080\"", "\"url720\"", "\"url480\"", "\"url360\"", "\"url240\""};
-        for (const char* k : keys) {
-            size_t kp = un.find(k);
+        struct VkKey { const char* key; int height; const char* label; };
+        const VkKey keys[] = {
+            {"\"url1080\"", 1080, "1080p"},
+            {"\"url720\"", 720, "720p"},
+            {"\"url480\"", 480, "480p"},
+            {"\"url360\"", 360, "360p"},
+            {"\"url240\"", 240, "240p"}
+        };
+        res.qualities.clear();
+        for (const auto& vk : keys) {
+            size_t kp = un.find(vk.key);
             if (kp != std::string::npos) {
                 size_t col = un.find(':', kp);
                 size_t q1 = col != std::string::npos ? un.find('"', col + 1) : std::string::npos;
@@ -834,14 +891,24 @@ public:
                 if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
                     std::string u = un.substr(q1 + 1, q2 - q1 - 1);
                     if (u.rfind("http", 0) == 0) {
-                        res.kind = "video";
-                        res.provider = "VK Video";
-                        res.directUrl = u;
-                        res.playUrl = makeProxyUrl(proxyBase, u, "https://vk.com/", "web");
-                        return true;
+                        MediaQuality mq;
+                        mq.label = vk.label;
+                        mq.height = vk.height;
+                        mq.fps = 30;
+                        mq.muxed = true;
+                        mq.directUrl = u;
+                        mq.playUrl = makeProxyUrl(proxyBase, u, "https://vk.com/", "web");
+                        res.qualities.push_back(std::move(mq));
                     }
                 }
             }
+        }
+        if (!res.qualities.empty()) {
+            res.kind = "video";
+            res.provider = "VK Video";
+            res.directUrl = res.qualities.front().directUrl;
+            res.playUrl = res.qualities.front().playUrl;
+            return true;
         }
         std::smatch hm;
         if (std::regex_search(un, hm, std::regex(R"(["']hls["']\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["'])", std::regex::icase))) {
@@ -1054,6 +1121,43 @@ public:
         std::string fU, ct, body;
         if (!fetchBoundedHttp("https://player.vimeo.com/video/" + urlEncode(vimeoId) + "/config", "https://vimeo.com/", "", fU, ct, body, 1048576) || body.empty()) {
             return false;
+        }
+        res.qualities.clear();
+        size_t progPos = 0;
+        if (findJsonKeyPos(body, "progressive", progPos) && progPos < body.size() && body[progPos] == '[') {
+            size_t p = progPos + 1;
+            while (p < body.size()) {
+                while (p < body.size() && (body[p] == ' ' || body[p] == ',' || body[p] == '\n' || body[p] == '\r' || body[p] == '\t')) ++p;
+                if (p >= body.size() || body[p] == ']') break;
+                if (body[p] != '{') { ++p; continue; }
+                std::string obj = extractJsonObjectSlice(body, p);
+                if (obj.empty()) break;
+                p += obj.size();
+                std::string u = extractJsonString(obj, "url");
+                int h = extractJsonInt(obj, "height", 0);
+                int fps = extractJsonInt(obj, "fps", 30);
+                std::string qLbl = extractJsonString(obj, "quality");
+                if (!u.empty() && u.rfind("http", 0) == 0) {
+                    MediaQuality mq;
+                    mq.height = h;
+                    mq.fps = fps;
+                    mq.muxed = true;
+                    mq.label = !qLbl.empty() ? qLbl : (h > 0 ? (std::to_string(h) + "p") : "MP4");
+                    mq.directUrl = u;
+                    mq.playUrl = makeProxyUrl(proxyBase, u, "https://vimeo.com/", "web");
+                    res.qualities.push_back(std::move(mq));
+                }
+            }
+            std::sort(res.qualities.begin(), res.qualities.end(), [](const MediaQuality& a, const MediaQuality& b) {
+                return a.height > b.height;
+            });
+        }
+        if (!res.qualities.empty()) {
+            res.kind = "video";
+            res.provider = "Vimeo";
+            res.directUrl = res.qualities.front().directUrl;
+            res.playUrl = res.qualities.front().playUrl;
+            return true;
         }
         std::smatch sm;
         if (std::regex_search(body, sm, std::regex(R"(["']url["']\s*:\s*["'](https?://[^"']+\.mp4[^"']*)["'])"))) {
@@ -1519,39 +1623,13 @@ private:
         std::string uaProf = queryParam(qs, "ua");
         std::string tLow = toLowerAscii(targetUrl);
         if ((tLow.rfind("http://", 0) != 0 && tLow.rfind("https://", 0) != 0) ||
-            (route != "/proxy" && route != "/frame")) {
+            route != "/proxy") {
             const char* badResp = "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             sendAll(cs, badResp, std::strlen(badResp));
             closesocket(cs);
             return;
         }
         if (refUrl.empty()) refUrl = urlOrigin(targetUrl) + "/";
-
-        if (route == "/frame") {
-            std::string finalU, ct, body;
-            if (!fetchBoundedHttp(targetUrl, refUrl, "", finalU, ct, body, 4194304)) {
-                const char* errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nConnection: close\r\n\r\nFailed to load page";
-                sendAll(cs, errResp, std::strlen(errResp));
-                closesocket(cs);
-                return;
-            }
-            if (toLowerAscii(ct).find("html") != std::string::npos || body.find("<html") != std::string::npos) {
-                body = injectHtmlBase(std::move(body), finalU.empty() ? targetUrl : finalU);
-                if (ct.empty()) ct = "text/html; charset=utf-8";
-            }
-            std::ostringstream hdr;
-            hdr << "HTTP/1.1 200 OK\r\n"
-                << "Content-Type: " << ct << "\r\n"
-                << "Content-Length: " << body.size() << "\r\n"
-                << "Access-Control-Allow-Origin: *\r\n"
-                << "Cross-Origin-Resource-Policy: cross-origin\r\n"
-                << "Connection: close\r\n\r\n";
-            std::string hs = hdr.str();
-            sendAll(cs, hs.data(), hs.size());
-            if (!body.empty()) sendAll(cs, body.data(), body.size());
-            closesocket(cs);
-            return;
-        }
 
         // /proxy: HLS playlist rewriting or streaming byte proxy with Range forwarding
         HttpOpenResult h;

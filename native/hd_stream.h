@@ -57,7 +57,6 @@ private:
 
     std::thread videoThread_;
     std::thread audioThread_;
-    std::thread wsDrainThread_;
     std::thread binWsAcceptThread_;
 
     std::mutex binWsMtx_;
@@ -74,12 +73,6 @@ private:
 
     std::mutex evalCbMtx_;
     std::function<void(const std::string&)> evalCallback_;
-
-    std::mutex wsMtx_;
-    void* wsSess_ = nullptr;
-    void* wsConn_ = nullptr;
-    void* wsHandle_ = nullptr;
-    std::atomic<int> wsCmdId_{1};
 };
 
 std::string fetchUrlAsImageDataUrlJson(const std::string& url);

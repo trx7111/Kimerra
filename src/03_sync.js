@@ -227,6 +227,11 @@
       this._lastTipSentAt = new Map();
       this._lastPokeSentAt = new Map();
       this._banNotifiedChats = new Set();
+      this._deleteNotifiedChats = new Set();
+      this.deletedChannels = new Set(
+        (safeJsonParse(localStorage.getItem("tc_deleted_channels_v1") || "[]") || []).filter((x) => typeof x === "string")
+      );
+      this._lastSubscribedOnlineKey = "";
       this._dismissedHdIds = new Set();
       this._rtcChunks = new Map();
       this._joinLeaveBusy = false;
@@ -249,7 +254,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.1",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.2",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -541,22 +546,28 @@
           this.liveCallOpen = !!st.callWindowOpen;
           changed = true;
         }
-        if (this.selfStreamMode === "hd" && !(this.selfHdStream && this.selfHdStream.engine === "vdo")) {
+        if (this.selfStreamMode === "hd") {
           const hdSt = await NS.Api.nativeHdStreamStatus();
           const pastGrace = Date.now() - this._hdLaunchedAt > 3500;
           if (hdSt && hdSt.ok && pastGrace && (!hdSt.active || hdSt.encoderOk === false)) {
-            if (NS.HdRtc && NS.HdRtc.isStreaming()) {
-              await NS.HdRtc.stopAll().catch(() => {});
+            this._hdFailStreak = (this._hdFailStreak || 0) + 1;
+            if (this._hdFailStreak >= 2) {
+              this._hdFailStreak = 0;
+              if (NS.HdRtc && NS.HdRtc.isStreaming()) {
+                await NS.HdRtc.stopAll().catch(() => {});
+              }
+              this._stopHdThumbTimer();
+              this.selfStreamMode = null;
+              this.selfHdStream = null;
+              this.selfStreaming = false;
+              changed = true;
+              presDirty = true;
+              NS.Sounds.streamStop();
+              const errSuffix = hdSt.lastError ? ` (${hdSt.lastError})` : "";
+              NS.UI && NS.UI.toast && NS.UI.toast("Захват экрана остановлен" + errSuffix, "error");
             }
-            this._stopHdThumbTimer();
-            this.selfStreamMode = null;
-            this.selfHdStream = null;
-            this.selfStreaming = false;
-            changed = true;
-            presDirty = true;
-            NS.Sounds.streamStop();
-            const errSuffix = hdSt.lastError ? ` (${hdSt.lastError})` : "";
-            NS.UI && NS.UI.toast && NS.UI.toast("Захват экрана остановлен" + errSuffix, "error");
+          } else {
+            this._hdFailStreak = 0;
           }
         } else if (this.selfStreamMode !== "hd" && !this.watchingHdStream && typeof st.isScreenSharing === "boolean") {
           const pastJoinGrace = Date.now() - (this.callStartedAt || 0) > 3500;
@@ -942,6 +953,23 @@
         if (isNewerMsg(norm, prev)) {
           map.set(norm.timestamp, norm);
         }
+      }
+      // Keep fetched message cache bounded so long-running console chats never slow down parseChannel()
+      if (map.size > 320) {
+        const entries = Array.from(map.entries()).sort((a, b) => (b[0] || 0) - (a[0] || 0));
+        const kept = new Map();
+        for (let i = 0; i < entries.length; i++) {
+          const [ts, m] = entries[i];
+          if (i < 220) {
+            kept.set(ts, m);
+          } else {
+            const txt = extractText(m);
+            if (txt && (txt.startsWith(STATE_PREFIX) || txt.startsWith(AVATAR_PREFIX) || txt.startsWith(GICON_PREFIX))) {
+              kept.set(ts, m);
+            }
+          }
+        }
+        this.fetchedMessagesByChat.set(chatId, kept);
       }
     }
 
@@ -1441,6 +1469,7 @@
         );
         if (alreadyIn) {
           this._joinedConsoles.add(conId);
+          NS.Api.muteChatNotifications(conId).catch(() => {});
           if (view.isAdmin) {
             if (!view.consoleInviteHash) {
               try {
@@ -1478,6 +1507,7 @@
             this._knownConsoleChatIds.add(realId);
             this._consoleByMain.set(chatId, realId);
             this._joinedConsoles.add(realId);
+            NS.Api.muteChatNotifications(realId).catch(() => {});
             this.fetchedChats.add(realId);
             const hCon = await NS.Api.fetchChatHistory(realId, 220).catch(() => null);
             if (hCon && Array.isArray(hCon.messages)) this._upsertFetchedMessages(realId, hCon.messages);
@@ -1506,6 +1536,7 @@
             this._knownConsoleChatIds.add(conId);
             this._consoleByMain.set(chatId, conId);
             this._joinedConsoles.add(conId);
+            NS.Api.muteChatNotifications(conId).catch(() => {});
             let hash = null;
             try {
               const url = await NS.Api.getInviteLink(conId, false);
@@ -1531,7 +1562,9 @@
       const filtered = NS.Api.getGroupChats().filter((c) => {
         if (!c || !c.chat_id) return false;
         if (NS.Api.isConsoleChat(c) || this._knownConsoleChatIds.has(c.chat_id)) return false;
+        if (this.deletedChannels && this.deletedChannels.has(c.chat_id)) return false;
         const v = this.channelCache.get(c.chat_id);
+        if (v && v.deleted) return false;
         if (v && v.banned && myGuid && v.banned[myGuid] && myGuid !== v.adminGuid) {
           return false;
         }
@@ -1612,13 +1645,29 @@
       }
     }
 
+    _markChannelDeleted(chatId) {
+      if (!chatId) return;
+      if (!this.deletedChannels) this.deletedChannels = new Set();
+      this.deletedChannels.add(chatId);
+      try {
+        localStorage.setItem("tc_deleted_channels_v1", JSON.stringify(Array.from(this.deletedChannels).slice(-200)));
+      } catch {}
+      if (Array.isArray(this.channelOrder)) {
+        this.channelOrder = this.channelOrder.filter((id) => id !== chatId);
+        try { localStorage.setItem("tc_channel_order", JSON.stringify(this.channelOrder)); } catch {}
+      }
+    }
+
     async leaveChannelClean(chatId) {
       if (!chatId || this._joinLeaveBusy) return;
       this._joinLeaveBusy = true;
       try {
         const view = this.channelCache.get(chatId);
         const conId = (view && view.consoleChatId) || this._consoleByMain.get(chatId) || null;
-        if (this.activeChannelId === chatId && this.activeRoomId) {
+        if (NS.Activities && typeof NS.Activities.stopChannelMedia === "function") {
+          NS.Activities.stopChannelMedia(chatId);
+        }
+        if ((this.voiceChannelId === chatId || this.activeChannelId === chatId) && this.activeRoomId) {
           await this.leaveRoom();
         }
         await this.publishPresence(chatId, true, true);
@@ -1634,6 +1683,99 @@
       } finally {
         this._joinLeaveBusy = false;
       }
+    }
+
+    async deleteChannelPermanently(chatId) {
+      if (!chatId || this._joinLeaveBusy) return;
+      const view = this.getChannelView(chatId);
+      if (!view || !view.isAdmin) {
+        throw new Error("Удалить канал может только администратор");
+      }
+      this._joinLeaveBusy = true;
+      try {
+        const myGuid = NS.Api.getMyGuid();
+        const conId = (view && view.consoleChatId) || this._consoleByMain.get(chatId) || null;
+        const otherMembers = Array.from(new Set(
+          (view.members || []).concat(this.membersByChat.get(chatId) || []).filter((g) => g && g !== myGuid)
+        ));
+
+        if (NS.Activities && typeof NS.Activities.stopChannelMedia === "function") {
+          NS.Activities.stopChannelMedia(chatId);
+        }
+        if ((this.voiceChannelId === chatId || this.activeChannelId === chatId) && this.activeRoomId) {
+          await this.leaveRoom().catch(() => {});
+        }
+
+        const seq = Date.now() + Math.floor(Math.random() * 1000);
+        const sts = Math.round(NS.Api.getServerNowMs());
+        const delCmd = { seq, type: "delete_channel", target: "*", ts: Date.now(), sts };
+
+        // 1. Mark state deleted & clear all rooms/activities so offline/online peers auto-remove it
+        await this._commitState(chatId, (s) => {
+          s.deleted = true;
+          s.deletedAt = Date.now();
+          s.rooms = [];
+          s.activities = [];
+          s.cmd = delCmd;
+          s.cmds = [...(Array.isArray(s.cmds) ? s.cmds.slice(-7) : []), delCmd];
+        }).catch(() => {});
+
+        // 2. Broadcast instant delete command to online peers
+        try {
+          const cmdText = CMD_PREFIX + JSON.stringify({ v: 1, ...delCmd });
+          await this._sendProtocolMessage(chatId, cmdText, 12000, true).catch(() => {});
+        } catch {}
+
+        await new Promise((r) => setTimeout(r, 350));
+
+        // 3. Disband & delete console chat + main channel chat (revoke public invite, kick members, leave/delete)
+        if (conId && conId !== chatId) {
+          await NS.Api.deleteOrDisbandChat(conId, otherMembers).catch(() => {});
+          this._joinedConsoles.delete(conId);
+          this._knownConsoleChatIds.delete(conId);
+          this._consoleByMain.delete(chatId);
+          this.fetchedChats.delete(conId);
+          this.fetchedMessagesByChat.delete(conId);
+          NS.Api.extraChats.delete(conId);
+        }
+        await NS.Api.deleteOrDisbandChat(chatId, otherMembers).catch(() => {});
+
+        // 4. Purge local caches & persist deleted channel tombstone
+        this._deleteNotifiedChats.add(chatId);
+        this._markChannelDeleted(chatId);
+        this._purgeLocalChannel(chatId);
+        this.refreshAll();
+      } finally {
+        this._joinLeaveBusy = false;
+      }
+    }
+
+    async _enforceChannelDeleted(chatId, view) {
+      if (!chatId || this._deleteNotifiedChats.has(chatId)) return;
+      this._deleteNotifiedChats.add(chatId);
+      this._markChannelDeleted(chatId);
+      const chName = (view && view.chat && view.chat.name) || "Канал";
+      const conId = (view && view.consoleChatId) || this._consoleByMain.get(chatId) || null;
+      if (NS.Activities && typeof NS.Activities.stopChannelMedia === "function") {
+        NS.Activities.stopChannelMedia(chatId);
+      }
+      if (this.voiceChannelId === chatId && this.activeRoomId) {
+        await this.leaveRoom().catch(() => {});
+      }
+      NS.Sounds.leave();
+      NS.UI && NS.UI.toast && NS.UI.toast(`Канал «${chName}» был удалён администратором`, "warn");
+      try { await NS.Api.leaveChannel(chatId); } catch {}
+      if (conId && conId !== chatId) {
+        try { await NS.Api.leaveChannel(conId); } catch {}
+        this._joinedConsoles.delete(conId);
+        this._knownConsoleChatIds.delete(conId);
+        this._consoleByMain.delete(chatId);
+        this.fetchedChats.delete(conId);
+        this.fetchedMessagesByChat.delete(conId);
+        NS.Api.extraChats.delete(conId);
+      }
+      this._purgeLocalChannel(chatId);
+      this.refreshAll();
     }
 
     refreshAll() {
@@ -2082,7 +2224,11 @@
       if (myGuid) memberSet.add(myGuid);
 
       const members = Array.from(memberSet);
-      NS.Api.subscribeOnline(members);
+      const subKey = members.slice().sort().join(",");
+      if (subKey && subKey !== this._lastSubscribedOnlineKey) {
+        this._lastSubscribedOnlineKey = subKey;
+        NS.Api.subscribeOnline(members);
+      }
 
       const cmdList = Array.isArray(rawState.cmds) ? rawState.cmds.slice(-8) : [];
       if (rawState.cmd && !cmdList.some((c) => c && c.seq === rawState.cmd.seq)) {
@@ -2092,6 +2238,7 @@
       const view = {
         chatId,
         chat,
+        deleted: !!rawState.deleted,
         consoleChatId: resolvedConsoleId,
         consoleInviteHash: rawState.consoleInviteHash || null,
         activities: rawActivities,
@@ -2127,6 +2274,11 @@
       };
 
       this.channelCache.set(chatId, view);
+
+      if (view.deleted) {
+        this._enforceChannelDeleted(chatId, view);
+        return view;
+      }
 
       if (myGuid && view.banned[myGuid] && myGuid !== view.adminGuid) {
         this._enforceBan(chatId, view);
@@ -2175,16 +2327,27 @@
         const occList = presenceByRoom.get(this.activeRoomId) || [];
         if (this.watchingHdStream) {
           const sOcc = occList.find((o) => o.guid === this.watchingHdStream.streamerGuid);
-          if (!sOcc || !sOcc.hdStream || sOcc.hdStream.id !== this.watchingHdStream.id) {
-            this.stopWatchingHdStream(false);
+          if (sOcc && sOcc.hdStream && sOcc.hdStream.id === this.watchingHdStream.id) {
+            this._watchMissingStreak = 0;
+          } else {
+            const vp = NS.HdRtc && NS.HdRtc.viewingPeer;
+            const liveIce = !!(vp && (vp.iceConnectionState === "connected" || vp.iceConnectionState === "completed"));
+            const maxMiss = liveIce ? 4 : 2;
+            this._watchMissingStreak = (this._watchMissingStreak || 0) + 1;
+            if (this._watchMissingStreak >= maxMiss) {
+              this._watchMissingStreak = 0;
+              this.stopWatchingHdStream(false);
+            }
           }
         } else if (this.selfStreamMode !== "hd") {
+          this._watchMissingStreak = 0;
           const peerHd = occList.find((o) => o.guid !== myGuid && o.hdStream && o.hdStream.id);
           if (peerHd && !this._dismissedHdIds.has(peerHd.hdStream.id)) {
             this.watchHdStream(peerHd.guid, peerHd.hdStream).catch(() => {});
           }
         }
       } else if (this.watchingHdStream) {
+        this._watchMissingStreak = 0;
         this.stopWatchingHdStream(false);
       }
 
@@ -3024,7 +3187,7 @@
 
     async _handleAdminCommand(chatId, cmd, msgServerMs = 0) {
       const myGuid = NS.Api.getMyGuid();
-      if (!cmd || cmd.target !== myGuid) return;
+      if (!cmd || (cmd.target !== myGuid && !(cmd.type === "delete_channel" && cmd.target === "*"))) return;
       if (!cmd.seq || this.executedSeqs.has(cmd.seq)) return;
 
       const serverNow = NS.Api.getServerNowMs();
@@ -3039,6 +3202,11 @@
       const arr = Array.from(this.executedSeqs).slice(-60);
       localStorage.setItem("tc_exec_seqs", JSON.stringify(arr));
 
+      if (cmd.type === "delete_channel") {
+        const view = this.channelCache.get(chatId);
+        await this._enforceChannelDeleted(chatId, view);
+        return;
+      }
       if (cmd.type === "mute") {
         this.selfServerMuted = true;
         this.selfSpeaking = false;
@@ -3165,7 +3333,10 @@
           if (rotateOld && res && res.timestamp) {
             const pMap = this.fetchedMessagesByChat.get(protoChatId);
             if (pMap && rotateOld.timestamp) pMap.delete(rotateOld.timestamp);
-            NS.Api.deleteSilentMessage(protoChatId, rotateOld).catch(() => {});
+            const oldToDel = rotateOld;
+            setTimeout(() => {
+              NS.Api.deleteSilentMessage(protoChatId, oldToDel).catch(() => {});
+            }, 2500);
           }
           if (!rotateOld && protoChatId !== chatId && view.myMainPresMsg && view.myMainPresMsg.timestamp) {
             const mMap = this.fetchedMessagesByChat.get(chatId);
@@ -3836,6 +4007,9 @@
           }
         }
       }
+      if (NS.Activities && NS.Activities._cinRuntime) {
+        NS.Activities._applyCinemaVolumeToRt(NS.Activities._cinRuntime);
+      }
       if (vCh) {
         this.publishPresence(vCh, !this.activeRoomId, false);
       }
@@ -3957,13 +4131,10 @@
       this._dismissedHdIds.delete(hdInfo.id);
       this._hdLaunchedAt = Date.now();
       this._fastRtcUntil = Date.now() + 18000;
+      this._watchMissingStreak = 0;
       this.watchingHdStream = { streamerGuid, ...hdInfo };
       const uv = this.getUserVolume(streamerGuid);
-      if (hdInfo.engine === "vdo") {
-        await NS.HdRtc.watchVdoStream(vCh, streamerGuid, hdInfo, uv.vol / 100, uv.muted);
-      } else {
-        await NS.HdRtc.joinRemoteStream(vCh, NS.Api.getMyGuid(), streamerGuid, hdInfo, uv.vol / 100, uv.muted);
-      }
+      await NS.HdRtc.joinRemoteStream(vCh, NS.Api.getMyGuid(), streamerGuid, hdInfo, uv.vol / 100, uv.muted);
       this.emit();
       NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
     }
