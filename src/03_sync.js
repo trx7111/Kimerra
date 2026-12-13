@@ -267,7 +267,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.3",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.5",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),

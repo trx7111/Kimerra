@@ -295,6 +295,31 @@ bool CallWindowManager::hasVisibleOwnedChildDialog(HWND owner) {
     return false;
 }
 
+struct OwnerCheckCtx {
+    HWND owner;
+    bool found = false;
+};
+
+static BOOL CALLBACK enumAnyVisibleOwnedProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<OwnerCheckCtx*>(lp);
+    if (!hwnd || hwnd == ctx->owner || !IsWindowVisible(hwnd)) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) == ctx->owner) {
+        RECT rc{};
+        if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 40 && (rc.bottom - rc.top) >= 40) {
+            ctx->found = true;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool CallWindowManager::hasAnyVisibleOwnedWindow(HWND owner) {
+    if (!owner || !IsWindow(owner)) return false;
+    OwnerCheckCtx ctx{owner, false};
+    EnumWindows(enumAnyVisibleOwnedProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
 bool CallWindowManager::isRealCallWindow(HWND h, HWND mh, HWND currentCh) {
     if (!h || h == mh || !IsWindow(h)) return false;
     std::wstring cls = getWinClassW(h);
@@ -594,11 +619,18 @@ void CallWindowManager::refreshWindows() {
                 L"\u0447\u0442\u043e \u043d\u043e\u0432", // что нов
                 L"whats new"
             });
-            // Owned dialogs are preserved normally UNLESS explicitly a rating/promo popup or during leave grace
-            if ((owner == mh || (foundCall && owner == foundCall)) && !isStrayPromo) {
-                if (!(inLeaveGrace && rw > 120 && rw < 560 && rh > 80 && rh < 420 && containsAny(titleLower, {L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost", L"\u0432\u044b\u0439\u0442\u0438", L"\u0432\u0441\u0442\u0440\u0435\u0447"}))) {
-                    continue;
+            bool isOwned = (owner == mh || (foundCall && owner == foundCall));
+            if (isOwned) {
+                if (isStrayPromo) {
+                    DWORD nowClose = GetTickCount();
+                    if (h != lastClosedPromoHwnd_ || (nowClose - lastClosedPromoTick_) >= 1500) {
+                        lastClosedPromoHwnd_ = h;
+                        lastClosedPromoTick_ = nowClose;
+                        PostMessageW(h, WM_CLOSE, 0, 0);
+                    }
                 }
+                // NEVER call SW_HIDE on an owned modal QDialog, otherwise Qt leaves mh WS_DISABLED
+                continue;
             }
             bool isMiniFloatingCallPip = (!isScreenSharing_.load() && owner == nullptr && rw > 80 && rw < 340 && rh > 60 && rh < 260 &&
                 containsAny(titleLower, {L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost", L"\u0437\u0432\u043e\u043d\u043e\u043a"}));
@@ -606,6 +638,25 @@ void CallWindowManager::refreshWindows() {
                 ShowWindow(h, SW_HIDE);
                 if (isStrayPromo) PostMessageW(h, WM_CLOSE, 0, 0);
             }
+        }
+    }
+
+    // Win32 WS_DISABLED anti-lock watchdog: recover mh if disabled without any visible owned modal dialog
+    if (mh && IsWindow(mh) && IsWindowVisible(mh)) {
+        if (!IsWindowEnabled(mh)) {
+            if (!hasAnyVisibleOwnedWindow(mh)) {
+                DWORD nowDis = GetTickCount();
+                if (disabledWithoutDialogSince_ == 0) {
+                    disabledWithoutDialogSince_ = nowDis;
+                } else if (nowDis - disabledWithoutDialogSince_ >= 350) {
+                    EnableWindow(mh, TRUE);
+                    disabledWithoutDialogSince_ = 0;
+                }
+            } else {
+                disabledWithoutDialogSince_ = 0;
+            }
+        } else {
+            disabledWithoutDialogSince_ = 0;
         }
     }
 }
@@ -1583,7 +1634,9 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
             if (!acted && targetHwnd && targetHwnd != ch) {
                 std::wstring tLow = toLowerW(getWinTextW(targetHwnd));
                 if (containsAny(tLow, {L"\u043e\u0446\u0435\u043d", L"\u043a\u0430\u0447\u0435\u0441\u0442\u0432", L"rate"})) {
-                    ShowWindow(targetHwnd, SW_HIDE);
+                    if (GetWindow(targetHwnd, GW_OWNER) == nullptr) {
+                        ShowWindow(targetHwnd, SW_HIDE);
+                    }
                     PostMessageW(targetHwnd, WM_CLOSE, 0, 0);
                     acted = true;
                 }

@@ -108,7 +108,7 @@
       });
       if (!this.blockYandexNotifications) return;
 
-      const isInsideTc = (el) => !el || (el.id && el.id.startsWith("tc-")) || !!el.closest("#tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover");
+      const isInsideTc = (el) => !el || (el.id && el.id.startsWith("tc-")) || !!el.closest("#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover, #tc-select-portal, #tc-chat-tabs, #tc-update-banner, #tc-activity-host");
 
       document.querySelectorAll("[data-test-tag='panel_update_available'], [name='panel_update_available'], [data-test-tag='panel_notifications_disabled'], [name='panel_notifications_disabled']").forEach((el) => {
         if (!isInsideTc(el)) el.setAttribute("data-tc-hidden-upd", "1");
@@ -363,9 +363,90 @@
             !!v.get("yapicAvatarUrl")
         );
       }
+      if (!this.modalManager) {
+        this.modalManager = findExport(
+          ["closeAllModals", "forceCloseAllModals", "openStatelessModal"],
+          (v) =>
+            typeof v === "object" &&
+            typeof v.open === "function" &&
+            typeof v.close === "function" &&
+            typeof v.closeById === "function" &&
+            typeof v.closeAllModals === "function"
+        );
+      }
+      if (this.modalManager && !this._modalManagerHooked && this.modalManager.onChange && typeof this.modalManager.onChange.addListener === "function") {
+        this._modalManagerHooked = true;
+        try {
+          this.modalManager.onChange.addListener(() => {
+            setTimeout(() => {
+              this.dismissBlockedYandexModals();
+              if (NS.UI && typeof NS.UI.sweepPhantomOverlays === "function") {
+                NS.UI.sweepPhantomOverlays();
+              }
+            }, 40);
+          });
+        } catch {}
+        setTimeout(() => this.dismissBlockedYandexModals(), 40);
+      }
 
       this.hookQtBridge();
       return !!(this.store && this.apiClient && this.msgClient);
+    }
+
+    dismissBlockedYandexModals() {
+      if (!this.blockYandexNotifications || !this.modalManager) return false;
+      const list = Array.isArray(this.modalManager.modals) ? this.modalManager.modals.slice() : [];
+      if (!list.length) return false;
+
+      if (!this._modalDismissHistory) this._modalDismissHistory = new Map();
+      const now = Date.now();
+      const idRxA = /^(telemost_3_onboarding|new_feature|new_user|yabro_push|legal_user_migration|closed_contour_migration_onboarding|guest|merge[_-]?notice|phone[_-]?discovery|legacy[_-]?account|summarization|folders_settings_promo|service_disruption|ai_editor)/i;
+      const idRxB = /onboard|whats.?new|promo|rating|feedback|phone.?discovery|telemost.?3|merge.?notice/i;
+      const scopeRx = /onboard|promo|whats.?new|rating|feedback|discovery/i;
+
+      let acted = false;
+      for (const m of list) {
+        if (!m || !m.id) continue;
+        const mid = String(m.id);
+        const scope = (m.options && m.options.uiLoggerScope) ? String(m.options.uiLoggerScope) : "";
+        if (!idRxA.test(mid) && !idRxB.test(mid) && !scopeRx.test(scope)) continue;
+
+        const prev = this._modalDismissHistory.get(mid) || { count: 0, lastAt: 0 };
+        if (prev.count >= 6 || (now - prev.lastAt) < 500) continue;
+        this._modalDismissHistory.set(mid, { count: prev.count + 1, lastAt: now });
+
+        if (mid === "telemost_3_onboarding" || /telemost.?3|onboard/i.test(mid)) {
+          try {
+            const raw = localStorage.getItem("mssngr:onboarding_stages");
+            const obj = raw ? JSON.parse(raw) : {};
+            if (obj && typeof obj === "object" && !obj.telemost_3) {
+              obj.telemost_3 = true;
+              localStorage.setItem("mssngr:onboarding_stages", JSON.stringify(obj));
+            }
+          } catch {}
+        }
+
+        try {
+          if (m.props && typeof m.props.onDeny === "function") {
+            m.props.onDeny();
+          } else if (m.props && typeof m.props.onClose === "function") {
+            m.props.onClose();
+          }
+        } catch {}
+
+        try {
+          this.modalManager.closeById(mid);
+        } catch {}
+
+        try {
+          const stillThere = Array.isArray(this.modalManager.modals) && this.modalManager.modals.some((x) => x && x.id === mid);
+          if (stillThere && typeof this.modalManager._closeById === "function") {
+            this.modalManager._closeById(mid);
+          }
+        } catch {}
+        acted = true;
+      }
+      return acted;
     }
 
     getState() {

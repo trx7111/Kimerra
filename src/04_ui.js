@@ -531,6 +531,13 @@
           this.closeAudioPopover();
           this.closeModal();
           this.closeSettings();
+          if (!this._isResizing) {
+            document.querySelectorAll(".tc-drag-shield").forEach((el) => { try { el.remove(); } catch {} });
+          }
+          if (!hadOverlay && NS.Api && NS.Api.modalManager && NS.Api.modalManager.visible) {
+            this.hideYandexOnboardingPopups();
+            this.sweepPhantomOverlays();
+          }
           if (!hadOverlay && this.stageMode === "fullscreen") {
             this.setStageMode("embedded");
           }
@@ -1125,25 +1132,246 @@
       }, 3200);
     }
 
+    _getOutermostYandexPortalRoot(el) {
+      if (!el || el === document.body || el === document.documentElement) return null;
+      const appEl = document.getElementById("app");
+      let root = el;
+      let cur = el.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (cur.id && cur.id.startsWith("tc-")) break;
+        if (appEl && (cur === appEl || cur.contains(appEl))) break;
+        if (cur.classList && (cur.classList.contains("yamb-root") || cur.classList.contains("yamb-root__layout"))) break;
+        if (cur.querySelector && cur.querySelector(".yamb-root__layout, #tc-guild-rail")) break;
+        root = cur;
+        cur = cur.parentElement;
+      }
+      if (!root || (root.id && root.id.startsWith("tc-"))) return null;
+      if (appEl && (root === appEl || root.contains(appEl))) return null;
+      if (root.querySelector && root.querySelector(".yamb-root__layout, #tc-guild-rail")) return null;
+      return root;
+    }
+
     hideYandexOnboardingPopups() {
-      document.querySelectorAll("[data-tc-promo-hidden='1']").forEach((el) => {
-        el.removeAttribute("data-tc-promo-hidden");
-        el.removeAttribute("data-tc-hidden");
-      });
+      if (NS.Api && typeof NS.Api.dismissBlockedYandexModals === "function") {
+        NS.Api.dismissBlockedYandexModals();
+      }
       if (NS.Api && typeof NS.Api.syncYandexUpdateBannerVisibility === "function") {
         NS.Api.syncYandexUpdateBannerVisibility();
       }
-      if (!NS.Api.blockYandexNotifications) return;
-      document.querySelectorAll(".ui-popup, [role='dialog'], [class*='onboarding' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='promo' i], [class*='rating' i], [class*='feedback' i]").forEach((el) => {
-        if (!el || (el.id && el.id.startsWith("tc-")) || el.closest(".yamb-Main, #tc-app, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) return;
+      if (!NS.Api.blockYandexNotifications) {
+        document.querySelectorAll("[data-tc-promo-hidden='1']").forEach((el) => {
+          el.removeAttribute("data-tc-promo-hidden");
+          el.removeAttribute("data-tc-hidden");
+        });
+        this.sweepPhantomOverlays();
+        return;
+      }
+
+      const tcRoots = "#tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, #tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover, #tc-select-portal, #tc-chat-tabs, #tc-update-banner, #tc-activity-host";
+      const isInsideTc = (el) => !el || (el.id && el.id.startsWith("tc-")) || !!el.closest(tcRoots);
+      const promoChildSel = ".Orb-OnboardingModal, [data-testid*='onboarding' i], [data-testid*='phone-discovery' i], [data-testid*='legacy-account' i], [data-test-tag*='onboarding' i], [data-test-tag*='phone-discovery' i], [data-test-tag*='whats-new' i], [data-test-tag*='rating' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='call-rating' i], [class*='rate-call' i]";
+      const promoTextRx = /Большое обновление в\s*Телемосте|Ширину колонок можно менять|Потяните границу списка чатов|А что ещё\?|Оцените качество|Как прошёл звонок|Как прошла встреча|Установите приложение|Разрешите уведомления/i;
+
+      const isBlockedPortal = (el) => {
+        if (!el || isInsideTc(el)) return false;
+        if (el.closest(".yamb-Main")) return false;
         const txt = el.textContent || "";
         const cls = String(el.className || "");
-        if (/Ширину колонок можно менять|Потяните границу списка чатов|А что ещё\?|Оцените качество|Как прошёл звонок|Как прошла встреча|Установите приложение|Разрешите уведомления/i.test(txt) ||
-            /onboarding|whats-new|WhatsNew|promo|call-rating|rate-call/i.test(cls)) {
+        if (el.matches && el.matches(promoChildSel)) return true;
+        if (el.querySelector && el.querySelector(promoChildSel)) return true;
+        if (promoTextRx.test(txt)) return true;
+        if (/onboarding|whats-new|WhatsNew|promo|call-rating|rate-call/i.test(cls)) return true;
+        return false;
+      };
+
+      // First try to gracefully dismiss / hide full top-level modal portals (NEVER inner cards alone)
+      document.querySelectorAll(".Orb-Overlay2, .yamb-overlay, dialog[open], .ReactModalPortal").forEach((el) => {
+        if (!isBlockedPortal(el)) return;
+        let dismissed = false;
+        if (el.tagName === "DIALOG" && typeof el.close === "function") {
+          try { el.close(); dismissed = true; } catch {}
+        }
+        if (!el.dataset.tcDismissTried) {
+          const btns = el.querySelectorAll("button, [role='button']");
+          for (const b of btns) {
+            const tid = (b.getAttribute("data-testid") || "").toLowerCase();
+            const aria = (b.getAttribute("aria-label") || "").toLowerCase();
+            const bTxt = (b.textContent || "").trim();
+            const isCloseBtn =
+              tid.includes("not-now") ||
+              tid === "telemost-3-onboarding-close" ||
+              tid === "telemost-3-onboarding-confirm" ||
+              tid.endsWith("-close") ||
+              !!b.closest("[data-testid$='-close-button']") ||
+              /закрыть|close/i.test(aria) ||
+              /^(Не сейчас|Пропустить|Закрыть|Понятно|Отлично|Позже|Skip|Not now|Close|Dismiss)$/i.test(bTxt);
+            if (isCloseBtn) {
+              el.dataset.tcDismissTried = "1";
+              try { b.click(); dismissed = true; } catch {}
+              break;
+            }
+          }
+        }
+        if (NS.Api && typeof NS.Api.dismissBlockedYandexModals === "function") {
+          if (NS.Api.dismissBlockedYandexModals()) dismissed = true;
+        }
+        // Fallback: if still connected and visible, collapse the outermost body-level portal root
+        if (el.isConnected && getComputedStyle(el).display !== "none") {
+          const portalRoot = this._getOutermostYandexPortalRoot(el) || el;
+          portalRoot.setAttribute("data-tc-promo-hidden", "1");
+          portalRoot.setAttribute("data-tc-hidden", "1");
+        }
+      });
+
+      // Also hide non-modal Yandex onboarding tooltips / floating popups not inside an overlay portal
+      document.querySelectorAll(".ui-popup, .Orb-OnboardingPopover, [class*='onboarding' i], [class*='whats-new' i], [class*='WhatsNew'], [class*='call-rating' i], [class*='rate-call' i]").forEach((el) => {
+        if (isInsideTc(el) || el.closest(".yamb-Main, .Orb-Overlay2, .yamb-overlay, dialog, .ReactModalPortal")) return;
+        const txt = el.textContent || "";
+        const cls = String(el.className || "");
+        if (promoTextRx.test(txt) || /onboarding|whats-new|WhatsNew|promo|call-rating|rate-call/i.test(cls)) {
           el.setAttribute("data-tc-promo-hidden", "1");
           el.setAttribute("data-tc-hidden", "1");
         }
       });
+
+      this.sweepPhantomOverlays();
+    }
+
+    sweepPhantomOverlays() {
+      const now = Date.now();
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+
+      // Guard 1: Kimerra's own overlays (drag shield & broken/empty modal root)
+      if (!this._isResizing) {
+        document.querySelectorAll(".tc-drag-shield").forEach((el) => {
+          try { el.remove(); } catch {}
+        });
+      }
+      if (this.els && this.els.modalRoot && this.els.modalRoot.classList.contains("open")) {
+        if (!this.modalOpen) {
+          this.closeModal();
+        } else {
+          const m = this.els.modalRoot.querySelector(".tc-modal");
+          const mr = m ? m.getBoundingClientRect() : null;
+          if (!m || !mr || mr.width < 40 || mr.height < 40) {
+            this.closeModal();
+          }
+        }
+      }
+
+      const isElVisibleBox = (el, minSize = 40) => {
+        if (!el || !el.isConnected) return false;
+        const st = getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= minSize && r.height >= minSize;
+      };
+
+      const isBackdropCovering = (el) => {
+        if (!el || !el.isConnected) return false;
+        if (el.getAttribute("data-tc-promo-hidden") === "1") return false;
+        if (el.getAttribute("data-exiting") === "true") return false;
+        const st = getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden" || st.pointerEvents === "none") return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= vw * 0.6 && r.height >= vh * 0.6;
+      };
+
+      // Guard 2: Orphaned .Orb-Overlay2 without visible content
+      document.querySelectorAll(".Orb-Overlay2").forEach((el) => {
+        if (!isBackdropCovering(el)) {
+          delete el._tcOrphanSince;
+          return;
+        }
+        const hasVisibleContent = Array.from(
+          el.querySelectorAll(".Orb-Modal2-Content, [role='dialog'], button, input, textarea, img, video, canvas")
+        ).some((child) => isElVisibleBox(child, 40) || (child.tagName === "BUTTON" && isElVisibleBox(child, 12)));
+        if (hasVisibleContent) {
+          delete el._tcOrphanSince;
+          return;
+        }
+        el._tcOrphanSince = el._tcOrphanSince || now;
+        if (now - el._tcOrphanSince >= 350) {
+          if (NS.Api && NS.Api.modalManager && NS.Api.modalManager.visible) {
+            NS.Api.dismissBlockedYandexModals();
+            if (!document.querySelector(".yamb-overlay .yamb-modal button") && typeof NS.Api.modalManager.closeAllModals === "function") {
+              try { NS.Api.modalManager.closeAllModals(); } catch {}
+            }
+          }
+          const root = this._getOutermostYandexPortalRoot(el) || el;
+          root.setAttribute("data-tc-promo-hidden", "1");
+          root.setAttribute("data-tc-hidden", "1");
+        }
+      });
+
+      // Check whether any active non-orphaned .Orb-Overlay2 exists on body (e.g. a legitimate Orb modal using Portal A's yamb-overlay shadow)
+      const hasActiveNonOrphanedOrb = Array.from(document.querySelectorAll(".Orb-Overlay2")).some((orb) => {
+        if (orb.getAttribute("data-tc-promo-hidden") === "1") return false;
+        const st = getComputedStyle(orb);
+        if (st.display === "none" || st.visibility === "hidden") return false;
+        return Array.from(orb.querySelectorAll(".Orb-Modal2-Content")).some((c) => isElVisibleBox(c, 40));
+      });
+
+      // Guard 3: Orphaned .yamb-overlay (Portal A) without visible content and without an active Orb-Overlay2
+      document.querySelectorAll(".yamb-overlay").forEach((el) => {
+        if (!isBackdropCovering(el)) {
+          delete el._tcOrphanSince;
+          return;
+        }
+        const hasVisibleUi = Array.from(
+          el.querySelectorAll("button, input, textarea, a, img, video, canvas, [role='button']")
+        ).some((child) => !child.closest("[data-test-tag='overlay-shadow']") && isElVisibleBox(child, 8));
+        const hasVisibleYambModal = Array.from(el.querySelectorAll(".yamb-modal")).some(
+          (m) => isElVisibleBox(m, 40) && (m.textContent || "").trim().length > 0
+        );
+        if (hasVisibleUi || hasVisibleYambModal || hasActiveNonOrphanedOrb) {
+          delete el._tcOrphanSince;
+          return;
+        }
+        el._tcOrphanSince = el._tcOrphanSince || now;
+        if (now - el._tcOrphanSince >= 350) {
+          if (NS.Api && NS.Api.modalManager && NS.Api.modalManager.visible) {
+            NS.Api.dismissBlockedYandexModals();
+            try { NS.Api.modalManager.closeAllModals(); } catch {}
+          }
+          el.setAttribute("data-tc-promo-hidden", "1");
+          el.setAttribute("data-tc-hidden", "1");
+          const portalRoot = this._getOutermostYandexPortalRoot(el);
+          if (portalRoot && portalRoot !== el) {
+            portalRoot.setAttribute("data-tc-promo-hidden", "1");
+            portalRoot.setAttribute("data-tc-hidden", "1");
+          }
+        }
+      });
+
+      // Guard 4: Recover stale aria-hidden / inert / pointer-events locks when NO legitimate modal is visible
+      const hasLegitYambOverlay = Array.from(document.querySelectorAll(".yamb-overlay")).some((el) => {
+        if (el.getAttribute("data-tc-promo-hidden") === "1") return false;
+        const st = getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden") return false;
+        return Array.from(el.querySelectorAll(".yamb-modal, button, img, video")).some((c) => isElVisibleBox(c, 24));
+      });
+      const hasLegitDialog = Array.from(document.querySelectorAll("dialog[open]")).some(
+        (d) => d.getAttribute("data-tc-promo-hidden") !== "1" && isElVisibleBox(d, 40)
+      );
+      const hasMediaViewer = Array.from(
+        document.querySelectorAll("[class*='MediaViewer' i], [class*='media-viewer' i], [class*='ImageViewer' i], [class*='image-viewer' i], [class*='Lightbox' i]")
+      ).some((m) => isElVisibleBox(m, 80));
+
+      const hasAnyLegitModal = !!(this.modalOpen || hasActiveNonOrphanedOrb || hasLegitYambOverlay || hasLegitDialog || hasMediaViewer);
+      if (!hasAnyLegitModal) {
+        document.querySelectorAll("#app, .yamb-root, .yamb-root__layout, #tc-guild-rail, #tc-channel-sidebar, #tc-center-stage, .yamb-Main").forEach((node) => {
+          if (node.getAttribute("aria-hidden") === "true") node.removeAttribute("aria-hidden");
+          if (node.hasAttribute("inert")) node.removeAttribute("inert");
+        });
+        if (document.body && document.body.style && document.body.style.pointerEvents === "none") {
+          document.body.style.pointerEvents = "";
+        }
+        if (document.documentElement && document.documentElement.style && document.documentElement.style.pointerEvents === "none") {
+          document.documentElement.style.pointerEvents = "";
+        }
+      }
     }
 
     setupPopupObserver() {
@@ -1166,7 +1394,7 @@
           if (m.type === "attributes") {
             const t = mt;
             if (t && t.nodeType === 1 && !(t.id && t.id.startsWith("tc-")) &&
-                (t.parentElement === document.body || (t.matches && t.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]")))) {
+                (t.parentElement === document.body || (t.matches && t.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, .yamb-overlay, .Orb-Overlay2, dialog, [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]")))) {
               kick();
               return;
             }
@@ -1178,8 +1406,8 @@
             if (
               node.parentElement === document.body ||
               (node.matches &&
-              (node.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, [class*='onboarding' i], [class*='whats-new' i], [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]") ||
-                node.querySelector(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, [class*='onboarding' i], [class*='whats-new' i], [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]")))
+              (node.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, .yamb-overlay, .Orb-Overlay2, dialog, [class*='onboarding' i], [class*='whats-new' i], [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]") ||
+                node.querySelector(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, .yamb-overlay, .Orb-Overlay2, dialog, [class*='onboarding' i], [class*='whats-new' i], [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]")))
             ) {
               kick();
               return;
@@ -1202,6 +1430,9 @@
         };
         window.addEventListener("click", scheduleBurst, true);
         window.addEventListener("keydown", (e) => { if (e.key === "Escape") scheduleBurst(); }, true);
+      }
+      if (!this._phantomSweepInterval) {
+        this._phantomSweepInterval = setInterval(() => this.sweepPhantomOverlays(), 1500);
       }
       this.hideYandexOnboardingPopups();
     }
@@ -4300,7 +4531,11 @@
 
       root.onclick = (e) => { if (e.target === root) this.closeModal(); };
       root.querySelectorAll("[data-m-close]").forEach((b) => (b.onclick = () => this.closeModal()));
-      onBind && onBind(root);
+      try {
+        if (onBind) onBind(root);
+      } catch (err) {
+        console.error("[Kimerra] openModal onBind error:", err);
+      }
       if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(root);
     }
 
@@ -4494,7 +4729,8 @@
     }
 
     closeModal() {
-      if (!this.modalOpen) return;
+      const hasOpenClass = !!(this.els && this.els.modalRoot && this.els.modalRoot.classList.contains("open"));
+      if (!this.modalOpen && !hasOpenClass) return;
       this.closeCustomSelect(false);
       this.modalOpen = false;
       this.els.modalRoot.classList.remove("open");
@@ -6945,7 +7181,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.4")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.5")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -7072,7 +7308,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.4")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.5")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>

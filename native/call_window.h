@@ -69,6 +69,7 @@ private:
     void restoreCallWindow();
     bool isRealCallWindow(HWND h, HWND mh, HWND currentCh);
     bool hasVisibleOwnedChildDialog(HWND owner);
+    bool hasAnyVisibleOwnedWindow(HWND owner);
     std::string invokeUiaAction(const std::string& action);
     std::string collectUiaDump();
     void inspectLiveCallState(HWND ch);
@@ -105,6 +106,9 @@ private:
     std::atomic<bool> dockDirty_{false};
     std::atomic<DWORD> leaveDismissUntil_{0};
     DWORD lastClampTick_ = 0;
+    DWORD disabledWithoutDialogSince_ = 0;
+    HWND lastClosedPromoHwnd_ = nullptr;
+    DWORD lastClosedPromoTick_ = 0;
     HWND cachedWebChild_ = nullptr;
     DWORD lastWebChildTick_ = 0;
     HWINEVENTHOOK winEventHook_ = nullptr;
