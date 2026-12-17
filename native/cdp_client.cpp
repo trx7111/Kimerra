@@ -137,6 +137,9 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                         activeWsUrl_ = wsUrl;
                     }
                     std::string escScript = jsonEscape(script_);
+                    std::string conditionalInject =
+                        "if(!window.__TELECORD_BOOTED__){" + script_ + "}";
+                    std::string escConditionalInject = jsonEscape(conditionalInject);
                     sendWsTextSafe(hWs, R"({"id":1,"method":"Page.enable"})");
                     sendWsTextSafe(hWs, R"({"id":6,"method":"Page.setBypassCSP","params":{"enabled":true}})");
                     sendWsTextSafe(hWs, R"({"id":2,"method":"Runtime.enable"})");
@@ -145,7 +148,7 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                     if (!initialBypassReloaded_.exchange(true)) {
                         sendWsTextSafe(hWs, R"({"id":7,"method":"Page.reload","params":{"ignoreCache":false}})");
                     } else {
-                        sendWsTextSafe(hWs, std::string(R"({"id":5,"method":"Runtime.evaluate","params":{"expression":)") + escScript + R"(,"awaitPromise":false}})");
+                        sendWsTextSafe(hWs, std::string(R"({"id":5,"method":"Runtime.evaluate","params":{"expression":)") + escConditionalInject + R"(,"awaitPromise":false}})");
                     }
 
                     while (running_.load()) {
@@ -185,6 +188,15 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                                     sendWsTextSafe(hWs, cdpCmd);
                                 };
                                 bool isAsyncNetRoute =
+                                    path == "/api/status" ||
+                                    path == "/api/call/action" ||
+                                    path == "/api/deafen" ||
+                                    path == "/api/audio/devices" ||
+                                    path == "/api/audio/set-default-device" ||
+                                    path == "/api/hdstream/sources" ||
+                                    path == "/api/hdstream/monitors" ||
+                                    path == "/api/windows/list" ||
+                                    path == "/api/telemost/set-notif-prefs" ||
                                     path == "/api/media/resolve" ||
                                     path == "/api/media/resolve-playlist" ||
                                     path == "/api/media/chunk" ||
@@ -204,10 +216,11 @@ void CdpInjector::serveTarget(const std::string& wsUrl) {
                                 }
                             }
                         } else if (msg.find("Page.frameNavigated") != std::string::npos &&
+                                   msg.find("\"parentId\"") == std::string::npos &&
                                    msg.find("ychat://") != std::string::npos) {
                             std::string cdpCmd = "{\"id\":" + std::to_string(nextCmdId_.fetch_add(1)) +
                                                  ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":" +
-                                                 escScript + ",\"awaitPromise\":false}}";
+                                                 escConditionalInject + ",\"awaitPromise\":false}}";
                             sendWsTextSafe(hWs, cdpCmd);
                         }
                     }
@@ -257,7 +270,7 @@ void CdpInjector::monitorLoop() {
                 if (!wsUrl.empty() && url.find("ychat://") != std::string::npos) {
                     if (!servedTargets_.count(wsUrl)) {
                         servedTargets_.insert(wsUrl);
-                        Sleep(350);
+                        Sleep(50);
                         // serveTarget blocks on WebSocket loop until page closes or Telemost exits
                         serveTarget(wsUrl);
                         servedTargets_.erase(wsUrl);
@@ -265,8 +278,8 @@ void CdpInjector::monitorLoop() {
                 }
             }
         }
-        for (int i = 0; i < 6 && running_.load(); ++i) {
-            Sleep(120);
+        for (int i = 0; i < 2 && running_.load(); ++i) {
+            Sleep(100);
         }
     }
 }

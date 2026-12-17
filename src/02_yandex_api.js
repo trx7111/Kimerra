@@ -3,7 +3,7 @@
 
   const NS = (window.Kimerra = window.TeleCord = window.YanTrixcord = window.Kimerra || window.TeleCord || {});
 
-  const TELEMOST_APP_VERSION = "3.6.4.10616";
+  const TELEMOST_APP_VERSION = "3.9.3.10846";
   let wreq = null;
 
   function getWreq() {
@@ -71,8 +71,13 @@
       this.setStatusController = null;
       this.avatarResolver = null;
       this.appConfig = null;
+      this.modalManager = null;
+      this.notifBehEnum = null;
+      this._mutedChatsSet = new Set();
+      this._notifSyncKey = null;
       this.bridgeListeners = new Set();
       this._bridgeHooked = false;
+      this._desktopAppHooked = false;
       this._onlineHooked = false;
       this._onPresenceChange = null;
       this._serverTimeOffsetMs = 0;
@@ -99,6 +104,22 @@
         document.body.classList.toggle("tc-block-ym-notif", this.blockYandexNotifications);
       }
       this.syncYandexUpdateBannerVisibility();
+      this.syncNativeTelemostNotifPrefs(this.blockYandexNotifications);
+    }
+
+    syncNativeTelemostNotifPrefs(blocked) {
+      const wantBlock = !!blocked;
+      this.nativeTelemostSetNotifPrefs(wantBlock).catch(() => {});
+      if (this.apiClient && typeof this.apiClient.setSettings === "function") {
+        const key = String(wantBlock);
+        if (this._notifSyncKey !== key) {
+          this._notifSyncKey = key;
+          this.apiClient.setSettings({
+            notificationsEnabled: !wantBlock,
+            showNotificationText: !wantBlock
+          }).catch(() => {});
+        }
+      }
     }
 
     syncYandexUpdateBannerVisibility() {
@@ -207,40 +228,94 @@
         }, 2500);
       }
 
-      if (this._notifInstalled || typeof window.Notification !== "function") return;
-      this._notifInstalled = true;
-      const OrigNotif = window.Notification;
-      const self = this;
-      function WrappedNotification(title, options) {
-        if (self.blockYandexNotifications) {
-          return {
-            title: String(title || ""),
-            close() {},
-            addEventListener() {},
-            removeEventListener() {},
-            dispatchEvent() { return false; }
-          };
+      if (!this._notifInstalled && typeof window.Notification === "function") {
+        this._notifInstalled = true;
+        const OrigNotif = window.Notification;
+        const self = this;
+        function WrappedNotification(title, options) {
+          if (self.blockYandexNotifications) {
+            return {
+              title: String(title || ""),
+              onclick: null,
+              onshow: null,
+              onerror: null,
+              onclose: null,
+              close() {},
+              addEventListener() {},
+              removeEventListener() {},
+              dispatchEvent() { return false; }
+            };
+          }
+          return new OrigNotif(title, options);
         }
-        return new OrigNotif(title, options);
+        try {
+          Object.defineProperty(WrappedNotification, "permission", {
+            get() { return self.blockYandexNotifications ? "denied" : OrigNotif.permission; },
+            configurable: true
+          });
+        } catch {
+          WrappedNotification.permission = OrigNotif.permission;
+        }
+        WrappedNotification.requestPermission = (...args) => {
+          if (self.blockYandexNotifications) return Promise.resolve("denied");
+          return OrigNotif.requestPermission
+            ? OrigNotif.requestPermission.apply(OrigNotif, args)
+            : Promise.resolve("denied");
+        };
+        try {
+          WrappedNotification.prototype = OrigNotif.prototype;
+          window.Notification = WrappedNotification;
+        } catch {}
       }
-      try {
-        Object.defineProperty(WrappedNotification, "permission", {
-          get() { return self.blockYandexNotifications ? "granted" : OrigNotif.permission; },
-          configurable: true
-        });
-      } catch {
-        WrappedNotification.permission = OrigNotif.permission;
+
+      if (!this._swNotifPatched) {
+        this._swNotifPatched = true;
+        const self = this;
+        try {
+          if (typeof ServiceWorkerRegistration !== "undefined" &&
+              ServiceWorkerRegistration.prototype &&
+              typeof ServiceWorkerRegistration.prototype.showNotification === "function") {
+            const origShow = ServiceWorkerRegistration.prototype.showNotification;
+            ServiceWorkerRegistration.prototype.showNotification = function (...args) {
+              if (self.blockYandexNotifications) return Promise.resolve();
+              return origShow.apply(this, args);
+            };
+          }
+        } catch {}
+        try {
+          if (typeof PushManager !== "undefined" &&
+              PushManager.prototype &&
+              typeof PushManager.prototype.subscribe === "function") {
+            const origSub = PushManager.prototype.subscribe;
+            PushManager.prototype.subscribe = function (...args) {
+              if (self.blockYandexNotifications) {
+                return Promise.reject(new DOMException("Notifications blocked by Kimerra", "NotAllowedError"));
+              }
+              return origSub.apply(this, args);
+            };
+          }
+        } catch {}
       }
-      WrappedNotification.requestPermission = (...args) => {
-        if (self.blockYandexNotifications) return Promise.resolve("granted");
-        return OrigNotif.requestPermission
-          ? OrigNotif.requestPermission.apply(OrigNotif, args)
-          : Promise.resolve("denied");
-      };
-      try {
-        WrappedNotification.prototype = OrigNotif.prototype;
-        window.Notification = WrappedNotification;
-      } catch {}
+
+      if (!this._earlyBridgePoll) {
+        const tryEarlyHook = () => {
+          this.hookQtBridge();
+          if (this._bridgeHooked && this._earlyBridgePoll) {
+            clearInterval(this._earlyBridgePoll);
+            this._earlyBridgePoll = null;
+          }
+        };
+        tryEarlyHook();
+        if (!this._bridgeHooked) {
+          this._earlyBridgePoll = setInterval(tryEarlyHook, 50);
+          setTimeout(() => {
+            if (this._earlyBridgePoll) {
+              clearInterval(this._earlyBridgePoll);
+              this._earlyBridgePoll = null;
+            }
+          }, 15000);
+        }
+      }
     }
 
     discover() {
@@ -374,6 +449,12 @@
             typeof v.closeAllModals === "function"
         );
       }
+      if (!this.notifBehEnum) {
+        this.notifBehEnum = findExport(
+          ["IGNORE_MUTES", "SILENT", "MUTED"],
+          (v) => v && typeof v === "object" && "MUTED" in v && "SILENT" in v && "IGNORE_MUTES" in v
+        );
+      }
       if (this.modalManager && !this._modalManagerHooked && this.modalManager.onChange && typeof this.modalManager.onChange.addListener === "function") {
         this._modalManagerHooked = true;
         try {
@@ -390,6 +471,9 @@
       }
 
       this.hookQtBridge();
+      if (this.apiClient && this.blockYandexNotifications && this._notifSyncKey !== "true") {
+        this.syncNativeTelemostNotifPrefs(true);
+      }
       return !!(this.store && this.apiClient && this.msgClient);
     }
 
@@ -400,9 +484,9 @@
 
       if (!this._modalDismissHistory) this._modalDismissHistory = new Map();
       const now = Date.now();
-      const idRxA = /^(telemost_3_onboarding|new_feature|new_user|yabro_push|legal_user_migration|closed_contour_migration_onboarding|guest|merge[_-]?notice|phone[_-]?discovery|legacy[_-]?account|summarization|folders_settings_promo|service_disruption|ai_editor)/i;
-      const idRxB = /onboard|whats.?new|promo|rating|feedback|phone.?discovery|telemost.?3|merge.?notice/i;
-      const scopeRx = /onboard|promo|whats.?new|rating|feedback|discovery/i;
+      const idRxA = /^(telemost_3_onboarding|new_feature|new_user|yabro_push|legal_user_migration|closed_contour_migration_onboarding|guest|merge[_-]?notice|phone[_-]?discovery|legacy[_-]?account|summarization|folders_settings_promo|service_disruption|ai_editor|pythia|survey|feedback|rate_call)/i;
+      const idRxB = /onboard|whats.?new|promo|rating|feedback|survey|pythia|phone.?discovery|telemost.?3|merge.?notice|update.?available/i;
+      const scopeRx = /onboard|promo|whats.?new|rating|feedback|survey|pythia|discovery/i;
 
       let acted = false;
       for (const m of list) {
@@ -768,7 +852,33 @@
         type: "plain",
         data: { text: { message_text: text } }
       };
-      const res = await this.msgClient.sendMessage(msg, {}, 1);
+      if (this.notifBehEnum && !this._notifBehUnsupported) {
+        const silentVal = this.notifBehEnum.SILENT !== undefined ? this.notifBehEnum.SILENT : this.notifBehEnum.MUTED;
+        if (silentVal !== undefined) msg.notificationBehaviour = silentVal;
+      }
+      let res;
+      try {
+        res = await this.msgClient.sendMessage(msg, {}, 1);
+      } catch (err) {
+        if (msg.notificationBehaviour !== undefined) {
+          if (this.notifBehEnum && msg.notificationBehaviour === this.notifBehEnum.SILENT && this.notifBehEnum.MUTED !== undefined && this.notifBehEnum.MUTED !== this.notifBehEnum.SILENT) {
+            try {
+              msg.notificationBehaviour = this.notifBehEnum.MUTED;
+              res = await this.msgClient.sendMessage(msg, {}, 1);
+            } catch {
+              this._notifBehUnsupported = true;
+              delete msg.notificationBehaviour;
+              res = await this.msgClient.sendMessage(msg, {}, 1);
+            }
+          } else {
+            this._notifBehUnsupported = true;
+            delete msg.notificationBehaviour;
+            res = await this.msgClient.sendMessage(msg, {}, 1);
+          }
+        } else {
+          throw err;
+        }
+      }
       const info = res && (res.messageInfo || res.MessageInfo || res);
       return {
         chatId,
@@ -1036,13 +1146,27 @@
     async openNativeChatSettings(chatId) {
       if (!chatId) return;
       this.selectChat(chatId);
-      if (NS.UI && typeof NS.UI.setClassicMode === "function") {
-        NS.UI.setClassicMode(true);
+      const tryClickHeader = () => {
+        const btn = document.querySelector(".yamb-Main .yamb-chat-bar_top [role='button'], .yamb-Main .yamb-chat-bar_top header, .yamb-Main .yamb-Header, .yamb-Main header [role='button'], .yamb-Main [data-testid*='header']");
+        if (btn && typeof btn.click === "function") {
+          btn.click();
+          return true;
+        }
+        return false;
+      };
+      setTimeout(() => {
+        const clicked = tryClickHeader();
         setTimeout(() => {
-          const btn = document.querySelector(".yamb-Main .yamb-Header, .yamb-Main header [role='button'], .yamb-Main [data-testid*='header']");
-          if (btn && typeof btn.click === "function") btn.click();
-        }, 260);
-      }
+          const modalOpened = !!(
+            (this.modalManager && this.modalManager.visible) ||
+            document.querySelector(".yamb-overlay .yamb-modal button, .Orb-Overlay2 .Orb-Modal2-Content")
+          );
+          if ((!clicked || !modalOpened) && NS.UI && typeof NS.UI.setClassicMode === "function") {
+            NS.UI.setClassicMode(true);
+            setTimeout(() => tryClickHeader(), 260);
+          }
+        }, 480);
+      }, 140);
     }
 
     _formatJoinUrl(inviteHash) {
@@ -1415,17 +1539,53 @@
       return this.apiClient.leaveChat(chatId, (chat && chat.version) || 1);
     }
 
-    async muteChatNotifications(chatId) {
-      if (!this.apiClient || !chatId) return;
-      try {
-        if (typeof this.apiClient.updateChatSettings === "function") {
-          await this.apiClient.updateChatSettings(chatId, { mute: true }).catch(() => {});
-        } else if (typeof this.apiClient.changeChatNotifications === "function") {
-          await this.apiClient.changeChatNotifications({ chat_id: chatId, mute: true }).catch(() => {});
-        } else if (typeof this.apiClient.muteChat === "function") {
-          await this.apiClient.muteChat(chatId, true).catch(() => {});
+    async muteChatNotificationsBatch(chatIds) {
+      if (!this.apiClient || typeof this.apiClient.setBucket !== "function") return;
+      const list = Array.isArray(chatIds) ? chatIds : [chatIds];
+      const st = this.getState();
+      const bucket = st && st.buckets && st.buckets.chat_mutings;
+      const existingData = (bucket && bucket.data) || {};
+      const toMute = [];
+      for (const cid of list) {
+        if (!cid || this._mutedChatsSet.has(cid)) continue;
+        const cur = existingData[cid];
+        if (cur && cur.mute && cur.mute_mentions) {
+          this._mutedChatsSet.add(cid);
+          continue;
         }
-      } catch {}
+        toMute.push(cid);
+      }
+      if (!toMute.length) return;
+      const patch = {};
+      for (const cid of toMute) {
+        patch[cid] = { mute: true, mute_mentions: true };
+        this._mutedChatsSet.add(cid);
+      }
+      const ver = (bucket && typeof bucket.version === "number") ? bucket.version : 0;
+      try {
+        const res = await this.apiClient.setBucket("chat_mutings", patch, ver);
+        if (res && res.buckets && this.store && typeof this.store.dispatch === "function") {
+          try {
+            // Best-effort local bucket sync; ignore if action shape differs
+            if (typeof this.apiClient.getBuckets === "function") this.apiClient.getBuckets().catch(() => {});
+          } catch {}
+        }
+      } catch {
+        // Retry once with refreshed version if state bucket updated concurrently
+        try {
+          const st2 = this.getState();
+          const b2 = st2 && st2.buckets && st2.buckets.chat_mutings;
+          const v2 = (b2 && typeof b2.version === "number") ? b2.version : (ver + 1);
+          await this.apiClient.setBucket("chat_mutings", patch, v2);
+        } catch {
+          for (const cid of toMute) this._mutedChatsSet.delete(cid);
+        }
+      }
+    }
+
+    async muteChatNotifications(chatId) {
+      if (!chatId) return;
+      return this.muteChatNotificationsBatch([chatId]);
     }
 
     async deleteOrDisbandChat(chatId, memberGuids = []) {
@@ -1518,10 +1678,29 @@
     }
 
     hookQtBridge() {
+      const self = this;
+      if (!this._desktopAppHooked && typeof window.desktopAppInterface === "function" && !window.desktopAppInterface.__tcWrapped) {
+        this._desktopAppHooked = true;
+        const origDesk = window.desktopAppInterface;
+        const wrappedDesk = function (cmd, arg) {
+          try {
+            if (self.blockYandexNotifications && String(cmd || "") === "BridgeMessage" && arg) {
+              const obj = typeof arg === "string" ? JSON.parse(arg) : arg;
+              const meth = obj && obj.data && obj.data.method ? String(obj.data.method) : "";
+              if (/^(show|display|send|create|flash|open)?.*(toast|balloon|popup|notification|tray|unread)/i.test(meth) &&
+                  !/(joinMeeting|focusMeeting|handleNotificationBannerAction|dismiss|hide|close|permission|settings)/i.test(meth)) {
+                return;
+              }
+            }
+          } catch {}
+          return origDesk.apply(this, arguments);
+        };
+        wrappedDesk.__tcWrapped = true;
+        try { window.desktopAppInterface = wrappedDesk; } catch {}
+      }
       if (this._bridgeHooked) return;
       if (!window.bridge || !window.bridge.onMessageIncoming) return;
       this._bridgeHooked = true;
-      const self = this;
       if (typeof window.bridge.sendMessage === "function" && !window.bridge.__tcOrigSendMessage) {
         const origSend = window.bridge.sendMessage.bind(window.bridge);
         window.bridge.__tcOrigSendMessage = origSend;
@@ -1529,8 +1708,9 @@
           try {
             const meth = msg && msg.data && msg.data.method ? String(msg.data.method) : "";
             if (self.blockYandexNotifications && meth &&
-                (/^(show|display|send|create|flash|open)?.*(toast|balloon|popup)/i.test(meth) ||
-                 /^(show|display|send|create|open)(notification|systemnotification|desktopnotification|alert)$/i.test(meth)) &&
+                (/^(show|display|send|create|flash|open)?.*(toast|balloon|popup|tray)/i.test(meth) ||
+                 /^(show|display|send|create|open)(notification|systemnotification|desktopnotification|alert)$/i.test(meth) ||
+                 /^(notify|flashWindow|setUnreadCounter|setMeetingChatUnreadCount)$/i.test(meth)) &&
                 !/(joinMeeting|focusMeeting|handleNotificationBannerAction|dismiss|hide|close|permission|settings)/i.test(meth)) {
               return;
             }
@@ -1693,12 +1873,15 @@
     nativeSetHotkeysPayload(payload) { return this.nativeCall("/api/hotkeys", "POST", payload); }
     nativeOverlayConfig(cfg) { return this.nativeCall("/api/overlay/config", "POST", cfg); }
     nativeOverlayState(state) { return this.nativeCall("/api/overlay/state", "POST", state); }
+    nativeOverlayInteractive(payload) { return this.nativeCall("/api/overlay/interactive", "POST", payload || {}); }
     nativeOverlayStatus() { return this.nativeCall("/api/overlay/status", "GET"); }
     nativeSetPerfBoost(enabled) { return this.nativeCall("/api/perf", "POST", { enabled: !!enabled }); }
     nativeListWindows() { return this.nativeCall("/api/windows/list", "GET"); }
     nativeStreamPreview(cfg) { return this.nativeCall("/api/preview/set", "POST", cfg); }
     nativeHdSources() { return this.nativeCall("/api/hdstream/sources", "GET", null, 8000); }
+    nativeHdMonitors() { return this.nativeCall("/api/hdstream/monitors", "GET", null, 4000); }
     nativeHdStreamStart(payload) { return this.nativeCall("/api/hdstream/start", "POST", payload, 6000); }
+    nativeHdSwitchSource(sourceId) { return this.nativeCall("/api/hdstream/switch-source", "POST", { sourceId: String(sourceId || "") }, 4000); }
     nativeHdStreamStop() { return this.nativeCall("/api/hdstream/stop", "POST", {}, 4000); }
     nativeHdKeyframe() { return this.nativeCall("/api/hdstream/keyframe", "POST", {}); }
     nativeHdStreamDock(cfg) { return this.nativeCall("/api/hdstream/dock", "POST", cfg); }
@@ -1727,6 +1910,19 @@
       } catch {}
       return "";
     }
+    async nativeClipboardSet(text) {
+      const res = await this.nativeCall("/api/clipboard/set", "POST", { text: String(text || "") }, 2000);
+      if (res && res.ok) return true;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(String(text || ""));
+          return true;
+        }
+      } catch {}
+      return false;
+    }
+    nativeTelemostSetNotifPrefs(blocked) { return this.nativeCall("/api/telemost/set-notif-prefs", "POST", { blocked: !!blocked }); }
+    nativeUiClassicMode(classic) { return this.nativeCall("/api/ui/classic-mode", "POST", { classic: !!classic }); }
     nativeUpdaterCheck() { return this.nativeCall("/api/updater/check", "GET", null, 12000); }
     nativeStatsUsers(payload) { return this.nativeCall("/api/stats/users", "POST", payload || {}, 10000); }
     nativeUpdaterInstall(downloadUrl) { return this.nativeCall("/api/updater/install", "POST", { downloadUrl }, 6000); }

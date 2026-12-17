@@ -100,17 +100,52 @@ void terminateExistingTelemost() {
     if (snap == INVALID_HANDLE_VALUE) return;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
-    std::vector<DWORD> pids;
+    std::vector<DWORD> tmPids;
+    std::vector<std::pair<DWORD, DWORD>> qtChildren;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, L"YandexTelemost.exe") == 0 ||
-                _wcsicmp(pe.szExeFile, L"QtWebEngineProcess.exe") == 0) {
-                pids.push_back(pe.th32ProcessID);
+            if (_wcsicmp(pe.szExeFile, L"YandexTelemost.exe") == 0) {
+                tmPids.push_back(pe.th32ProcessID);
+            } else if (_wcsicmp(pe.szExeFile, L"QtWebEngineProcess.exe") == 0) {
+                qtChildren.emplace_back(pe.th32ProcessID, pe.th32ParentProcessID);
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
 
+    if (tmPids.empty()) return;
+
+    struct TrayPurgeCtx {
+        const std::vector<DWORD>* pids;
+    } tctx{&tmPids};
+    EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+        auto* ctx = reinterpret_cast<TrayPurgeCtx*>(lp);
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(hw, &wpid);
+        for (DWORD p : *ctx->pids) {
+            if (p == wpid) {
+                NOTIFYICONDATAW nid{};
+                nid.cbSize = sizeof(nid);
+                nid.hWnd = hw;
+                for (UINT uid = 0; uid < 8; ++uid) {
+                    nid.uID = uid;
+                    Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+                break;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&tctx));
+
+    std::vector<DWORD> pids = tmPids;
+    for (const auto& ch : qtChildren) {
+        for (DWORD p : tmPids) {
+            if (ch.second == p) {
+                pids.push_back(ch.first);
+                break;
+            }
+        }
+    }
     for (DWORD pid : pids) {
         HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
         if (hp) {
@@ -165,6 +200,41 @@ std::string readClipboardUtf8() {
     }
     CloseClipboard();
     return out;
+}
+
+bool writeClipboardUtf8(const std::string& utf8) {
+    std::wstring w = tc::utf8ToWide(utf8);
+    HWND hw = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    bool opened = false;
+    for (int i = 0; i < 4; ++i) {
+        if (OpenClipboard(hw)) { opened = true; break; }
+        Sleep(5);
+    }
+    if (!opened) {
+        if (hw) DestroyWindow(hw);
+        return false;
+    }
+    EmptyClipboard();
+    size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool ok = false;
+    if (hMem) {
+        void* p = GlobalLock(hMem);
+        if (p) {
+            memcpy(p, w.c_str(), bytes);
+            GlobalUnlock(hMem);
+            if (SetClipboardData(CF_UNICODETEXT, hMem)) {
+                ok = true;
+            } else {
+                GlobalFree(hMem);
+            }
+        } else {
+            GlobalFree(hMem);
+        }
+    }
+    CloseClipboard();
+    if (hw) DestroyWindow(hw);
+    return ok;
 }
 
 std::wstring getSelfExePath() {
@@ -227,6 +297,60 @@ bool writePatchGpuAccelPref(bool enabled) {
     return st == ERROR_SUCCESS;
 }
 
+bool readPatchBlockYmNotifPref() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Kimerra", 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return true;
+    }
+    DWORD val = 1, sz = sizeof(val), type = 0;
+    LSTATUS st = RegQueryValueExW(hKey, L"BlockYmNotifications", nullptr, &type, reinterpret_cast<BYTE*>(&val), &sz);
+    RegCloseKey(hKey);
+    if (st == ERROR_SUCCESS && type == REG_DWORD) return val != 0;
+    return true;
+}
+
+bool writePatchBlockYmNotifPref(bool blocked) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Kimerra", 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = blocked ? 1u : 0u;
+    LSTATUS st = RegSetValueExW(hKey, L"BlockYmNotifications", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(hKey);
+    return st == ERROR_SUCCESS;
+}
+
+void applyTelemostRegistryPrefs(bool blockNotifs) {
+    HKEY hRoot = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Yandex\\Telemost", 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hRoot, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const wchar_t* quitVal = L"Quit";
+    RegSetValueExW(hRoot, L"CloseAction", 0, REG_SZ, reinterpret_cast<const BYTE*>(quitVal), static_cast<DWORD>((wcslen(quitVal) + 1) * sizeof(wchar_t)));
+    DWORD fbVal = 999;
+    RegSetValueExW(hRoot, L"FeedbackWindowCounter", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&fbVal), sizeof(fbVal));
+    const wchar_t* falseVal = L"false";
+    RegSetValueExW(hRoot, L"ShowRemoteScreencastFullscreen", 0, REG_SZ, reinterpret_cast<const BYTE*>(falseVal), static_cast<DWORD>((wcslen(falseVal) + 1) * sizeof(wchar_t)));
+
+    const wchar_t* valStr = blockNotifs ? L"false" : L"true";
+    const DWORD byteLen = static_cast<DWORD>((wcslen(valStr) + 1) * sizeof(wchar_t));
+    DWORD idx = 0;
+    wchar_t subName[256]{};
+    DWORD subLen = 256;
+    while (RegEnumKeyExW(hRoot, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(hRoot, subName, 0, KEY_SET_VALUE, &hSub) == ERROR_SUCCESS) {
+            RegSetValueExW(hSub, L"ReceiveNotifications", 0, REG_SZ, reinterpret_cast<const BYTE*>(valStr), byteLen);
+            RegSetValueExW(hSub, L"ShowMessageText", 0, REG_SZ, reinterpret_cast<const BYTE*>(valStr), byteLen);
+            RegSetValueExW(hSub, L"SoundNotifications", 0, REG_SZ, reinterpret_cast<const BYTE*>(valStr), byteLen);
+            RegCloseKey(hSub);
+        }
+        ++idx;
+        subLen = 256;
+    }
+    RegCloseKey(hRoot);
+}
+
 std::wstring buildChildEnvironment(int cdpPort, bool gpuAccel, const std::wstring& tempOverride = L"") {
     wchar_t* envBlock = GetEnvironmentStringsW();
     std::vector<std::wstring> vars;
@@ -262,6 +386,7 @@ std::wstring buildChildEnvironment(int cdpPort, bool gpuAccel, const std::wstrin
     std::wstring flags =
         L"--remote-debugging-address=127.0.0.1 "
         L"--autoplay-policy=no-user-gesture-required "
+        L"--disable-notifications "
         L"--disable-features=MediaRouter,DialMediaRouteProvider,GlobalMediaControls,WebRtcHideLocalIpsWithMdns,CalculateNativeWinOcclusion "
         L"--disable-renderer-backgrounding --disable-background-timer-throttling "
         L"--disable-backgrounding-occluded-windows --disable-ipc-flooding-protection "
@@ -304,16 +429,26 @@ std::wstring getForwardedArgs() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    // Single instance guard
-#ifdef YT_PORTABLE
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\KimerraPortableMutex");
-#else
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\KimerraSingleInstanceMutex");
-#endif
+    // Single instance guard (shared between Patch and Portable)
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\KimerraUnifiedInstanceMutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND existing = FindWindowW(nullptr, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
+        HWND existing = nullptr;
+        EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+            if (GetWindow(hw, GW_OWNER) != nullptr) return TRUE;
+            wchar_t cls[128]{};
+            GetClassNameW(hw, cls, 128);
+            if (!wcsstr(cls, L"QWindow")) return TRUE;
+            wchar_t title[256]{};
+            GetWindowTextW(hw, title, 256);
+            if (wcsstr(title, L"Kimerra") && wcsstr(title, L"\u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442")) {
+                *reinterpret_cast<HWND*>(lp) = hw;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&existing));
         if (existing) {
-            ShowWindow(existing, SW_RESTORE);
+            ShowWindow(existing, SW_SHOW);
+            if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
         }
         if (hMutex) CloseHandle(hMutex);
@@ -393,9 +528,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
 #ifdef YT_PORTABLE
     bool gpuAccelPref = tc::readPortableGpuAccel(portableSession);
+    bool blockYmNotifPref = tc::readPortableBlockYmNotif(portableSession);
 #else
     bool gpuAccelPref = readPatchGpuAccelPref();
+    bool blockYmNotifPref = readPatchBlockYmNotifPref();
 #endif
+    applyTelemostRegistryPrefs(blockYmNotifPref);
     std::wstring env = buildChildEnvironment(cdpPort, gpuAccelPref, childTempOverride);
     std::wstring extraArgs = getForwardedArgs();
     std::wstring cmdLine = L"\"" + telemostExe + L"\"" + (extraArgs.empty() ? L"" : L" " + extraArgs);
@@ -478,6 +616,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     hdStream.start(appIcon);
 
     tc::CdpInjector cdp;
+    overlay.setActionCallback([&](const std::string& act, const std::string& guid) {
+        cdp.evalJs("window.__tcOverlayAction && window.__tcOverlayAction(" + tc::jsonEscape(act) + "," + tc::jsonEscape(guid) + ")");
+    });
     tc::HotkeyManager hotkeys;
     tc::GameDetector gameDetector;
     tc::RemoteInputInjector remoteInput;
@@ -549,7 +690,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             cfg.cssH = tc::extractJsonDouble(body, "cssH", 0.0);
             cfg.vw = tc::extractJsonDouble(body, "vw", 0.0);
             cfg.vh = tc::extractJsonDouble(body, "vh", 0.0);
+            cfg.cropTop = tc::extractJsonInt(body, "cropTop", 0);
             cfg.cropBottom = tc::extractJsonInt(body, "cropBottom", 0);
+            cfg.cornerRadius = tc::extractJsonInt(body, "cornerRadius", 0);
             cfg.dpr = tc::extractJsonDouble(body, "dpr", 1.0);
             if (cfg.dpr < 0.75 || cfg.dpr > 4.0) cfg.dpr = 1.0;
             cfg.dragging = tc::extractJsonBool(body, "dragging", false);
@@ -566,6 +709,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (path == "/api/overlay/state") {
             overlay.setStateFromJson(body);
+            return R"({"ok":true})";
+        }
+        if (path == "/api/overlay/interactive") {
+            overlay.setInteractiveStateFromJson(body);
             return R"({"ok":true})";
         }
         if (path == "/api/overlay/status") {
@@ -588,6 +735,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (path == "/api/hdstream/sources") {
             return hdStream.listSourcesJson(pi.dwProcessId);
         }
+        if (path == "/api/hdstream/monitors") {
+            return hdStream.listMonitorsJson();
+        }
         if (path == "/api/hdstream/start") {
             tc::HdCaptureConfig hcfg;
             hcfg.sourceId = tc::extractJsonString(body, "sourceId");
@@ -595,9 +745,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             hcfg.height = tc::extractJsonInt(body, "height", 1080);
             hcfg.fps = tc::extractJsonInt(body, "fps", 60);
             hcfg.bitrateKbps = tc::extractJsonInt(body, "bitrateKbps", 14000);
+            hcfg.qualityMode = tc::extractJsonString(body, "qualityMode");
+            hcfg.nativeQuality = tc::extractJsonBool(body, "nativeQuality", false);
             hcfg.audio = tc::extractJsonBool(body, "audio", true);
             hcfg.showCursor = tc::extractJsonBool(body, "showCursor", true);
             return hdStream.startCapture(hcfg, cdp.getCdpPort(), cdp.getActiveWsUrl());
+        }
+        if (path == "/api/hdstream/switch-source") {
+            std::string srcId = tc::extractJsonString(body, "sourceId");
+            bool okS = hdStream.switchSource(srcId);
+            return std::string("{\"ok\":") + (okS ? "true" : "false") + "}";
         }
         if (path == "/api/hdstream/stop") {
             remoteInput.disableAndRelease();
@@ -674,6 +831,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (path == "/api/clipboard/get") {
             return std::string("{\"ok\":true,\"text\":") + tc::jsonEscape(readClipboardUtf8()) + "}";
+        }
+        if (path == "/api/clipboard/set") {
+            std::string text = tc::extractJsonString(body, "text");
+            bool okC = writeClipboardUtf8(text);
+            return std::string("{\"ok\":") + (okC ? "true" : "false") + "}";
+        }
+        if (path == "/api/telemost/set-notif-prefs") {
+            bool blocked = tc::extractJsonBool(body, "blocked", true);
+            blockYmNotifPref = blocked;
+#ifdef YT_PORTABLE
+            tc::writePortableBlockYmNotif(portableSession, blocked);
+#else
+            writePatchBlockYmNotifPref(blocked);
+#endif
+            applyTelemostRegistryPrefs(blocked);
+            return std::string("{\"ok\":true,\"blocked\":") + (blocked ? "true" : "false") + "}";
+        }
+        if (path == "/api/ui/classic-mode") {
+            bool classic = tc::extractJsonBool(body, "classic", false);
+            callMgr.setClassicMode(classic);
+            return std::string("{\"ok\":true,\"classic\":") + (classic ? "true" : "false") + "}";
         }
         if (path == "/api/ui/open-emoji-picker") {
             HWND mh = callMgr.getMainHwnd();
@@ -796,12 +974,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             tc::showPortableClosingSplash();
 #endif
             if (quitRequested.load()) {
-                callMgr.performAction("leave");
+                auto stNow = callMgr.getStatus();
+                if (stNow.callWindowOpen) {
+                    callMgr.performAction("leave");
+                    Sleep(120);
+                }
             }
             overlay.stop();
             streamPreview.stop();
             remoteInput.disableAndRelease();
             hdStream.stop();
+            callMgr.removeAllTrayIcons();
             callMgr.restoreAndPause();
             hotkeys.stop();
             cdp.stop();
@@ -810,19 +993,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 if (mh && IsWindow(mh)) PostMessageW(mh, WM_CLOSE, 0, 0);
             }
             bool exitedCleanly = false;
-            for (int w = 0; w < 12; ++w) {
+            for (int w = 0; w < 8; ++w) {
 #ifdef YT_PORTABLE
                 tc::updatePortableClosingSplash(14 + w, L"\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u0435 Yandex Telemost...");
 #endif
-                if (WaitForSingleObject(pi.hProcess, 250) == WAIT_OBJECT_0) {
+                if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) {
                     exitedCleanly = true;
                     break;
                 }
             }
             if (!exitedCleanly) {
                 terminateProcessTree(pi.dwProcessId);
-                WaitForSingleObject(pi.hProcess, 1000);
+                WaitForSingleObject(pi.hProcess, 800);
             }
+            callMgr.removeAllTrayIcons();
             break;
         }
     }

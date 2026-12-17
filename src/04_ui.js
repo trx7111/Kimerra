@@ -198,6 +198,11 @@
       this.sysPrefs = { gpuAccel: true, autoStart: false };
       this.gpuRestartNeeded = false;
       this.classicMode = false;
+      const savedCvm = localStorage.getItem("tc_call_view_mode_v1");
+      this.callViewMode = savedCvm === "telemost" ? "telemost" : "kimerra";
+      this._userForcedKimerraView = false;
+      this._lastVoiceRoomKey = "";
+      this._intUnicodeCodes = new Set();
       let expPrefs = null;
       try { expPrefs = JSON.parse(localStorage.getItem("tc_ui_expanded_v1") || "null"); } catch {}
       this.roomsExpanded = expPrefs ? expPrefs.rooms !== false : true;
@@ -309,8 +314,12 @@
         HTMLElement.prototype.__tcFocusPatched = true;
       }
 
-      // Cancel active hotkey capture safely if window loses focus
+      // Cancel active hotkey capture & release remote Interactive keys safely if window loses focus
       window.addEventListener("blur", () => {
+        if (this._intUnicodeCodes) this._intUnicodeCodes.clear();
+        if (NS.HdRtc && NS.HdRtc.viewing && NS.HdRtc.viewerCtrlGranted) {
+          NS.HdRtc.releaseAllViewerKeys();
+        }
         if (this._recordingHotkeyId) {
           this._recordingHotkeyId = null;
           window.__tcHotkeyCaptured = null;
@@ -325,6 +334,7 @@
         (e) => {
           const t = e.target && e.target.nodeType === 1 ? e.target : null;
           if (!t || !t.closest(tcAnySel + ", #tc-audio-popover")) return;
+          if (t.closest("#tc-hd-video") && NS.HdRtc && NS.HdRtc.viewing && NS.HdRtc.viewerCtrlActive && NS.HdRtc.viewerViewMode !== "native") return;
 
           const normDelta = (d) => (e.deltaMode === 1 ? d * 32 : e.deltaMode === 2 ? d * 300 : d);
           let cur = t;
@@ -472,13 +482,30 @@
       whisperHud.id = "tc-whisper-hud";
       document.body.appendChild(whisperHud);
 
+      const intAlerts = document.createElement("div");
+      intAlerts.id = "tc-int-alert-stack";
+      document.body.appendChild(intAlerts);
+
+      const intActiveBar = document.createElement("div");
+      intActiveBar.id = "tc-int-active-bar";
+      document.body.appendChild(intActiveBar);
+
       const fab = document.createElement("button");
       fab.id = "tc-classic-fab";
       fab.innerHTML = `${ICONS.kimerraLogo(18)} <span>Вернуться в Kimerra</span>`;
       fab.onclick = () => this.setClassicMode(false);
       document.body.appendChild(fab);
 
-      this.els = { layout, rail, sidebar, sidebarResizer, stage, resizer, updBanner, chatTabs, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, selectPortal, toasts, joinBanners, pokeFlash, whisperHud, fab };
+      this.els = { layout, rail, sidebar, sidebarResizer, stage, resizer, updBanner, chatTabs, railTip, fsExit, ctx, popout, audioPop, modalRoot, settingsRoot, selectPortal, toasts, joinBanners, pokeFlash, whisperHud, intAlerts, intActiveBar, fab };
+      window.__tcOverlayAction = (act, guid) => {
+        if (!NS.HdRtc) return;
+        if (act === "grant") NS.HdRtc.grantController(guid);
+        else if (act === "deny") NS.HdRtc.denyController(guid);
+        else if (act === "revoke") NS.HdRtc.revokeController(guid);
+        else if (act === "revoke_all") NS.HdRtc.revokeAllControllers();
+        this.renderGlobalInteractiveAlerts();
+        this.renderStage();
+      };
       this.installSidebarResizer(sidebarResizer);
       this.installChatResizer(resizer);
       this.installCustomSelectPortal();
@@ -550,6 +577,7 @@
         NS.HdRtc.onChange(() => {
           this.updateHdHud();
           this.updateInteractiveHud();
+          this.renderGlobalInteractiveAlerts();
         });
       }
       if (NS.Activities && typeof NS.Activities.onChange === "function") {
@@ -603,7 +631,7 @@
         if (this.docked && !this.classicMode && !this._isResizing && !this.modalOpen && !this.settingsOpen && NS.Sync && NS.Sync.activeRoomId) {
           this._syncDockNow();
         }
-      }, 900);
+      }, 2000);
 
       document.body.classList.add("tc-initialized");
       document.title = "Kimerra — Яндекс Телемост";
@@ -1083,6 +1111,9 @@
       if (this.classicMode && this.stageMode === "fullscreen") {
         this.stageMode = "embedded";
       }
+      if (NS.Api && typeof NS.Api.nativeUiClassicMode === "function") {
+        NS.Api.nativeUiClassicMode(this.classicMode).catch(() => {});
+      }
       this.applyShellClasses();
       this.toast(
         this.classicMode
@@ -1385,16 +1416,18 @@
           if (NS.Sync && NS.Sync.activeRoomId) this.forceSyncDockNow();
         }, 60);
       };
+      const popupHitSel = ".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, .yamb-overlay, .Orb-Overlay2, dialog, [class*='onboarding' i], [class*='whats-new' i], [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]";
       this._popupObserver = new MutationObserver((muts) => {
         for (const m of muts) {
           const mt = m.target;
           if (mt && mt.nodeType === 1 && mt.closest && mt.closest("#tc-center-stage, #tc-channel-sidebar, #tc-guild-rail, #tc-settings-root, #tc-modal-root")) {
             continue;
           }
+          const insideMain = !!(mt && mt.nodeType === 1 && mt.closest && mt.closest(".yamb-Main"));
           if (m.type === "attributes") {
             const t = mt;
             if (t && t.nodeType === 1 && !(t.id && t.id.startsWith("tc-")) &&
-                (t.parentElement === document.body || (t.matches && t.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, .yamb-overlay, .Orb-Overlay2, dialog, [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]")))) {
+                (t.parentElement === document.body || (t.matches && t.matches(popupHitSel)))) {
               kick();
               return;
             }
@@ -1403,11 +1436,18 @@
           for (const node of [...m.addedNodes, ...m.removedNodes]) {
             if (!node || node.nodeType !== 1) continue;
             if (node.id && node.id.startsWith("tc-")) continue;
+            if (insideMain && node.parentElement !== document.body) {
+              if (node.matches && node.matches(popupHitSel)) {
+                kick();
+                return;
+              }
+              continue;
+            }
             if (
               node.parentElement === document.body ||
               (node.matches &&
-              (node.matches(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, .yamb-overlay, .Orb-Overlay2, dialog, [class*='onboarding' i], [class*='whats-new' i], [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]") ||
-                node.querySelector(".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, .yamb-overlay, .Orb-Overlay2, dialog, [class*='onboarding' i], [class*='whats-new' i], [class*='viewer' i], [class*='gallery' i], [class*='lightbox' i], [class*='modal' i]")))
+              (node.matches(popupHitSel) ||
+                node.querySelector(popupHitSel)))
             ) {
               kick();
               return;
@@ -1455,10 +1495,10 @@
         ".ui-popup, [role='menu'], [role='dialog'], .yamb-modal, [class*='MediaViewer' i], [class*='media-viewer' i], [class*='ImageViewer' i], [class*='image-viewer' i], [class*='Lightbox' i], [class*='Gallery' i], [class*='AttachmentViewer' i], .ReactModalPortal"
       );
 
-      const clampMenuIntoChat = (node) => {
-        if (!mainRect || mainRect.width < 120 || !node) return;
-        const r = node.getBoundingClientRect();
-        if (r.width < 40 || r.height < 24) return;
+      const pendingMarginAdjustments = [];
+      const computeBoxRectAfterClamp = (node, r) => {
+        if (!mainRect || mainRect.width < 120 || !node || !r) return r;
+        if (r.width < 40 || r.height < 24) return r;
         const looksLikeChatMenu =
           r.width <= Math.max(mainRect.width + 80, 340) &&
           r.height < window.innerHeight * 0.85 &&
@@ -1469,9 +1509,11 @@
           const dx = targetLeft - r.left;
           if (Math.abs(dx) > 2) {
             const curML = parseFloat(node.style.marginLeft || "0") || 0;
-            node.style.marginLeft = (curML + dx) + "px";
+            pendingMarginAdjustments.push([node, (curML + dx) + "px"]);
+            return { left: r.left + dx, right: r.right + dx, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
           }
         }
+        return r;
       };
 
       const checkBox = (box) => {
@@ -1482,11 +1524,8 @@
         const r = box.getBoundingClientRect();
         if (r.width < 16 || r.height < 16) return false;
 
-        // Clamp Yandex right-chat menus and cascading submenus inside .yamb-Main so they never cover center video
-        clampMenuIntoChat(box);
-        const rAfter = box.getBoundingClientRect();
+        const rAfter = computeBoxRectAfterClamp(box, r);
 
-        // Full-viewport lightbox / media viewer backdrop (with or without dark background or nested large media)
         const bg = st.backgroundColor || "";
         const isTransparent = !bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)";
         const isFullScreenWrap = rAfter.width > window.innerWidth * 0.65 && rAfter.height > window.innerHeight * 0.65;
@@ -1511,10 +1550,18 @@
         return ox >= 60 && oy >= 60;
       };
 
+      let blocked = false;
       for (const el of popups) {
         if (el.closest("#tc-modal-root, #tc-settings-root, #tc-popout-card, #tc-context-menu, #tc-audio-popover")) continue;
-        if (checkBox(el)) return true;
+        if (checkBox(el)) {
+          blocked = true;
+          break;
+        }
       }
+      for (const [node, ml] of pendingMarginAdjustments) {
+        node.style.marginLeft = ml;
+      }
+      if (blocked) return true;
 
       // 9-point hit-test over the center dock viewport to catch custom Yandex React portals / chat image lightboxes
       if (typeof document.elementFromPoint === "function" && vpRect.width >= 120 && vpRect.height >= 120) {
@@ -1527,7 +1574,7 @@
             if (px < 0 || py < 0 || px >= window.innerWidth || py >= window.innerHeight) continue;
             const hit = document.elementFromPoint(px, py);
             if (!hit || hit === document.body || hit === document.documentElement) continue;
-            if (hit.closest("#tc-center-stage, #tc-guild-rail, #tc-channel-sidebar, #tc-sidebar-resizer, #tc-chat-resizer, #tc-toasts, #tc-rail-tooltip, #tc-whisper-hud, #tc-poke-flash, .tc-drag-shield, [data-tc-promo-hidden='1']")) continue;
+            if (hit.closest("#tc-center-stage, #tc-guild-rail, #tc-channel-sidebar, #tc-sidebar-resizer, #tc-chat-resizer, #tc-toasts, #tc-toast-stack, #tc-rail-tooltip, #tc-whisper-hud, #tc-poke-flash, #tc-int-alert-stack, #tc-int-active-bar, .tc-drag-shield, [data-tc-promo-hidden='1']")) continue;
             const inMain = hit.closest(".yamb-Main");
             if (!inMain || getComputedStyle(hit).position === "fixed") {
               return true;
@@ -1536,6 +1583,23 @@
         }
       }
       return false;
+    }
+
+    _hasAutoNativeVideoInRoom() {
+      if (this._userForcedKimerraView) return false;
+      if (!NS.Sync || !NS.Sync.activeRoomId || !NS.Sync.voiceChannelId) return false;
+      const view = NS.Sync.getChannelView(NS.Sync.voiceChannelId);
+      const occs = (view && view.presenceByRoom && view.presenceByRoom.get(NS.Sync.activeRoomId)) || [];
+      return occs.some((o) => o && (o.cam || (o.stream && !o.hdStream)));
+    }
+
+    setCallViewMode(mode) {
+      const m = mode === "telemost" ? "telemost" : "kimerra";
+      this.callViewMode = m;
+      this._userForcedKimerraView = (m === "kimerra");
+      try { localStorage.setItem("tc_call_view_mode_v1", m); } catch {}
+      this.renderStage();
+      this.forceSyncDockNow();
     }
 
     forceSyncDockNow() {
@@ -1587,11 +1651,13 @@
       }
 
       const dpr = window.devicePixelRatio || 1;
+      const cropTop = Math.round(52 * dpr);
       const cropBottom = Math.round(118 * dpr);
+      const cornerRadius = this.stageMode === "fullscreen" ? 0 : Math.round(12 * dpr);
 
       if (!vp) {
-        const occPayload = { enabled: true, occluded: true, x: 0, y: 0, w: 400, h: 300, cropBottom, dpr };
-        const key = `1:0:0:400:300:${cropBottom}`;
+        const occPayload = { enabled: true, occluded: true, x: 0, y: 0, w: 400, h: 300, cropTop, cropBottom, cornerRadius, dpr };
+        const key = `1:0:0:400:300:${cropTop}:${cropBottom}:${cornerRadius}`;
         if (key !== this._lastDockKey) {
           this._lastDockKey = key;
           NS.Api.nativeDock(occPayload);
@@ -1610,6 +1676,7 @@
         !!NS.Sync.watchingHdStream ||
         (NS.Sync.selfStreamMode === "hd" && NS.Sync.showSelfHdInStage);
       const actActiveInStage = !!(!NS.Sync.homeMode && NS.Sync.activeChannelId && this.getActiveActivityTab(NS.Sync.activeChannelId));
+      const kimerraStageActive = this.callViewMode === "kimerra" && !this._hasAutoNativeVideoInRoom();
 
       const ctxBlocking = this.ctxOpen && this._rectOverlapsVp(this.els.ctx, r, 4);
       const popoutBlocking = this.popoutOpen && this._rectOverlapsVp(this.els.popout, r, 4);
@@ -1625,9 +1692,9 @@
         selectBlocking ||
         this.classicMode;
       // Skip expensive 9-point elementFromPoint layout hit-testing whenever stage is already occluded
-      // by Kimerra overlays, HD streams, or Activities (Cinema/Whiteboard/DJ).
-      const callOccluded = baseOccluded || hdActiveInStage || actActiveInStage || this.hasBlockingYandexPopup(r);
-      const occluded = baseOccluded || (!hdActiveInStage && !actActiveInStage && callOccluded);
+      // by Kimerra overlays, HD streams, Activities, or Kimerra-native Call Stage View.
+      const callOccluded = baseOccluded || hdActiveInStage || actActiveInStage || kimerraStageActive || this.hasBlockingYandexPopup(r);
+      const occluded = baseOccluded || kimerraStageActive || (!hdActiveInStage && !actActiveInStage && callOccluded);
 
       const dockLeft = Math.floor(r.left * dpr);
       const dockTop = Math.floor(r.top * dpr);
@@ -1646,11 +1713,13 @@
         cssH: r.height,
         vw: window.innerWidth || 0,
         vh: window.innerHeight || 0,
+        cropTop,
         cropBottom,
+        cornerRadius,
         dpr,
         dragging: !!this._isResizing
       };
-      const key = `${payload.occluded ? 1 : 0}:${payload.dragging ? 1 : 0}:${payload.x}:${payload.y}:${payload.w}:${payload.h}:${payload.vw}x${payload.vh}:${payload.cropBottom}`;
+      const key = `${payload.occluded ? 1 : 0}:${payload.dragging ? 1 : 0}:${payload.x}:${payload.y}:${payload.w}:${payload.h}:${payload.vw}x${payload.vh}:${payload.cropTop}:${payload.cropBottom}:${payload.cornerRadius}`;
       if (key !== this._lastDockKey) {
         this._lastDockKey = key;
         NS.Api.nativeDock(payload);
@@ -1766,13 +1835,13 @@
           Array.from(chatWin.children).forEach((el) => {
             if (el.classList.contains("yamb-chat-header") || !isSafeStripToHide(el)) return;
             const txt = el.textContent || "";
-            const isGroupCallBanner = txt.includes("Идёт групповой звонок") || (txt.includes("Присоединиться") && txt.includes("участник"));
+            const isGroupCallBanner = txt.includes("Идёт групповой звонок") || txt.includes("Идёт звонок") || (txt.includes("Присоединиться") && txt.includes("участник"));
             if (hasTcMarker(txt)) {
               el.setAttribute("data-tc-hidden", "1");
-            } else if (isChanMode && isGroupCallBanner) {
+            } else if (!this.classicMode && isGroupCallBanner) {
               el.setAttribute("data-tc-hidden", "1");
-              el.setAttribute("data-tc-hidden-mode", "chan");
-            } else if (el.getAttribute("data-tc-hidden-mode") === "chan") {
+              el.setAttribute("data-tc-hidden-mode", "kimerra");
+            } else if (el.getAttribute("data-tc-hidden-mode") === "kimerra" || el.getAttribute("data-tc-hidden-mode") === "chan") {
               el.removeAttribute("data-tc-hidden");
               el.removeAttribute("data-tc-hidden-mode");
             }
@@ -1952,6 +2021,12 @@
         this._deferredRender = true;
         return;
       }
+      const rk = (NS.Sync && NS.Sync.activeRoomId) ? `${NS.Sync.voiceChannelId || ""}:${NS.Sync.activeRoomId}` : "";
+      if (rk !== this._lastVoiceRoomKey) {
+        this._lastVoiceRoomKey = rk;
+        this._userForcedKimerraView = false;
+      }
+      this.renderGlobalInteractiveAlerts();
       this.renderUpdateBanner();
       this.renderGuildRail();
       this.renderSidebar();
@@ -2392,7 +2467,7 @@
       if (NS.Sync.activeRoomId && vChId) {
         const vView = NS.Sync.getChannelView(vChId);
         const rObj = vView && vView.rooms.find((r) => r.id === NS.Sync.activeRoomId);
-        const curFxId = (NS.Sync.audioPrefs && NS.Sync.audioPrefs.voiceEffect) || "none";
+        const curFxId = NS.Sync.getEffectiveVoiceEffect();
         const curFxMeta = NS.VoiceFx ? NS.VoiceFx.getEffectMeta(curFxId) : null;
         const fxBadgeHtml = (curFxId !== "none" && curFxMeta) ? `
           <div class="tc-vfx-badge" title="Активный эффект голоса">
@@ -2561,7 +2636,7 @@
       const leaveBtn = sb.querySelector("[data-act='leave-room']");
       if (leaveBtn) leaveBtn.onclick = () => NS.Sync.leaveRoom();
       const clearVfxBtn = sb.querySelector("[data-act='clear-vfx']");
-      if (clearVfxBtn) clearVfxBtn.onclick = () => NS.Sync.setVoiceEffect("none");
+      if (clearVfxBtn) clearVfxBtn.onclick = () => NS.Sync.setVoiceFxEnabled(false);
       const camBtn = sb.querySelector("[data-act='toggle-cam']");
       if (camBtn) camBtn.onclick = () => NS.Sync.toggleCamera();
       const strBtn = sb.querySelector("[data-act='toggle-stream']");
@@ -2735,6 +2810,8 @@
         actTabsHtml += `</div>`;
       }
 
+      const hdOverlayActiveHdr = !!(NS.Sync.watchingHdStream || (NS.Sync.selfHdStream && NS.Sync.showSelfHdInStage));
+      const effCallViewMode = (this.callViewMode === "kimerra" && !this._hasAutoNativeVideoInRoom()) ? "kimerra" : "telemost";
       const hdrHtml = `
         <div class="tc-stage-title">
           ${room ? ICONS.speaker(18) : ICONS.kimerraLogo(20)}
@@ -2747,6 +2824,11 @@
         </div>
         <div class="tc-stage-actions">
           ${voiceRoom ? `<button class="tc-pill-btn active" data-act="back-to-call" title="Вернуться к активной комнате">${ICONS.signal(13)}<span data-tc-no-i18n="1">${esc(voiceRoom.name)}</span></button>` : ""}
+          ${room && !curActTab && !hdOverlayActiveHdr ? `
+            <div class="tc-call-view-toggle" title="Переключить вид звонка">
+              <button type="button" class="tc-seg-btn ${effCallViewMode === "kimerra" ? "active" : ""}" data-cvm="kimerra">Вид Kimerra</button>
+              <button type="button" class="tc-seg-btn ${effCallViewMode === "telemost" ? "active" : ""}" data-cvm="telemost">Видео Телемоста</button>
+            </div>` : ""}
           ${room && !curActTab ? `
             <div class="tc-seg-group" title="Формат отображения трансляции и звонка">
               <button class="tc-seg-btn ${this.stageMode === "embedded" ? "active" : ""}" data-smode="embedded">${ICONS.dock(13)}<span>В центре</span></button>
@@ -2769,6 +2851,9 @@
         hdr.innerHTML = hdrHtml;
         const backCallBtn = hdr.querySelector("[data-act='back-to-call']");
         if (backCallBtn && NS.Sync.voiceChannelId) backCallBtn.onclick = () => NS.Sync.setActiveChannel(NS.Sync.voiceChannelId);
+        hdr.querySelectorAll("[data-cvm]").forEach((b) => {
+          b.onclick = () => this.setCallViewMode(b.dataset.cvm);
+        });
         hdr.querySelectorAll("[data-smode]").forEach((b) => {
           b.onclick = () => this.setStageMode(b.dataset.smode);
         });
@@ -3179,6 +3264,59 @@
         const signedStr = (v) => (v > 0 ? `+${v}` : String(v || 0));
         const stVolPct = NS.HdRtc && NS.HdRtc.viewerMuted ? 0 : Math.round(Number(hdP.streamVolume ?? 100));
 
+        const buildRdBarHtml = () => {
+          if (!(isWatchingPeerHd && isInteractiveStream && NS.HdRtc)) return "";
+          const granted = !!NS.HdRtc.viewerCtrlGranted;
+          const active = !!(granted && NS.HdRtc.viewerCtrlActive);
+          const mode = NS.HdRtc.viewerCtrlAccessMode || "request";
+          const mons = Array.isArray(NS.HdRtc.hostMonitors) ? NS.HdRtc.hostMonitors : [];
+          const actSrc = (NS.HdRtc.viewingInfo && NS.HdRtc.viewingInfo.activeSourceId) || "mon:0";
+          const vm = NS.HdRtc.viewerViewMode || "contain";
+          const vsc = Number(NS.HdRtc.viewerScalePct || 100);
+          return `
+            <div id="tc-rd-bar" class="tc-rd-bar">
+              <div class="tc-rd-group">
+                ${granted
+                  ? `<button type="button" class="tc-rd-btn" data-act="int-toggle-ctrl">${active ? "🖱️ Вкл (Shift+Esc)" : "⏸️ Пауза"}</button>`
+                  : (mode === "view_only"
+                    ? `<span style="font-size:11px;color:#949ba4;padding:0 4px">Только просмотр</span>`
+                    : `<button type="button" class="tc-rd-btn" data-act="int-req-ctrl" ${NS.HdRtc.viewerCtrlRequested ? "disabled" : ""}>${NS.HdRtc.viewerCtrlRequested ? "⏳ Запрос..." : "🖱️ Запросить доступ"}</button>`)}
+                ${active ? `
+                  <button type="button" class="tc-rd-btn" data-rd-combo="alt_tab" title="Отправить Alt+Tab">Alt+Tab</button>
+                  <button type="button" class="tc-rd-btn" data-rd-combo="win" title="Отправить клавишу Win">Win</button>
+                  <button type="button" class="tc-rd-btn" data-rd-combo="win_d" title="Свернуть окна (Win+D)">Win+D</button>
+                  <button type="button" class="tc-rd-btn" data-rd-combo="ctrl_shift_esc" title="Диспетчер задач (Windows блокирует Ctrl+Alt+Del)">Ctrl+Shift+Esc</button>
+                  <button type="button" class="tc-rd-btn" data-rd-combo="prtsc" title="Снимок экрана">PrtSc</button>
+                  <button type="button" class="tc-rd-btn" data-rd-combo="alt_f4" title="Закрыть окно (Alt+F4)">Alt+F4</button>
+                  <button type="button" class="tc-rd-btn" data-act="int-rel-all" title="Отпустить все зажатые клавиши">Отпустить клавиши</button>
+                ` : ""}
+              </div>
+              <div class="tc-rd-group">
+                ${granted && NS.HdRtc.viewerCtrlAllowClip ? `
+                  <button type="button" id="tc-rd-clip-send" class="tc-rd-btn" title="Отправить свой буфер обмена на хост">📋 В хост</button>
+                  <button type="button" id="tc-rd-clip-get" class="tc-rd-btn" title="Получить буфер обмена с хоста">📥 С хоста</button>
+                ` : ""}
+                ${granted && mons.length > 1 ? `
+                  <select id="tc-rd-mon" class="tc-rd-sel" title="Выбор монитора хоста">
+                    ${mons.map((m) => `<option value="${esc(m.id)}" ${m.id === actSrc ? "selected" : ""}>${esc(m.name || m.id)}</option>`).join("")}
+                  </select>
+                ` : ""}
+                <select id="tc-rd-vmode" class="tc-rd-sel" title="Режим масштабирования экрана">
+                  <option value="contain" ${vm === "contain" ? "selected" : ""}>Вписать</option>
+                  <option value="fill" ${vm === "fill" ? "selected" : ""}>Растянуть</option>
+                  <option value="native" ${vm === "native" ? "selected" : ""}>1:1</option>
+                </select>
+                ${vm === "native" ? `
+                  <select id="tc-rd-scale" class="tc-rd-sel" title="Масштаб 1:1">
+                    ${[75, 100, 125, 150].map((s) => `<option value="${s}" ${vsc === s ? "selected" : ""}>${s}%</option>`).join("")}
+                  </select>
+                ` : ""}
+              </div>
+            </div>
+          `;
+        };
+        const rdBarHtml = buildRdBarHtml();
+
         // Zero-flicker incremental patch when #tc-hd-player already renders this exact stream
         const existingHdPlayer = stg.querySelector("#tc-hd-player");
         if (hdOverlayActive && existingHdPlayer && existingHdPlayer.dataset.hdStreamKey === hdStreamKey) {
@@ -3195,6 +3333,17 @@
             if (bnEl) bnEl.outerHTML = hdBannerHtml;
           } else if (bnEl) {
             bnEl.remove();
+          }
+          const curRdBar = existingHdPlayer.querySelector("#tc-rd-bar");
+          if (rdBarHtml) {
+            if (curRdBar) {
+              if (curRdBar.outerHTML !== rdBarHtml) curRdBar.outerHTML = rdBarHtml;
+            } else {
+              const topOv = existingHdPlayer.querySelector(".tc-hd-overlay-top");
+              if (topOv) topOv.insertAdjacentHTML("afterend", rdBarHtml);
+            }
+          } else if (curRdBar) {
+            curRdBar.remove();
           }
           const rebindActAll = (sel, fn) => {
             stg.querySelectorAll(sel).forEach((btn) => { btn.onclick = fn; });
@@ -3245,8 +3394,9 @@
         }
 
         const ctrlActiveCls = (isWatchingPeerHd && isInteractiveStream && NS.HdRtc && NS.HdRtc.viewerCtrlGranted && NS.HdRtc.viewerCtrlActive) ? "ctrl-active" : "";
+        const vmNativeCls = (isWatchingPeerHd && isInteractiveStream && NS.HdRtc && NS.HdRtc.viewerViewMode === "native") ? "vm-native" : "";
         const hdPlayerHtml = `
-          <div id="tc-hd-player" class="tc-hd-player ${ctrlActiveCls} ${this.hdBarCollapsed ? "bar-collapsed" : ""}" data-hd-stream-key="${esc(hdStreamKey)}" tabindex="0">
+          <div id="tc-hd-player" class="tc-hd-player ${ctrlActiveCls} ${vmNativeCls} ${this.hdBarCollapsed ? "bar-collapsed" : ""}" data-hd-stream-key="${esc(hdStreamKey)}" tabindex="0">
             <svg width="0" height="0" style="position:absolute">
               <defs>
                 <filter id="tc-hd-sharpen">
@@ -3260,6 +3410,7 @@
               <span class="tc-live-pill vdo">${isInteractiveStream ? "INTERACTIVE" : "LIVE"}</span>
               <span id="tc-hd-stats" class="tc-hd-stats-pill">Запуск потока...</span>
             </div>
+            ${rdBarHtml}
             <div class="tc-hd-vol-pop ${this.hdVolOpen && !this.hdBarCollapsed ? "open" : ""}" id="tc-hd-vol-pop">
               <div style="display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#fff;font-size:12px">
                 <span>Громкость стрима</span>
@@ -3321,13 +3472,13 @@
             <div id="tc-dock-viewport">
               ${hdOverlayActive
                 ? hdPlayerHtml
-                : (this.docked
-                    ? `<div class="tc-dock-hint">
+                : ((!this.docked || (this.callViewMode === "kimerra" && !this._hasAutoNativeVideoInRoom()))
+                    ? gridHtml
+                    : `<div class="tc-dock-hint">
                          ${NS.Api.callState.inCall || NS.Sync.liveCallOpen
                            ? (hasStreamer ? "Стрим и видео транслируются в окне Telemost" : "Вы в голосовой комнате. Видео и демонстрация экрана отображаются здесь.")
                            : "Подключение к комнате Яндекс Телемоста..."}
-                       </div>`
-                    : gridHtml)}
+                       </div>`)}
             </div>
             <div class="tc-call-dockbar">
               <div class="tc-dockbar-spacer"></div>
@@ -3701,6 +3852,85 @@
       el.textContent = parts.length ? parts.join(" • ") : "Подключение P2P...";
     }
 
+    renderGlobalInteractiveAlerts() {
+      const alertBox = this.els.intAlerts || document.getElementById("tc-int-alert-stack");
+      const activeBox = this.els.intActiveBar || document.getElementById("tc-int-active-bar");
+      if (!alertBox || !activeBox) return;
+      const isIntHost = !!(NS.HdRtc && NS.HdRtc.streaming && NS.HdRtc.streamInfo && NS.HdRtc.streamInfo.engine === "interactive");
+      if (!isIntHost) {
+        alertBox.classList.remove("show");
+        alertBox.innerHTML = "";
+        activeBox.classList.remove("show");
+        activeBox.innerHTML = "";
+        return;
+      }
+      const chId = (NS.HdRtc && NS.HdRtc.chatId) || (NS.Sync && (NS.Sync.voiceChannelId || NS.Sync.activeChannelId));
+      const reqs = Array.from(NS.HdRtc.pendingCtrlRequests || []);
+      if (reqs.length) {
+        const html = reqs.map((g) => {
+          const nm = (NS.Sync && chId) ? NS.Sync.getDisplayName(chId, g) : String(g).slice(0, 8);
+          return `
+            <div class="tc-int-alert-card">
+              <div style="font-size:12px;font-weight:700">🖱️ <span data-tc-no-i18n="1">${esc(nm)}</span> — <span>Запрос на управление экраном</span></div>
+              <div style="display:flex;gap:6px;justify-content:flex-end">
+                <button type="button" class="tc-btn tc-btn-success" style="height:24px;padding:0 10px;font-size:11px" data-act="int-grant" data-guid="${esc(g)}">Дать доступ</button>
+                <button type="button" class="tc-btn tc-btn-danger" style="height:24px;padding:0 10px;font-size:11px" data-act="int-deny" data-guid="${esc(g)}">Отклонить</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+        if (alertBox.innerHTML !== html) {
+          alertBox.innerHTML = html;
+          alertBox.querySelectorAll("[data-act='int-grant']").forEach((b) => {
+            b.onclick = () => { NS.HdRtc.grantController(b.dataset.guid); this.renderGlobalInteractiveAlerts(); this.renderStage(); };
+          });
+          alertBox.querySelectorAll("[data-act='int-deny']").forEach((b) => {
+            b.onclick = () => { NS.HdRtc.denyController(b.dataset.guid); this.renderGlobalInteractiveAlerts(); this.renderStage(); };
+          });
+          if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(alertBox);
+        }
+        alertBox.classList.add("show");
+      } else {
+        alertBox.classList.remove("show");
+        alertBox.innerHTML = "";
+      }
+
+      const ctrls = Array.from(NS.HdRtc.grantedControllers || []);
+      if (ctrls.length) {
+        const now = Date.now();
+        const barHtml = `
+          <span style="font-weight:700;color:#c7d2fe">Управляют экраном:</span>
+          ${ctrls.map((g) => {
+            const nm = (NS.Sync && chId) ? NS.Sync.getDisplayName(chId, g) : String(g).slice(0, 8);
+            const isAct = (now - (NS.HdRtc.controllerActivity.get(g) || 0)) < 3500;
+            return `
+              <span class="tc-int-ctrl-chip">
+                <span class="tc-int-ctrl-dot ${isAct ? "active" : ""}"></span>
+                <span data-tc-no-i18n="1">${esc(nm)}</span>
+                <button type="button" style="background:none;border:none;color:#fca5a5;cursor:pointer;font-weight:800;padding:0 2px" data-act="int-revoke-one" data-guid="${esc(g)}" title="Отозвать доступ">×</button>
+              </span>
+            `;
+          }).join("")}
+          <button type="button" class="tc-btn tc-btn-danger" style="height:22px;padding:0 9px;font-size:11px" data-act="int-revoke-all">Отозвать всех</button>
+        `;
+        if (activeBox.innerHTML !== barHtml) {
+          activeBox.innerHTML = barHtml;
+          activeBox.querySelectorAll("[data-act='int-revoke-one']").forEach((b) => {
+            b.onclick = () => { NS.HdRtc.revokeController(b.dataset.guid); this.renderGlobalInteractiveAlerts(); this.renderStage(); };
+          });
+          const revAll = activeBox.querySelector("[data-act='int-revoke-all']");
+          if (revAll) {
+            revAll.onclick = () => { NS.HdRtc.revokeAllControllers(); this.renderGlobalInteractiveAlerts(); this.renderStage(); };
+          }
+          if (NS.I18n && NS.I18n.lang === "en") NS.I18n.translateSubtree(activeBox);
+        }
+        activeBox.classList.add("show");
+      } else {
+        activeBox.classList.remove("show");
+        activeBox.innerHTML = "";
+      }
+    }
+
     _bindInteractivePlayerEvents(stg, chId) {
       if (!stg || !NS.HdRtc) return;
       const hostModeSel = stg.querySelector("#tc-int-host-mode");
@@ -3743,6 +3973,99 @@
           this.renderStage();
         };
       });
+      stg.querySelectorAll("[data-rd-combo]").forEach((b) => {
+        b.onclick = () => {
+          NS.HdRtc.sendInteractiveCombo(b.dataset.rdCombo);
+        };
+      });
+      const relAllBtn = stg.querySelector("[data-act='int-rel-all']");
+      if (relAllBtn) {
+        relAllBtn.onclick = () => {
+          NS.HdRtc.releaseAllViewerKeys();
+          this.toast("Залипшие клавиши отпущены", "info");
+        };
+      }
+      const clipSendBtn = stg.querySelector("#tc-rd-clip-send");
+      if (clipSendBtn) {
+        clipSendBtn.onclick = async () => {
+          const txt = await NS.Api.nativeClipboardGet();
+          if (txt && NS.HdRtc.sendClipboardToHost(txt)) {
+            this.toast("Буфер обмена отправлен на хост", "success");
+          } else {
+            this.toast("Буфер обмена пуст или недоступен", "warn");
+          }
+        };
+      }
+      const clipGetBtn = stg.querySelector("#tc-rd-clip-get");
+      if (clipGetBtn) {
+        clipGetBtn.onclick = () => {
+          NS.HdRtc.requestHostClipboard();
+        };
+      }
+      const rdMonSel = stg.querySelector("#tc-rd-mon");
+      if (rdMonSel) {
+        rdMonSel.onchange = () => NS.HdRtc.switchHostMonitor(rdMonSel.value);
+      }
+      const rdVmode = stg.querySelector("#tc-rd-vmode");
+      if (rdVmode) {
+        rdVmode.onchange = () => {
+          NS.HdRtc.setViewerViewMode(rdVmode.value);
+          this.renderStage();
+        };
+      }
+      const rdScale = stg.querySelector("#tc-rd-scale");
+      if (rdScale) {
+        rdScale.onchange = () => {
+          NS.HdRtc.setViewerScalePct(rdScale.value);
+          this.updateInteractiveHud();
+        };
+      }
+
+      if (!this._intKeyBound) {
+        this._intKeyBound = true;
+        const isViewerCtrlActive = () => !!(
+          NS.HdRtc &&
+          NS.HdRtc.viewing &&
+          NS.HdRtc.viewingInfo &&
+          NS.HdRtc.viewingInfo.engine === "interactive" &&
+          NS.HdRtc.viewerCtrlGranted &&
+          NS.HdRtc.viewerCtrlActive &&
+          NS.HdRtc.viewerCtrlAllowKb &&
+          !this.modalOpen &&
+          !this.settingsOpen &&
+          !this.ctxOpen
+        );
+        const isTypingField = (el) => !!(el && el.nodeType === 1 && el.closest && el.closest("input, textarea, select, [contenteditable='true']"));
+        window.addEventListener("keydown", (e) => {
+          if (!isViewerCtrlActive() || isTypingField(document.activeElement) || isTypingField(e.target)) return;
+          if (e.key === "Escape" && e.shiftKey) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            NS.HdRtc.toggleViewerControlActive(false);
+            this.toast("Управление на паузе", "info");
+            this.renderStage();
+            return;
+          }
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key && e.key.length === 1 && e.key.charCodeAt(0) > 127) {
+            if (e.code) this._intUnicodeCodes.add(e.code);
+            NS.HdRtc.sendInteractiveUnicode(e.key);
+            return;
+          }
+          NS.HdRtc.sendInteractiveInput({ t: "keydown", vk: e.keyCode || 0 });
+        }, true);
+        window.addEventListener("keyup", (e) => {
+          if (!isViewerCtrlActive() || isTypingField(document.activeElement) || isTypingField(e.target)) return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (e.code && this._intUnicodeCodes.has(e.code)) {
+            this._intUnicodeCodes.delete(e.code);
+            return;
+          }
+          NS.HdRtc.sendInteractiveInput({ t: "keyup", vk: e.keyCode || 0 });
+        }, true);
+      }
 
       const playerEl = stg.querySelector("#tc-hd-player");
       const vidEl = stg.querySelector("#tc-hd-video");
@@ -3794,42 +4117,47 @@
         const pt = NS.HdRtc.mapVideoClientToNorm(vidEl, e.clientX, e.clientY);
         if (pt) NS.HdRtc.sendInteractiveInput({ t: "wheel", nx: pt.nx, ny: pt.ny, dy: Math.round(e.deltaY || 0) });
       }, { passive: false });
-
-      playerEl.addEventListener("keydown", (e) => {
-        if (!isCtrlReady() || !NS.HdRtc.viewerCtrlAllowKb) return;
-        if (e.key === "Escape" && e.shiftKey) {
-          e.preventDefault();
-          NS.HdRtc.toggleViewerControlActive(false);
-          this.renderStage();
-          return;
-        }
-        e.preventDefault();
-        NS.HdRtc.sendInteractiveInput({ t: "keydown", vk: e.keyCode || 0 });
-      });
-
-      playerEl.addEventListener("keyup", (e) => {
-        if (!isCtrlReady() || !NS.HdRtc.viewerCtrlAllowKb) return;
-        e.preventDefault();
-        NS.HdRtc.sendInteractiveInput({ t: "keyup", vk: e.keyCode || 0 });
-      });
     }
 
     updateInteractiveHud() {
+      this.renderGlobalInteractiveAlerts();
       const playerEl = document.getElementById("tc-hd-player");
       if (!playerEl || !NS.HdRtc) return;
       const isViewerInt = !!(NS.HdRtc.viewing && NS.HdRtc.viewingInfo && NS.HdRtc.viewingInfo.engine === "interactive");
       playerEl.classList.toggle("ctrl-active", !!(isViewerInt && NS.HdRtc.viewerCtrlGranted && NS.HdRtc.viewerCtrlActive));
+      const vm = isViewerInt ? (NS.HdRtc.viewerViewMode || "contain") : "contain";
+      playerEl.classList.toggle("vm-native", vm === "native");
+      const vid = document.getElementById("tc-hd-video");
+      if (vid) {
+        if (vm === "fill") {
+          vid.style.objectFit = "fill";
+          vid.style.width = "100%";
+          vid.style.height = "100%";
+        } else if (vm === "native") {
+          vid.style.objectFit = "none";
+          const sc = Number(NS.HdRtc.viewerScalePct || 100);
+          const vw = vid.videoWidth || 0;
+          const vh = vid.videoHeight || 0;
+          vid.style.width = vw > 0 ? Math.round((vw * sc) / 100) + "px" : "auto";
+          vid.style.height = vh > 0 ? Math.round((vh * sc) / 100) + "px" : "auto";
+        } else {
+          vid.style.objectFit = "contain";
+          vid.style.width = "100%";
+          vid.style.height = "100%";
+        }
+      }
 
       const curBox = document.getElementById("tc-remote-cursors");
       if (curBox && NS.HdRtc.streaming && NS.HdRtc.streamInfo && NS.HdRtc.streamInfo.engine === "interactive") {
-        const vid = document.getElementById("tc-hd-video");
+        const chId = NS.HdRtc.chatId || (NS.Sync && (NS.Sync.voiceChannelId || NS.Sync.activeChannelId));
         const now = Date.now();
         let html = "";
         for (const [g, c] of NS.HdRtc.remoteCursors.entries()) {
           if (!c || now - c.at > 4000) continue;
           const leftPct = (c.nx * 100).toFixed(2);
           const topPct = (c.ny * 100).toFixed(2);
-          html += `<div class="tc-remote-cursor" style="left:${leftPct}%;top:${topPct}%" data-rc-guid="${esc(g)}"></div>`;
+          const nm = (NS.Sync && chId) ? NS.Sync.getDisplayName(chId, g) : String(g).slice(0, 8);
+          html += `<div class="tc-remote-cursor" style="left:${leftPct}%;top:${topPct}%" data-rc-guid="${esc(g)}"><span class="tc-remote-cursor-label" data-tc-no-i18n="1">${esc(String(nm).slice(0, 14))}</span></div>`;
         }
         if (vid && curBox.innerHTML !== html) curBox.innerHTML = html;
       }
@@ -3857,6 +4185,7 @@
 
     async handleJoinRoom(chatId, roomId) {
       try {
+        this._userForcedKimerraView = false;
         await NS.Sync.joinRoom(chatId, roomId);
       } catch (err) {
         this.toast("Ошибка входа: " + (err.message || err), "error");
@@ -4943,7 +5272,7 @@
             <div class="tc-emoji-drawer" id="tc-emoji-drawer">
               <div class="tc-emoji-custom-row">
                 <input id="tc-emoji-custom-in" class="tc-input" style="height:30px;font-size:13px;width:96px;text-align:center" placeholder="Сюда..." value="${esc(current)}" maxlength="16" title="Вставьте любой эмодзи вручную или через Win + ."/>
-                <button type="button" id="tc-emoji-win-btn" class="tc-btn tc-btn-primary" style="height:30px;padding:0 10px;font-size:11px;white-space:nowrap" title="Открыть встроенный выбор эмодзи Windows (Win + .)">🪟 Все эмодзи Windows</button>
+                <button type="button" id="tc-emoji-win-btn" class="tc-btn tc-btn-primary" style="height:30px;padding:0 10px;font-size:11px;white-space:nowrap" title="Открыть встроенный выбор эмодзи Windows (Win + .)">😀 Все эмодзи Windows</button>
                 <input id="tc-emoji-search" class="tc-input" style="height:30px;font-size:12px;flex:1" placeholder="Поиск (огонь, кот...)" value="${esc(query)}"/>
               </div>
               <div class="tc-emoji-cat-tabs tc-scroll">
@@ -4953,7 +5282,7 @@
               </div>
               <div class="tc-emoji-full-grid tc-scroll">
                 ${displayList.length === 0
-                  ? `<div style="grid-column:1/-1;font-size:12px;color:var(--tc-text-muted);padding:8px 0">Ничего не найдено — вставьте эмодзи через 🪟 Windows (Win + .)</div>`
+                  ? `<div style="grid-column:1/-1;font-size:12px;color:var(--tc-text-muted);padding:8px 0">Ничего не найдено — вставьте эмодзи через 😀 Windows (Win + .)</div>`
                   : displayList.map((em) => `<button type="button" class="tc-emoji-full-btn ${em === current ? "selected" : ""}" data-full-em="${esc(em)}">${esc(em)}</button>`).join("")}
               </div>
             </div>
@@ -5541,7 +5870,10 @@
         streamMode: "hd", sourceId: "", preset: "qhd60", fps: 60, bitrate: 15000, codec: "H264", meshcast: false, contentHint: "motion", audio: true, showCursor: true,
         interactiveAccess: "request", interactiveQuality: "balanced", interactiveKeyboard: true, interactiveBlockDangerous: true, interactiveShowCursor: true, interactiveClipboard: false
       };
-      let activeMode = prefs.streamMode === "telemost" ? "telemost" : (prefs.streamMode === "interactive" ? "interactive" : "hd");
+      const hdP = (NS.HdRtc && typeof NS.HdRtc.getEnginePrefs === "function") ? NS.HdRtc.getEnginePrefs("hd") : prefs;
+      const intP = (NS.HdRtc && typeof NS.HdRtc.getEnginePrefs === "function") ? NS.HdRtc.getEnginePrefs("interactive") : prefs;
+      const defEng = prefs.defaultEngine || prefs.streamMode || "hd";
+      let activeMode = defEng === "telemost" ? "telemost" : (defEng === "interactive" ? "interactive" : "hd");
       let sources = [];
       try {
         const res = await NS.Api.nativeHdSources();
@@ -5555,10 +5887,15 @@
         if (NS.HdRtc) NS.HdRtc.updatePrefs(patch);
       };
 
-      const codecCur = (prefs.codec && prefs.codec !== "auto") ? prefs.codec : "H264";
-      const defBr = Math.max(4000, Math.min(35000, parseInt(prefs.bitrate, 10) || 15000));
-      const intAcc = prefs.interactiveAccess || "request";
-      const intQual = prefs.interactiveQuality || "balanced";
+      const codecCur = (hdP.codec && hdP.codec !== "auto") ? hdP.codec : "H264";
+      const defBr = Math.max(4000, Math.min(80000, parseInt(hdP.bitrate, 10) || 15000));
+      const intAcc = intP.accessMode || prefs.interactiveAccess || "request";
+      const intQual = intP.quality || prefs.interactiveQuality || "balanced";
+      const intKb = intP.allowKeyboard !== false;
+      const intSafe = intP.blockDangerousKeys !== false;
+      const intRCurs = intP.showRemoteCursor !== false;
+      const intClip = !!intP.allowClipboard;
+      const intAud = intP.audio !== false;
 
       const renderSrcGrid = (gridId) => `
         <div id="${gridId}" class="tc-src-grid-3 tc-scroll">
@@ -5567,7 +5904,7 @@
             : sources.slice(0, 9).map((s) => `
                 <button type="button" class="tc-src-card ${s.id === selectedSourceId ? "selected" : ""}" data-src-id="${esc(s.id)}">
                   ${s.thumb ? `<img class="tc-src-thumb" src="${esc(s.thumb)}" alt=""/>` : `<div class="tc-src-thumb"></div>`}
-                  <div class="tc-src-name">${s.kind === "monitor" ? "🖥️" : "🗔"} ${esc(s.name)}</div>
+                  <div class="tc-src-name">${s.kind === "monitor" ? "🖥️" : "▭"} ${esc(s.name)}</div>
                 </button>
               `).join("")}
         </div>
@@ -5611,17 +5948,17 @@
             <div>
               <label class="tc-field-label">Разрешение</label>
               <select id="tc-st-preset" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
-                <option value="hd60" ${prefs.preset === "hd60" ? "selected" : ""}>HD 720p</option>
-                <option value="fhd60" ${prefs.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
-                <option value="qhd60" ${prefs.preset === "qhd60" || !prefs.preset ? "selected" : ""}>2K 1440p</option>
-                <option value="native60" ${prefs.preset === "native60" ? "selected" : ""}>Нативное</option>
+                <option value="hd60" ${hdP.preset === "hd60" ? "selected" : ""}>HD 720p</option>
+                <option value="fhd60" ${hdP.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
+                <option value="qhd60" ${hdP.preset === "qhd60" || !hdP.preset ? "selected" : ""}>2K 1440p</option>
+                <option value="native60" ${hdP.preset === "native60" ? "selected" : ""}>Нативное (Макс. качество)</option>
               </select>
             </div>
             <div>
               <label class="tc-field-label">FPS</label>
               <select id="tc-st-fps" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
-                <option value="60" ${Number(prefs.fps) !== 30 ? "selected" : ""}>60</option>
-                <option value="30" ${Number(prefs.fps) === 30 ? "selected" : ""}>30</option>
+                <option value="60" ${Number(hdP.fps) !== 30 ? "selected" : ""}>60</option>
+                <option value="30" ${Number(hdP.fps) === 30 ? "selected" : ""}>30</option>
               </select>
             </div>
             <div>
@@ -5630,14 +5967,14 @@
                 <option value="H264" ${codecCur === "H264" ? "selected" : ""}>H.264</option>
                 <option value="VP9" ${codecCur === "VP9" ? "selected" : ""}>VP9</option>
                 <option value="AV1" ${codecCur === "AV1" ? "selected" : ""}>AV1</option>
-                <option value="auto" ${prefs.codec === "auto" ? "selected" : ""}>Авто</option>
+                <option value="auto" ${hdP.codec === "auto" ? "selected" : ""}>Авто</option>
               </select>
             </div>
             <div>
               <label class="tc-field-label">Режим <span class="tc-help-tip" title="Плавность сохраняет 60 FPS в играх; Чёткость сохраняет резкость мелкого текста и кода">?</span></label>
               <select id="tc-st-hint" class="tc-input" style="height:32px;font-size:12px;padding:0 8px">
-                <option value="motion" ${prefs.contentHint !== "detail" ? "selected" : ""}>Плавность (Игры)</option>
-                <option value="detail" ${prefs.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст)</option>
+                <option value="motion" ${hdP.contentHint !== "detail" ? "selected" : ""}>Плавность (Игры)</option>
+                <option value="detail" ${hdP.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст)</option>
               </select>
             </div>
           </div>
@@ -5645,14 +5982,14 @@
           <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding-top:2px">
             <div style="flex:1;min-width:190px">
               <label class="tc-field-label" style="margin-bottom:3px">Битрейт: <span id="tc-st-br-lbl">${Math.round(defBr / 1000)}</span> Мбит/с</label>
-              <input id="tc-st-br" type="range" min="4000" max="35000" step="1000" value="${defBr}" style="width:100%"/>
+              <input id="tc-st-br" type="range" min="4000" max="80000" step="1000" value="${defBr}" style="width:100%"/>
             </div>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap">
-              <input id="tc-st-audio" type="checkbox" ${prefs.audio !== false ? "checked" : ""}/>
+              <input id="tc-st-audio" type="checkbox" ${hdP.audio !== false ? "checked" : ""}/>
               <span>Звук (Pro Stereo)</span>
             </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer;white-space:nowrap">
-              <input id="tc-st-cursor" type="checkbox" ${prefs.showCursor !== false ? "checked" : ""}/>
+              <input id="tc-st-cursor" type="checkbox" ${hdP.showCursor !== false ? "checked" : ""}/>
               <span>Курсор</span>
             </label>
           </div>
@@ -5678,31 +6015,32 @@
             <div>
               <label class="tc-field-label">Качество и задержка</label>
               <select id="tc-int-quality" class="tc-input" style="height:34px;font-size:12px;padding:0 8px">
-                <option value="best" ${intQual === "best" ? "selected" : ""}>Лучшее (2K • 18 Мбит/с • Чёткость)</option>
-                <option value="balanced" ${intQual === "balanced" ? "selected" : ""}>Баланс (FullHD • 10 Мбит/с • 60 FPS)</option>
+                <option value="native" ${intQual === "native" ? "selected" : ""}>Нативное (Макс. качество • VBR до 50+ Мбит/с)</option>
+                <option value="best" ${intQual === "best" ? "selected" : ""}>Лучшее (2K • 22 Мбит/с • Чёткость)</option>
+                <option value="balanced" ${intQual === "balanced" ? "selected" : ""}>Баланс (FullHD • 14 Мбит/с • 60 FPS)</option>
                 <option value="low_latency" ${intQual === "low_latency" ? "selected" : ""}>Минимальная задержка (720p • 60 FPS)</option>
               </select>
             </div>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:2px">
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
-              <input id="tc-int-kb" type="checkbox" ${prefs.interactiveKeyboard !== false ? "checked" : ""}/>
+              <input id="tc-int-kb" type="checkbox" ${intKb ? "checked" : ""}/>
               <span>Разрешить ввод с клавиатуры</span>
             </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
-              <input id="tc-int-safekeys" type="checkbox" ${prefs.interactiveBlockDangerous !== false ? "checked" : ""}/>
+              <input id="tc-int-safekeys" type="checkbox" ${intSafe ? "checked" : ""}/>
               <span>Блок опасных (Alt+F4 / Win+R)</span>
             </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
-              <input id="tc-int-rcursor" type="checkbox" ${prefs.interactiveShowCursor !== false ? "checked" : ""}/>
+              <input id="tc-int-rcursor" type="checkbox" ${intRCurs ? "checked" : ""}/>
               <span>Показывать курсор зрителя</span>
             </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
-              <input id="tc-int-clip" type="checkbox" ${prefs.interactiveClipboard ? "checked" : ""}/>
+              <input id="tc-int-clip" type="checkbox" ${intClip ? "checked" : ""}/>
               <span>Общий буфер обмена</span>
             </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
-              <input id="tc-int-audio" type="checkbox" ${prefs.audio !== false ? "checked" : ""}/>
+              <input id="tc-int-audio" type="checkbox" ${intAud ? "checked" : ""}/>
               <span>Звук системы</span>
             </label>
           </div>
@@ -5763,25 +6101,42 @@
           };
         });
 
-        presetIn.onchange = () => saveLive({ preset: presetIn.value });
-        fpsIn.onchange = () => saveLive({ fps: parseInt(fpsIn.value, 10) || 60 });
-        codecIn.onchange = () => saveLive({ codec: codecIn.value, vdoCodec: String(codecIn.value || "h264").toLowerCase() });
-        hintIn.onchange = () => saveLive({ contentHint: hintIn.value });
-        audioIn.onchange = () => saveLive({ audio: !!audioIn.checked });
-        cursorIn.onchange = () => saveLive({ showCursor: !!cursorIn.checked });
+        presetIn.onchange = () => {
+          const v = presetIn.value;
+          const isNat = v === "native60";
+          if (isNat && parseInt(brIn.value, 10) < 40000) {
+            brIn.value = "50000";
+            if (brLbl) brLbl.textContent = "50";
+          }
+          if (NS.HdRtc && typeof NS.HdRtc.updateEnginePrefs === "function") {
+            NS.HdRtc.updateEnginePrefs("hd", { preset: v, qualityMode: isNat ? "native" : "balanced", nativeQuality: isNat, bitrate: parseInt(brIn.value, 10) || 15000 });
+          } else {
+            saveLive({ preset: v });
+          }
+        };
+        fpsIn.onchange = () => NS.HdRtc && NS.HdRtc.updateEnginePrefs ? NS.HdRtc.updateEnginePrefs("hd", { fps: parseInt(fpsIn.value, 10) || 60 }) : saveLive({ fps: parseInt(fpsIn.value, 10) || 60 });
+        codecIn.onchange = () => NS.HdRtc && NS.HdRtc.updateEnginePrefs ? NS.HdRtc.updateEnginePrefs("hd", { codec: codecIn.value }) : saveLive({ codec: codecIn.value });
+        hintIn.onchange = () => NS.HdRtc && NS.HdRtc.updateEnginePrefs ? NS.HdRtc.updateEnginePrefs("hd", { contentHint: hintIn.value }) : saveLive({ contentHint: hintIn.value });
+        audioIn.onchange = () => NS.HdRtc && NS.HdRtc.updateEnginePrefs ? NS.HdRtc.updateEnginePrefs("hd", { audio: !!audioIn.checked }) : saveLive({ audio: !!audioIn.checked });
+        cursorIn.onchange = () => NS.HdRtc && NS.HdRtc.updateEnginePrefs ? NS.HdRtc.updateEnginePrefs("hd", { showCursor: !!cursorIn.checked }) : saveLive({ showCursor: !!cursorIn.checked });
         brIn.oninput = () => {
           const v = parseInt(brIn.value, 10) || 15000;
           if (brLbl) brLbl.textContent = String(Math.round(v / 1000));
-          saveLive({ bitrate: v });
+          if (NS.HdRtc && NS.HdRtc.updateEnginePrefs) NS.HdRtc.updateEnginePrefs("hd", { bitrate: v });
+          else saveLive({ bitrate: v });
         };
 
-        intAccIn.onchange = () => saveLive({ interactiveAccess: intAccIn.value });
-        intQualIn.onchange = () => saveLive({ interactiveQuality: intQualIn.value });
-        intKbIn.onchange = () => saveLive({ interactiveKeyboard: !!intKbIn.checked });
-        intSafeIn.onchange = () => saveLive({ interactiveBlockDangerous: !!intSafeIn.checked });
-        intRCursIn.onchange = () => saveLive({ interactiveShowCursor: !!intRCursIn.checked });
-        intClipIn.onchange = () => saveLive({ interactiveClipboard: !!intClipIn.checked });
-        intAudIn.onchange = () => saveLive({ audio: !!intAudIn.checked });
+        const saveIntLive = (p) => (NS.HdRtc && NS.HdRtc.updateEnginePrefs) ? NS.HdRtc.updateEnginePrefs("interactive", p) : saveLive(p);
+        intAccIn.onchange = () => saveIntLive({ accessMode: intAccIn.value });
+        intQualIn.onchange = () => {
+          const q = intQualIn.value;
+          saveIntLive({ quality: q, nativeQuality: q === "native", qualityMode: q === "native" ? "native" : "balanced" });
+        };
+        intKbIn.onchange = () => saveIntLive({ allowKeyboard: !!intKbIn.checked });
+        intSafeIn.onchange = () => saveIntLive({ blockDangerousKeys: !!intSafeIn.checked });
+        intRCursIn.onchange = () => saveIntLive({ showRemoteCursor: !!intRCursIn.checked });
+        intClipIn.onchange = () => saveIntLive({ allowClipboard: !!intClipIn.checked });
+        intAudIn.onchange = () => saveIntLive({ audio: !!intAudIn.checked });
 
         launchBtn.onclick = async () => {
           if (activeMode === "telemost") {
@@ -5799,13 +6154,16 @@
             return;
           }
           if (activeMode === "interactive") {
+            const qVal = intQualIn.value;
             const payload = {
               streamMode: "interactive",
               engine: "interactive",
               interactive: true,
               sourceId: selectedSourceId,
               interactiveAccess: intAccIn.value,
-              interactiveQuality: intQualIn.value,
+              interactiveQuality: qVal,
+              qualityMode: qVal === "native" ? "native" : "balanced",
+              nativeQuality: qVal === "native",
               interactiveKeyboard: !!intKbIn.checked,
               interactiveBlockDangerous: !!intSafeIn.checked,
               interactiveShowCursor: !!intRCursIn.checked,
@@ -5813,7 +6171,7 @@
               audio: !!intAudIn.checked,
               showCursor: true
             };
-            saveLive(payload);
+            saveLive({ streamMode: "interactive" });
             launchBtn.disabled = true;
             launchBtn.textContent = "Запуск Interactive...";
             try {
@@ -5827,11 +6185,14 @@
             }
             return;
           }
+          const prVal = presetIn.value;
           const payload = {
             streamMode: "hd",
             engine: "dxgi",
             sourceId: selectedSourceId,
-            preset: presetIn.value,
+            preset: prVal,
+            qualityMode: prVal === "native60" ? "native" : "balanced",
+            nativeQuality: prVal === "native60",
             fps: parseInt(fpsIn.value, 10) || 60,
             codec: codecIn.value,
             vdoCodec: String(codecIn.value === "auto" ? "h264" : (codecIn.value || "h264")).toLowerCase(),
@@ -5841,7 +6202,7 @@
             showCursor: !!cursorIn.checked,
             meshcast: false
           };
-          saveLive(payload);
+          saveLive({ streamMode: "hd" });
           launchBtn.disabled = true;
           launchBtn.textContent = "Запуск...";
           try {
@@ -5886,10 +6247,9 @@
           { id: "studio", label: "Студия", tip: "Тёплый студийный тембр 48 кГц без обрезки частот, 128 кбит/с Opus" },
           { id: "always_on", label: "Постоянный\nзвук", tip: "Без порога срабатывания — голос передаётся непрерывно" }
         ];
-        const vfxList = NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }];
-        const curFx = ap.voiceEffect || "none";
-        const curFxMeta = vfxList.find((x) => x.id === curFx) || vfxList[0];
-        const selfMon = !!(NS.VoiceFx && NS.VoiceFx.selfMonitor);
+        const vfxEnabled = NS.Sync.isVoiceFxEnabled();
+        const curFxId = NS.Sync.getEffectiveVoiceEffect();
+        const curFxMeta = (vfxEnabled && curFxId !== "none" && NS.VoiceFx) ? NS.VoiceFx.getEffectMeta(curFxId) : null;
         pop.innerHTML = `
           <div>
             <div class="tc-ap-title">Устройство ввода (Микрофон)</div>
@@ -5915,28 +6275,10 @@
             </div>
           </div>
           <div>
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
-              <div class="tc-ap-title" style="margin:0">Эффекты</div>
-              <span class="tc-wasm-badge">Signalsmith WASM</span>
-            </div>
-            <div class="tc-vfx-dd" id="tc-ap-vfx-dd">
-              <button type="button" class="tc-vfx-dd-btn" id="tc-ap-vfx-btn">
-                <span id="tc-ap-vfx-lbl">${esc(curFxMeta ? curFxMeta.name : "Без эффекта")}</span>
-                ${ICONS.chevronDown(13)}
-              </button>
-              <div class="tc-vfx-dd-list tc-scroll" id="tc-ap-vfx-list">
-                ${vfxList.map((ef) => `
-                  <button type="button" class="tc-vfx-dd-item ${ef.id === curFx ? "active" : ""}" data-vfx-opt="${esc(ef.id)}">
-                    <span>${esc(ef.name)}</span>
-                    <span>${ef.id === curFx ? "✓" : ""}</span>
-                  </button>
-                `).join("")}
-              </div>
-            </div>
-            <label style="display:flex;align-items:center;gap:7px;font-size:11px;color:var(--tc-text-secondary);cursor:pointer">
-              <input id="tc-ap-vfx-mon" type="checkbox" ${selfMon ? "checked" : ""}/>
-              <span>Прослушать себя (тест профиля и эффекта)</span>
-            </label>
+            <button type="button" id="tc-ap-open-vfx" class="tc-vfx-quick-link" title="Открыть глобальные настройки эффектов голоса">
+              <span style="display:flex;align-items:center;gap:6px">✨ <span>Эффекты голоса</span></span>
+              <span style="font-size:11px;padding:1px 7px;border-radius:999px;background:${curFxMeta ? "rgba(35,165,90,0.28)" : "rgba(255,255,255,0.08)"};color:${curFxMeta ? "#86efac" : "var(--tc-text-muted)"}">${esc(curFxMeta ? curFxMeta.name : "Выкл.")}</span>
+            </button>
           </div>
           <div>
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">
@@ -5961,6 +6303,7 @@
               <span id="tc-ap-micv-lbl" style="color:#fff">${ap.micVolume || 100}%</span>
             </div>
             <input id="tc-ap-micv" type="range" min="0" max="200" step="5" value="${ap.micVolume || 100}" style="width:100%;accent-color:var(--tc-blurple)"/>
+            <div style="font-size:10px;color:var(--tc-text-muted);margin-top:2px">&gt;100% — только с DSP-профилем или эффектами</div>
           </div>
           <div>
             <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:var(--tc-text-muted);margin-bottom:5px">
@@ -6052,35 +6395,11 @@
           this.toast(`Профиль: ${b.textContent.replace(/\s+/g, " ").trim()}`, "info");
         };
       });
-      const apVfxDd = pop.querySelector("#tc-ap-vfx-dd");
-      const apVfxBtn = pop.querySelector("#tc-ap-vfx-btn");
-      const apVfxLbl = pop.querySelector("#tc-ap-vfx-lbl");
-      if (apVfxDd && apVfxBtn) {
-        apVfxBtn.onclick = (ev) => {
-          ev.stopPropagation();
-          apVfxDd.classList.toggle("open");
-        };
-        pop.querySelectorAll("[data-vfx-opt]").forEach((optBtn) => {
-          optBtn.onclick = async (ev) => {
-            ev.stopPropagation();
-            const chosenId = optBtn.dataset.vfxOpt;
-            await NS.Sync.setVoiceEffect(chosenId);
-            const meta = NS.VoiceFx && NS.VoiceFx.getEffectMeta(chosenId);
-            if (apVfxLbl) apVfxLbl.textContent = meta ? meta.name : chosenId;
-            pop.querySelectorAll("[data-vfx-opt]").forEach((x) => {
-              const act = x === optBtn;
-              x.classList.toggle("active", act);
-              if (x.lastElementChild) x.lastElementChild.textContent = act ? "✓" : "";
-            });
-            apVfxDd.classList.remove("open");
-            this.toast(chosenId === "none" ? "Эффекты голоса выключены" : `Эффект голоса: ${meta ? meta.name : chosenId}`, "success");
-          };
-        });
-      }
-      const apVfxMon = pop.querySelector("#tc-ap-vfx-mon");
-      if (apVfxMon && NS.VoiceFx) {
-        apVfxMon.onchange = async () => {
-          await NS.VoiceFx.setSelfMonitor(apVfxMon.checked);
+      const openVfxBtn = pop.querySelector("#tc-ap-open-vfx");
+      if (openVfxBtn) {
+        openVfxBtn.onclick = () => {
+          this.closeAudioPopover();
+          this.openSettings("voice");
         };
       }
       pop.querySelectorAll("[data-sp-play]").forEach((spb) => {
@@ -6367,7 +6686,7 @@
         { id: "account", label: "Мой аккаунт", icon: ICONS.user(16) },
         { header: "Приложение" },
         { id: "voice", label: "Голос и видео", icon: ICONS.sliders(16) },
-        { id: "hdstream", label: "HD-стрим", icon: ICONS.monitor(16) },
+        { id: "hdstream", label: "Стримы", icon: ICONS.monitor(16) },
         { id: "hotkeys", label: "Горячие клавиши", icon: ICONS.keyboard(16) },
         { id: "overlay", label: "Игровой оверлей", icon: ICONS.layers(16) },
         { id: "appearance", label: "Внешний вид", icon: ICONS.palette(16) },
@@ -6534,29 +6853,38 @@
                 `).join("")}
               </div>
             </div>
-            <div>
-              <label class="tc-field-label">Эффекты</label>
-              <div class="tc-vfx-dd" id="tc-set-vfx-dd">
-                <button type="button" class="tc-vfx-dd-btn" id="tc-set-vfx-btn">
-                  <span id="tc-set-vfx-lbl">${esc((NS.VoiceFx && NS.VoiceFx.getEffectMeta(NS.Sync.audioPrefs.voiceEffect || "none")?.name) || "Без эффекта")}</span>
-                  ${ICONS.chevronDown(13)}
-                </button>
-                <div class="tc-vfx-dd-list tc-scroll" id="tc-set-vfx-list">
-                  ${(NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }]).map((ef) => `
-                    <button type="button" class="tc-vfx-dd-item ${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "active" : ""}" data-set-vfx-opt="${esc(ef.id)}">
-                      <span>${esc(ef.name)}</span>
-                      <span>${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "✓" : ""}</span>
-                    </button>
-                  `).join("")}
-                </div>
-              </div>
-            </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
-                <div class="tc-setting-row-title">Прослушать свой голос (тест профиля и эффекта)</div>
-                <div class="tc-setting-row-desc">Выводит обработанный голос вам в наушники для проверки</div>
+                <div class="tc-setting-row-title">Включить эффекты голоса</div>
+                <div class="tc-setting-row-desc">По умолчанию выключено. При выключенных эффектах и профиле «Стандартный» микрофон работает полностью нативно через Телемост.</div>
               </div>
-              <label class="tc-switch tc-switch-blurple"><input id="tc-set-vfx-mon" type="checkbox" ${NS.VoiceFx && NS.VoiceFx.selfMonitor ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-set-vfx-enabled" type="checkbox" ${NS.Sync.isVoiceFxEnabled() ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div id="tc-set-vfx-body" class="${NS.Sync.isVoiceFxEnabled() ? "" : "tc-vfx-disabled"}" style="display:flex;flex-direction:column;gap:12px">
+              <div>
+                <label class="tc-field-label">Эффекты</label>
+                <div class="tc-vfx-dd" id="tc-set-vfx-dd">
+                  <button type="button" class="tc-vfx-dd-btn" id="tc-set-vfx-btn">
+                    <span id="tc-set-vfx-lbl">${esc((NS.VoiceFx && NS.VoiceFx.getEffectMeta(NS.Sync.audioPrefs.voiceEffect || "none")?.name) || "Без эффекта")}</span>
+                    ${ICONS.chevronDown(13)}
+                  </button>
+                  <div class="tc-vfx-dd-list tc-scroll" id="tc-set-vfx-list">
+                    ${(NS.VoiceFx ? NS.VoiceFx.getEffectsList() : [{ id: "none", name: "Без эффекта" }]).map((ef) => `
+                      <button type="button" class="tc-vfx-dd-item ${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "active" : ""}" data-set-vfx-opt="${esc(ef.id)}">
+                        <span>${esc(ef.name)}</span>
+                        <span>${(NS.Sync.audioPrefs.voiceEffect || "none") === ef.id ? "✓" : ""}</span>
+                      </button>
+                    `).join("")}
+                  </div>
+                </div>
+              </div>
+              <div class="tc-setting-row">
+                <div class="tc-setting-row-text">
+                  <div class="tc-setting-row-title">Прослушать свой голос (тест профиля и эффекта)</div>
+                  <div class="tc-setting-row-desc">Выводит обработанный голос вам в наушники для проверки</div>
+                </div>
+                <label class="tc-switch tc-switch-blurple"><input id="tc-set-vfx-mon" type="checkbox" ${NS.VoiceFx && NS.VoiceFx.selfMonitor ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+              </div>
             </div>
           </div>
           <div class="tc-settings-card">
@@ -6733,6 +7061,18 @@
           <div class="tc-settings-card">
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Стиль оверлея</div>
+                <div class="tc-setting-row-desc">Оформление плашки участников поверх игр и окон</div>
+              </div>
+              <select id="tc-ovl-style" class="tc-input" style="width:200px">
+                <option value="glass" ${(ovl.style || "glass") === "glass" ? "selected" : ""}>Стекло</option>
+                <option value="pill" ${ovl.style === "pill" ? "selected" : ""}>Капсулы</option>
+                <option value="minimal" ${ovl.style === "minimal" ? "selected" : ""}>Минимализм</option>
+                <option value="card" ${ovl.style === "card" ? "selected" : ""}>Карточка</option>
+              </select>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
                 <div class="tc-setting-row-title">Режим отображения участников</div>
                 <div class="tc-setting-row-desc">Кто показывается в списке поверх экрана</div>
               </div>
@@ -6857,116 +7197,175 @@
           </div>
         `;
       } else if (this.settingsTab === "hdstream") {
-        const hp = (NS.HdRtc && NS.HdRtc.prefs) || {};
+        const hpAll = (NS.HdRtc && NS.HdRtc.prefs) || {};
+        const defEng = hpAll.defaultEngine || hpAll.streamMode || "hd";
+        const hdCfg = (NS.HdRtc && NS.HdRtc.getEnginePrefs) ? NS.HdRtc.getEnginePrefs("hd") : hpAll;
+        const intCfg = (NS.HdRtc && NS.HdRtc.getEnginePrefs) ? NS.HdRtc.getEnginePrefs("interactive") : hpAll;
+        const vwCfg = (NS.HdRtc && NS.HdRtc.getEnginePrefs) ? NS.HdRtc.getEnginePrefs("viewer") : hpAll;
+        const nwCfg = (NS.HdRtc && NS.HdRtc.getEnginePrefs) ? NS.HdRtc.getEnginePrefs("network") : hpAll;
         paneHtml += `
-          <h2>Настройки HD-стрима</h2>
+          <h2>Настройки стримов</h2>
           <div class="tc-settings-card">
-            <div style="font-size:13px;color:var(--tc-text-secondary);line-height:1.45">
-              Захват экрана до 2K 60 FPS с CBR-битрейтом, нативным превью и Pro Audio Stereo прямо внутри Kimerra.
-            </div>
-            <div>
-              <label class="tc-field-label">Режим стрима по умолчанию</label>
-              <select id="tc-hdset-mode" class="tc-input">
-                <option value="hd" ${hp.streamMode !== "telemost" && hp.streamMode !== "interactive" ? "selected" : ""}>Kimerra HD / 2K 60 FPS</option>
-                <option value="interactive" ${hp.streamMode === "interactive" ? "selected" : ""}>Kimerra Interactive (Удалённый доступ)</option>
-                <option value="telemost" ${hp.streamMode === "telemost" ? "selected" : ""}>Телемост (Стандарт)</option>
+            <div style="font-weight:700;font-size:14px;color:#fff">Режим по умолчанию</div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text">
+                <div class="tc-setting-row-title">Какой движок открывать при нажатии «Стрим»</div>
+                <div class="tc-setting-row-desc">Каждый тип стрима имеет независимые настройки ниже</div>
+              </div>
+              <select id="tc-hdset-mode" class="tc-input" style="width:240px">
+                <option value="hd" ${defEng !== "telemost" && defEng !== "interactive" ? "selected" : ""}>Kimerra HD / 2K–4K 60 FPS</option>
+                <option value="interactive" ${defEng === "interactive" ? "selected" : ""}>Kimerra Interactive (RustDesk)</option>
+                <option value="telemost" ${defEng === "telemost" ? "selected" : ""}>Телемост (Стандарт)</option>
               </select>
             </div>
+          </div>
+
+          <div class="tc-settings-card">
+            <div style="font-weight:700;font-size:14px;color:#fff">Kimerra HD (DXGI + Pro Audio)</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <div>
-                <label class="tc-field-label">Разрешение по умолчанию</label>
+                <label class="tc-field-label">Разрешение</label>
                 <select id="tc-hdset-preset" class="tc-input">
-                  <option value="hd60" ${hp.preset === "hd60" ? "selected" : ""}>HD 720p</option>
-                  <option value="fhd60" ${hp.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
-                  <option value="qhd60" ${hp.preset === "qhd60" || !hp.preset ? "selected" : ""}>2K 1440p</option>
-                  <option value="native60" ${hp.preset === "native60" ? "selected" : ""}>Нативное разрешение экрана</option>
+                  <option value="hd60" ${hdCfg.preset === "hd60" ? "selected" : ""}>HD 720p</option>
+                  <option value="fhd60" ${hdCfg.preset === "fhd60" ? "selected" : ""}>FullHD 1080p</option>
+                  <option value="qhd60" ${hdCfg.preset === "qhd60" || !hdCfg.preset ? "selected" : ""}>2K 1440p</option>
+                  <option value="native60" ${hdCfg.preset === "native60" ? "selected" : ""}>Нативное (Макс. качество)</option>
                 </select>
               </div>
               <div>
-                <label class="tc-field-label">Целевой FPS и кодек (DXGI)</label>
+                <label class="tc-field-label">FPS и кодек</label>
                 <div style="display:flex;gap:8px">
                   <select id="tc-hdset-fps" class="tc-input" style="width:100px">
-                    <option value="60" ${Number(hp.fps) !== 30 ? "selected" : ""}>60 FPS</option>
-                    <option value="30" ${Number(hp.fps) === 30 ? "selected" : ""}>30 FPS</option>
+                    <option value="60" ${Number(hdCfg.fps) !== 30 ? "selected" : ""}>60 FPS</option>
+                    <option value="30" ${Number(hdCfg.fps) === 30 ? "selected" : ""}>30 FPS</option>
                   </select>
                   <select id="tc-hdset-codec" class="tc-input" style="flex:1">
-                    <option value="auto" ${hp.codec === "auto" ? "selected" : ""}>Авто</option>
-                    <option value="H264" ${hp.codec === "H264" ? "selected" : ""}>H.264 (GPU)</option>
-                    <option value="VP9" ${hp.codec === "VP9" ? "selected" : ""}>VP9</option>
-                    <option value="AV1" ${hp.codec === "AV1" ? "selected" : ""}>AV1</option>
+                    <option value="auto" ${hdCfg.codec === "auto" ? "selected" : ""}>Авто</option>
+                    <option value="H264" ${hdCfg.codec === "H264" ? "selected" : ""}>H.264 (GPU)</option>
+                    <option value="VP9" ${hdCfg.codec === "VP9" ? "selected" : ""}>VP9</option>
+                    <option value="AV1" ${hdCfg.codec === "AV1" ? "selected" : ""}>AV1</option>
                   </select>
                 </div>
               </div>
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
-                <div class="tc-setting-row-title">Битрейт видео: <span id="tc-hdset-br-v">${Math.round((hp.bitrate || 15000) / 1000)}</span> Мбит/с</div>
-                <div class="tc-setting-row-desc">Для 1080p60 оптимально 10–16 Мбит/с, для 2K60 — 15–25 Мбит/с</div>
+                <div class="tc-setting-row-title">Битрейт видео: <span id="tc-hdset-br-v">${Math.round((hdCfg.bitrate || 15000) / 1000)}</span> Мбит/с</div>
+                <div class="tc-setting-row-desc">${hdCfg.preset === "native60" ? "В режиме «Нативное» используется PeakConstrained VBR с качеством 95 (до 80 Мбит/с)" : "Для 1080p60 оптимально 12–16 Мбит/с, для 2K60 — 18–25 Мбит/с, для Нативного — 40–80 Мбит/с"}</div>
               </div>
-              <input id="tc-hdset-br" type="range" min="4000" max="35000" step="1000" value="${hp.bitrate || 15000}"/>
+              <input id="tc-hdset-br" type="range" min="4000" max="80000" step="1000" value="${hdCfg.bitrate || 15000}"/>
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text">
                 <div class="tc-setting-row-title">Оптимизация потока</div>
-                <div class="tc-setting-row-desc">«Плавность» сохраняет 60 FPS в играх, «Чёткость» сохраняет резкость мелкого текста</div>
               </div>
               <select id="tc-hdset-hint" class="tc-input" style="width:200px">
-                <option value="motion" ${hp.contentHint === "motion" ? "selected" : ""}>Плавность (Игры)</option>
-                <option value="detail" ${hp.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст/Код)</option>
+                <option value="motion" ${hdCfg.contentHint === "motion" ? "selected" : ""}>Плавность (Игры)</option>
+                <option value="detail" ${hdCfg.contentHint === "detail" ? "selected" : ""}>Чёткость (Текст/Код)</option>
               </select>
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text"><div class="tc-setting-row-title">Захватывать курсор мыши</div></div>
-              <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-cursor" type="checkbox" ${hp.showCursor !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-cursor" type="checkbox" ${hdCfg.showCursor !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
             </div>
             <div class="tc-setting-row">
               <div class="tc-setting-row-text"><div class="tc-setting-row-title">Передавать стереозвук системы и игр</div></div>
               <div style="display:flex;align-items:center;gap:10px">
                 <select id="tc-hdset-abr" class="tc-input" style="width:120px;height:32px;font-size:12px">
-                  <option value="128" ${hp.audioBitrate === 128 ? "selected" : ""}>128 kbps</option>
-                  <option value="192" ${hp.audioBitrate === 192 ? "selected" : ""}>192 kbps</option>
-                  <option value="256" ${hp.audioBitrate === 256 || !hp.audioBitrate ? "selected" : ""}>256 kbps</option>
-                  <option value="320" ${hp.audioBitrate === 320 ? "selected" : ""}>320 kbps</option>
+                  <option value="128" ${hdCfg.audioBitrate === 128 ? "selected" : ""}>128 kbps</option>
+                  <option value="192" ${hdCfg.audioBitrate === 192 ? "selected" : ""}>192 kbps</option>
+                  <option value="256" ${hdCfg.audioBitrate === 256 || !hdCfg.audioBitrate ? "selected" : ""}>256 kbps</option>
+                  <option value="320" ${hdCfg.audioBitrate === 320 ? "selected" : ""}>320 kbps</option>
                 </select>
-                <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-audio" type="checkbox" ${hp.audio !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+                <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-audio" type="checkbox" ${hdCfg.audio !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
               </div>
             </div>
           </div>
 
           <div class="tc-settings-card">
-            <div style="font-weight:700;font-size:14px;color:#fff">Улучшайзеры изображения и звук стрима (0–200%)</div>
-            <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Резкость картинки (<span id="tc-hdset-sh-v">${hp.sharpness ?? 0}</span>%)</div></div>
-              <input id="tc-hdset-sh" type="range" min="0" max="100" value="${hp.sharpness ?? 0}"/>
+            <div style="font-weight:700;font-size:14px;color:#fff">Kimerra Interactive (RustDesk — управление ПК)</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <div>
+                <label class="tc-field-label">Доступ по умолчанию</label>
+                <select id="tc-intset-acc" class="tc-input">
+                  <option value="request" ${(intCfg.accessMode || "request") === "request" ? "selected" : ""}>По запросу</option>
+                  <option value="open" ${intCfg.accessMode === "open" ? "selected" : ""}>Сразу с управлением</option>
+                  <option value="view_only" ${intCfg.accessMode === "view_only" ? "selected" : ""}>Только просмотр</option>
+                </select>
+              </div>
+              <div>
+                <label class="tc-field-label">Качество</label>
+                <select id="tc-intset-qual" class="tc-input">
+                  <option value="native" ${intCfg.quality === "native" ? "selected" : ""}>Нативное (Макс. качество)</option>
+                  <option value="best" ${intCfg.quality === "best" ? "selected" : ""}>Лучшее (2K • 22 Мбит/с)</option>
+                  <option value="balanced" ${(intCfg.quality || "balanced") === "balanced" ? "selected" : ""}>Баланс (FullHD • 14 Мбит/с)</option>
+                  <option value="low_latency" ${intCfg.quality === "low_latency" ? "selected" : ""}>Мин. задержка (720p)</option>
+                </select>
+              </div>
             </div>
-            <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Яркость (<span id="tc-hdset-brt-v">${(hp.brightness ?? 0) > 0 ? "+" + hp.brightness : (hp.brightness ?? 0)}</span>)</div></div>
-              <input id="tc-hdset-brt" type="range" min="-100" max="100" value="${hp.brightness ?? 0}"/>
-            </div>
-            <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Контрастность (<span id="tc-hdset-ct-v">${(hp.contrast ?? 0) > 0 ? "+" + hp.contrast : (hp.contrast ?? 0)}</span>)</div></div>
-              <input id="tc-hdset-ct" type="range" min="-100" max="100" value="${hp.contrast ?? 0}"/>
-            </div>
-            <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Насыщенность цветов (<span id="tc-hdset-sat-v">${(hp.saturation ?? 0) > 0 ? "+" + hp.saturation : (hp.saturation ?? 0)}</span>)</div></div>
-              <input id="tc-hdset-sat" type="range" min="-100" max="100" value="${hp.saturation ?? 0}"/>
-            </div>
-            <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Громкость просмотра стрима (<span id="tc-hdset-svol-v">${hp.streamVolume ?? 100}</span>%)</div></div>
-              <input id="tc-hdset-svol" type="range" min="0" max="200" step="5" value="${hp.streamVolume ?? 100}"/>
-            </div>
-            <div class="tc-setting-row">
-              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Показывать телеметрию потока (FPS, Мбит/с, мс)</div></div>
-              <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-stats" type="checkbox" ${hp.showStats !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:4px">
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+                <input id="tc-intset-kb" type="checkbox" ${intCfg.allowKeyboard !== false ? "checked" : ""}/>
+                <span>Клавиатура зрителей</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+                <input id="tc-intset-safe" type="checkbox" ${intCfg.blockDangerousKeys !== false ? "checked" : ""}/>
+                <span>Блок опасных (Alt+F4 / Win+R)</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+                <input id="tc-intset-cur" type="checkbox" ${intCfg.showRemoteCursor !== false ? "checked" : ""}/>
+                <span>Курсор зрителей</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+                <input id="tc-intset-clip" type="checkbox" ${intCfg.allowClipboard ? "checked" : ""}/>
+                <span>Общий буфер обмена</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tc-text-primary);cursor:pointer">
+                <input id="tc-intset-aud" type="checkbox" ${intCfg.audio !== false ? "checked" : ""}/>
+                <span>Звук системы</span>
+              </label>
             </div>
           </div>
 
           <div class="tc-settings-card">
-            <div style="font-weight:700;font-size:14px;color:#fff">Свой TURN-сервер (опционально для жёсткого NAT)</div>
-            <input id="tc-hdset-turn" class="tc-input" placeholder="turn:example.com:3478 (оставьте пустым для авто P2P)" value="${esc(hp.customTurnUrl || "")}"/>
+            <div style="font-weight:700;font-size:14px;color:#fff">Телемост (Стандарт)</div>
+            <div class="tc-info-banner">
+              ${ICONS.info(18)}
+              <div>Стандартная демонстрация экрана работает через сервер Яндекса Goloom (до 30 FPS / 2 Мбит/с) и видна даже участникам в обычном браузере без Kimerra.</div>
+            </div>
+          </div>
+
+          <div class="tc-settings-card">
+            <div style="font-weight:700;font-size:14px;color:#fff">Просмотр и сеть</div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Резкость картинки (<span id="tc-hdset-sh-v">${vwCfg.sharpness ?? 0}</span>%)</div></div>
+              <input id="tc-hdset-sh" type="range" min="0" max="100" value="${vwCfg.sharpness ?? 0}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Яркость (<span id="tc-hdset-brt-v">${(vwCfg.brightness ?? 0) > 0 ? "+" + vwCfg.brightness : (vwCfg.brightness ?? 0)}</span>)</div></div>
+              <input id="tc-hdset-brt" type="range" min="-100" max="100" value="${vwCfg.brightness ?? 0}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Контрастность (<span id="tc-hdset-ct-v">${(vwCfg.contrast ?? 0) > 0 ? "+" + vwCfg.contrast : (vwCfg.contrast ?? 0)}</span>)</div></div>
+              <input id="tc-hdset-ct" type="range" min="-100" max="100" value="${vwCfg.contrast ?? 0}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Насыщенность цветов (<span id="tc-hdset-sat-v">${(vwCfg.saturation ?? 0) > 0 ? "+" + vwCfg.saturation : (vwCfg.saturation ?? 0)}</span>)</div></div>
+              <input id="tc-hdset-sat" type="range" min="-100" max="100" value="${vwCfg.saturation ?? 0}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Громкость просмотра стрима (<span id="tc-hdset-svol-v">${vwCfg.streamVolume ?? 100}</span>%)</div></div>
+              <input id="tc-hdset-svol" type="range" min="0" max="200" step="5" value="${vwCfg.streamVolume ?? 100}"/>
+            </div>
+            <div class="tc-setting-row">
+              <div class="tc-setting-row-text"><div class="tc-setting-row-title">Показывать телеметрию потока (FPS, Мбит/с, мс)</div></div>
+              <label class="tc-switch tc-switch-blurple"><input id="tc-hdset-stats" type="checkbox" ${vwCfg.showStats !== false ? "checked" : ""}/><span class="tc-switch-slider"></span></label>
+            </div>
+            <div style="border-top:1px solid var(--tc-border);padding-top:10px;font-weight:700;font-size:13px;color:#fff">Свой TURN-сервер (опционально для жёсткого NAT)</div>
+            <input id="tc-hdset-turn" class="tc-input" placeholder="turn:example.com:3478 (оставьте пустым для авто P2P)" value="${esc(nwCfg.customTurnUrl || "")}"/>
             <div style="display:flex;gap:8px">
-              <input id="tc-hdset-turnu" class="tc-input" placeholder="Логин TURN" value="${esc(hp.customTurnUser || "")}"/>
-              <input id="tc-hdset-turnp" class="tc-input" type="password" placeholder="Пароль TURN" value="${esc(hp.customTurnPass || "")}"/>
+              <input id="tc-hdset-turnu" class="tc-input" placeholder="Логин TURN" value="${esc(nwCfg.customTurnUser || "")}"/>
+              <input id="tc-hdset-turnp" class="tc-input" type="password" placeholder="Пароль TURN" value="${esc(nwCfg.customTurnPass || "")}"/>
             </div>
           </div>
         `;
@@ -7181,7 +7580,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.1.5")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.2.0")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -7308,7 +7707,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.5")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.2.0")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
@@ -7404,6 +7803,13 @@
           this.toast(`Профиль: ${b.textContent.trim()}`, "info");
         };
       });
+      const setVfxEnabledChk = root.querySelector("#tc-set-vfx-enabled");
+      if (setVfxEnabledChk) {
+        setVfxEnabledChk.onchange = async () => {
+          await NS.Sync.setVoiceFxEnabled(setVfxEnabledChk.checked);
+          this.renderSettings();
+        };
+      }
       const setVfxDd = root.querySelector("#tc-set-vfx-dd");
       const setVfxBtn = root.querySelector("#tc-set-vfx-btn");
       const setVfxLbl = root.querySelector("#tc-set-vfx-lbl");
@@ -7631,6 +8037,8 @@
           this.renderSettings();
         };
       });
+      const ovlStyle = root.querySelector("#tc-ovl-style");
+      if (ovlStyle) ovlStyle.onchange = () => NS.Sync.updateOverlayConfig({ style: ovlStyle.value });
       const ovlMode = root.querySelector("#tc-ovl-mode");
       if (ovlMode) ovlMode.onchange = () => NS.Sync.updateOverlayConfig({ displayMode: ovlMode.value });
       const ovlSize = root.querySelector("#tc-ovl-size");
@@ -7844,56 +8252,82 @@
       };
 
       if (NS.HdRtc) {
-        const bindSel = (sel, key, num = false) => {
-          const el = root.querySelector(sel);
-          if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: num ? parseInt(el.value, 10) : el.value });
+        const updateEng = (eng, key, val) => {
+          if (typeof NS.HdRtc.updateEnginePrefs === "function") NS.HdRtc.updateEnginePrefs(eng, { [key]: val });
+          else NS.HdRtc.updatePrefs({ [key]: val });
         };
-        const bindChk = (sel, key) => {
+        const bindEngSel = (eng, sel, key, num = false) => {
           const el = root.querySelector(sel);
-          if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: el.checked });
+          if (el) el.onchange = () => updateEng(eng, key, num ? parseInt(el.value, 10) : el.value);
         };
-        const bindRng = (sel, valSel, key, div = 1, signed = false) => {
+        const bindEngChk = (eng, sel, key) => {
+          const el = root.querySelector(sel);
+          if (el) el.onchange = () => updateEng(eng, key, el.checked);
+        };
+        const bindEngRng = (eng, sel, valSel, key, div = 1, signed = false) => {
           const el = root.querySelector(sel);
           if (el) el.oninput = () => {
             const v = parseInt(el.value, 10) || 0;
-            NS.HdRtc.updatePrefs({ [key]: v });
+            updateEng(eng, key, v);
             const lbl = root.querySelector(valSel);
             const disp = div > 1 ? Math.round(v / div) : v;
             if (lbl) lbl.textContent = (signed && disp > 0 ? `+${disp}` : String(disp));
             this.applyHdVisualFilters();
           };
         };
-        bindSel("#tc-hdset-mode", "streamMode");
-        bindSel("#tc-hdset-preset", "preset");
-        bindSel("#tc-hdset-fps", "fps", true);
-        bindSel("#tc-hdset-codec", "codec");
-        bindSel("#tc-hdset-hint", "contentHint");
-        bindSel("#tc-hdset-abr", "audioBitrate", true);
-        bindChk("#tc-hdset-cursor", "showCursor");
-        bindChk("#tc-hdset-audio", "audio");
-        bindChk("#tc-hdset-stats", "showStats");
-        bindRng("#tc-hdset-br", "#tc-hdset-br-v", "bitrate", 1000, false);
-        bindRng("#tc-hdset-sh", "#tc-hdset-sh-v", "sharpness", 1, false);
-        bindRng("#tc-hdset-brt", "#tc-hdset-brt-v", "brightness", 1, true);
-        bindRng("#tc-hdset-ct", "#tc-hdset-ct-v", "contrast", 1, true);
-        bindRng("#tc-hdset-sat", "#tc-hdset-sat-v", "saturation", 1, true);
-        bindRng("#tc-hdset-svol", "#tc-hdset-svol-v", "streamVolume", 1, false);
+        const modeSel = root.querySelector("#tc-hdset-mode");
+        if (modeSel) modeSel.onchange = () => NS.HdRtc.updatePrefs({ defaultEngine: modeSel.value, streamMode: modeSel.value });
+
+        const hdPresetSel = root.querySelector("#tc-hdset-preset");
+        if (hdPresetSel) {
+          hdPresetSel.onchange = () => {
+            const v = hdPresetSel.value;
+            const isNat = v === "native60";
+            updateEng("hd", "preset", v);
+            if (isNat && Number(NS.HdRtc.prefs?.hd?.bitrate || 0) < 40000) {
+              updateEng("hd", "bitrate", 50000);
+            }
+            this.renderSettings();
+          };
+        }
+        bindEngSel("hd", "#tc-hdset-fps", "fps", true);
+        bindEngSel("hd", "#tc-hdset-codec", "codec");
+        bindEngSel("hd", "#tc-hdset-hint", "contentHint");
+        bindEngSel("hd", "#tc-hdset-abr", "audioBitrate", true);
+        bindEngChk("hd", "#tc-hdset-cursor", "showCursor");
+        bindEngChk("hd", "#tc-hdset-audio", "audio");
+        bindEngRng("hd", "#tc-hdset-br", "#tc-hdset-br-v", "bitrate", 1000, false);
+
+        bindEngSel("interactive", "#tc-intset-acc", "accessMode");
+        bindEngSel("interactive", "#tc-intset-qual", "quality");
+        bindEngChk("interactive", "#tc-intset-kb", "allowKeyboard");
+        bindEngChk("interactive", "#tc-intset-safe", "blockDangerousKeys");
+        bindEngChk("interactive", "#tc-intset-cur", "showRemoteCursor");
+        bindEngChk("interactive", "#tc-intset-clip", "allowClipboard");
+        bindEngChk("interactive", "#tc-intset-aud", "audio");
+
+        bindEngChk("viewer", "#tc-hdset-stats", "showStats");
+        bindEngRng("viewer", "#tc-hdset-sh", "#tc-hdset-sh-v", "sharpness", 1, false);
+        bindEngRng("viewer", "#tc-hdset-brt", "#tc-hdset-brt-v", "brightness", 1, true);
+        bindEngRng("viewer", "#tc-hdset-ct", "#tc-hdset-ct-v", "contrast", 1, true);
+        bindEngRng("viewer", "#tc-hdset-sat", "#tc-hdset-sat-v", "saturation", 1, true);
+        bindEngRng("viewer", "#tc-hdset-svol", "#tc-hdset-svol-v", "streamVolume", 1, false);
         const svolEl = root.querySelector("#tc-hdset-svol");
         if (svolEl) {
           svolEl.ondblclick = () => {
             svolEl.value = 100;
-            NS.HdRtc.updatePrefs({ streamVolume: 100 });
+            updateEng("viewer", "streamVolume", 100);
             const lbl = root.querySelector("#tc-hdset-svol-v");
             if (lbl) lbl.textContent = "100";
           };
         }
-        const bindTxt = (sel, key) => {
+        const bindNetTxt = (sel, key) => {
           const el = root.querySelector(sel);
-          if (el) el.onchange = () => NS.HdRtc.updatePrefs({ [key]: el.value.trim() });
+          if (el) el.onchange = () => updateEng("network", key, el.value.trim());
         };
-        bindTxt("#tc-hdset-turn", "customTurnUrl");
-        bindTxt("#tc-hdset-turnu", "customTurnUser");
-        bindTxt("#tc-hdset-turnp", "customTurnPass");
+        bindNetTxt("#tc-hdset-turn", "customTurnUrl");
+        bindNetTxt("#tc-hdset-turnu", "customTurnUser");
+        bindNetTxt("#tc-hdset-turnp", "customTurnPass");
       }
 
       const refStats = root.querySelector("#tc-about-refresh-stats");
@@ -7961,8 +8395,44 @@
     return true;
   }
 
+  let _lastAuthId = null;
+  let _unauthSince = 0;
+  function handleAccountSwitchIfNeeded() {
+    const st = NS.Api.getState();
+    const authId = st && st.authId ? String(st.authId) : null;
+    if (!authId) return;
+    if (_lastAuthId && _lastAuthId !== authId) {
+      try {
+        if (NS.Sync) {
+          NS.Sync.stopMicVad();
+          NS.Sync.channelCache && NS.Sync.channelCache.clear();
+          NS.Sync.fetchedChats && NS.Sync.fetchedChats.clear();
+          NS.Sync.fetchedMessagesByChat && NS.Sync.fetchedMessagesByChat.clear();
+          NS.Sync._knownConsoleChatIds && NS.Sync._knownConsoleChatIds.clear();
+          NS.Sync._batchMutedConsoles && NS.Sync._batchMutedConsoles.clear();
+          NS.Sync.activeChannelId = null;
+        }
+        if (NS.VoiceFx) NS.VoiceFx.stopAll();
+        if (NS.HdRtc) NS.HdRtc.stopAll();
+        if (NS.UI) {
+          NS.UI.openDmTabs = [];
+          NS.UI.activeRightChatKey = "channel";
+          NS.UI._lastRailHtml = "";
+          NS.UI._lastSidebarHtml = "";
+          NS.UI._lastStageHdrHtml = "";
+          NS.UI._lastStageBodyHtml = "";
+          NS.UI._lastChatTabsHtml = "";
+        }
+        if (NS.Sync && typeof NS.Sync.refreshAll === "function") NS.Sync.refreshAll();
+      } catch {}
+    }
+    _lastAuthId = authId;
+  }
+
   function mountKimerraSession() {
     NS.Api.nativeAuthReady();
+    handleAccountSwitchIfNeeded();
+    _unauthSince = 0;
     if (!document.getElementById("tc-guild-rail")) {
       NS.Sync.init();
       NS.UI.mount();
@@ -7970,6 +8440,29 @@
       document.body.classList.add("tc-active");
       NS.UI.render();
     }
+  }
+
+  function startAuthWatchdog() {
+    if (window.__tcAuthWatchStarted) return;
+    window.__tcAuthWatchStarted = true;
+    setInterval(() => {
+      const authNow = isTelemostAuthenticated();
+      if (authNow) {
+        _unauthSince = 0;
+        if (!document.getElementById("tc-guild-rail") || (!document.body.classList.contains("tc-active") && !NS.UI.classicMode)) {
+          mountKimerraSession();
+        } else {
+          handleAccountSwitchIfNeeded();
+        }
+      } else {
+        if (!_unauthSince) _unauthSince = Date.now();
+        if (Date.now() - _unauthSince >= 3000 && document.body.classList.contains("tc-active") && !NS.UI.classicMode) {
+          document.body.classList.remove("tc-active");
+          NS.Api.nativeDock({ enabled: false, occluded: false }).catch(() => {});
+          NS.UI.forceSyncDockNow();
+        }
+      }
+    }, 1000);
   }
 
   function boot() {
@@ -7982,30 +8475,10 @@
       if (isTelemostAuthenticated()) {
         clearInterval(timer);
         mountKimerraSession();
-        setInterval(() => {
-          const authNow = isTelemostAuthenticated();
-          if (authNow) {
-            if (!document.getElementById("tc-guild-rail") || (!document.body.classList.contains("tc-active") && !NS.UI.classicMode)) {
-              mountKimerraSession();
-            }
-          } else if (document.body.classList.contains("tc-active") && !NS.UI.classicMode) {
-            document.body.classList.remove("tc-active");
-            NS.UI.forceSyncDockNow();
-          }
-        }, 1200);
+        startAuthWatchdog();
       } else if (attempts > 300) {
         clearInterval(timer);
-        setInterval(() => {
-          const authNow = isTelemostAuthenticated();
-          if (authNow) {
-            if (!document.getElementById("tc-guild-rail") || (!document.body.classList.contains("tc-active") && !NS.UI.classicMode)) {
-              mountKimerraSession();
-            }
-          } else if (document.body.classList.contains("tc-active") && !NS.UI.classicMode) {
-            document.body.classList.remove("tc-active");
-            NS.UI.forceSyncDockNow();
-          }
-        }, 800);
+        startAuthWatchdog();
       }
     }, 300);
   }

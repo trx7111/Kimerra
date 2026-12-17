@@ -290,6 +290,7 @@ struct PortableInternal {
     uint64_t appExeSize = 0;
     FILETIME appExeMtime{};
     bool hadHostTelemost = false;
+    bool hadWinToastKey = false;
 };
 
 PortableInternal g_pi;
@@ -566,6 +567,47 @@ bool extractFlushExeAndLaunch(const std::wstring& cfgPath) {
     return false;
 }
 
+static bool hasAnyYandexWinToastKey() {
+    HKEY hRoot = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\AppUserModelId", 0, KEY_READ, &hRoot) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool found = false;
+    wchar_t name[256]{};
+    DWORD nameLen = 256, idx = 0;
+    while (RegEnumKeyExW(hRoot, idx, name, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+        if (_wcsnicmp(name, L"Yandex.Telemost", 15) == 0) {
+            found = true;
+            break;
+        }
+        ++idx;
+        nameLen = 256;
+    }
+    RegCloseKey(hRoot);
+    return found;
+}
+
+static void cleanYandexWinToastKeys() {
+    HKEY hRoot = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\AppUserModelId", 0, KEY_READ | KEY_WRITE, &hRoot) != ERROR_SUCCESS) {
+        return;
+    }
+    std::vector<std::wstring> toDel;
+    wchar_t name[256]{};
+    DWORD nameLen = 256, idx = 0;
+    while (RegEnumKeyExW(hRoot, idx, name, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+        if (_wcsnicmp(name, L"Yandex.Telemost", 15) == 0) {
+            toDel.emplace_back(name);
+        }
+        ++idx;
+        nameLen = 256;
+    }
+    for (const auto& k : toDel) {
+        RegDeleteTreeW(hRoot, k.c_str());
+    }
+    RegCloseKey(hRoot);
+}
+
 } // namespace
 
 bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string& outErr) {
@@ -650,6 +692,7 @@ bool initPortableRuntime(HINSTANCE, HICON, PortableSession& session, std::string
     updateSplash(splash, 92, L"\u0418\u0437\u043e\u043b\u044f\u0446\u0438\u044f \u043e\u043a\u0440\u0443\u0436\u0435\u043d\u0438\u044f (Zero-Trace)...");
 
     // Snapshot host registry & prepare isolated portable registry
+    g_pi.hadWinToastKey = hasAnyYandexWinToastKey();
     g_pi.hostRegBackup = sandbox + L"\\host_reg.bin";
     bool hostRegExisted = prt::saveRegistryTreeToFile(HKEY_CURRENT_USER, L"Software\\Yandex\\Telemost", g_pi.hostRegBackup);
     g_pi.hostRunVal = readRunKeyValue();
@@ -781,30 +824,50 @@ void hidePortableClosingSplash() {
     }
 }
 
-bool readPortableGpuAccel(const PortableSession& session) {
-    if (session.profileDir.empty()) return true;
+static std::string readPortableLauncherJson(const PortableSession& session) {
+    if (session.profileDir.empty()) return {};
     std::wstring cfg = session.profileDir + L"\\kimerra_launcher.json";
     HANDLE hf = CreateFileW(cfg.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) return true;
-    char buf[512]{};
+    if (hf == INVALID_HANDLE_VALUE) return {};
+    char buf[1024]{};
     DWORD rd = 0;
     ReadFile(hf, buf, sizeof(buf) - 1, &rd, nullptr);
     CloseHandle(hf);
-    if (rd == 0) return true;
-    return extractJsonBool(std::string(buf, rd), "gpuAccel", true);
+    return (rd > 0) ? std::string(buf, rd) : std::string();
 }
 
-bool writePortableGpuAccel(const PortableSession& session, bool enabled) {
+static bool writePortableLauncherJson(const PortableSession& session, bool gpuAccel, bool blockYmNotifs) {
     if (session.profileDir.empty()) return false;
     prt::ensureDirectoryTree(session.profileDir);
     std::wstring cfg = session.profileDir + L"\\kimerra_launcher.json";
-    std::string body = std::string("{\"gpuAccel\":") + (enabled ? "true" : "false") + "}";
+    std::string body = std::string("{\"gpuAccel\":") + (gpuAccel ? "true" : "false") +
+                       ",\"blockYmNotifs\":" + (blockYmNotifs ? "true" : "false") + "}";
     HANDLE hf = CreateFileW(cfg.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return false;
     DWORD wr = 0;
     BOOL ok = WriteFile(hf, body.data(), static_cast<DWORD>(body.size()), &wr, nullptr) && wr == body.size();
     CloseHandle(hf);
     return ok != FALSE;
+}
+
+bool readPortableGpuAccel(const PortableSession& session) {
+    std::string raw = readPortableLauncherJson(session);
+    if (raw.empty()) return true;
+    return extractJsonBool(raw, "gpuAccel", true);
+}
+
+bool writePortableGpuAccel(const PortableSession& session, bool enabled) {
+    return writePortableLauncherJson(session, enabled, readPortableBlockYmNotif(session));
+}
+
+bool readPortableBlockYmNotif(const PortableSession& session) {
+    std::string raw = readPortableLauncherJson(session);
+    if (raw.empty()) return true;
+    return extractJsonBool(raw, "blockYmNotifs", true);
+}
+
+bool writePortableBlockYmNotif(const PortableSession& session, bool blocked) {
+    return writePortableLauncherJson(session, readPortableGpuAccel(session), blocked);
 }
 
 static bool writeBinaryBlob(const std::wstring& path, const std::vector<uint8_t>& data) {
@@ -944,12 +1007,12 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
             return false;
         };
 
-        auto findRunningTelemostInstaller = [&]() -> bool {
+        auto findRunningTelemostInstaller = [&]() -> int {
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snap == INVALID_HANDLE_VALUE) return false;
+            if (snap == INVALID_HANDLE_VALUE) return 0;
             PROCESSENTRY32W pe{};
             pe.dwSize = sizeof(pe);
-            bool found = false;
+            int found = 0;
             bool evidence = hasTelemostInstallEvidence();
             if (Process32FirstW(snap, &pe)) {
                 do {
@@ -958,14 +1021,13 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
                         exe.find(L"telemostsetup") != std::wstring::npos ||
                         exe == L"service_update.exe" ||
                         exe == L"yandextelemostupdateservice.exe") {
-                        found = true;
+                        found = 2;
                         break;
                     }
                     if (exe == L"msiexec.exe" && evidence) {
                         DWORD procSess = 0;
                         if (ProcessIdToSessionId(pe.th32ProcessID, &procSess) && procSess == mySessionId) {
-                            found = true;
-                            break;
+                            found = 1;
                         }
                     }
                 } while (Process32NextW(snap, &pe));
@@ -974,14 +1036,19 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
             return found;
         };
 
-        if (findRunningTelemostInstaller()) {
+        int instKind = findRunningTelemostInstaller();
+        if (instKind > 0) {
             updatePortableClosingSplash(32, L"\u041e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u044f \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0430 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...");
+            DWORD maxWaitMs = (instKind == 2) ? 15000 : 2500;
             DWORD waitStart = GetTickCount();
-            while (GetTickCount() - waitStart < 25000 && findRunningTelemostInstaller()) {
+            while (GetTickCount() - waitStart < maxWaitMs) {
+                int curKind = findRunningTelemostInstaller();
+                if (curKind == 0) break;
+                if (curKind == 2) maxWaitMs = 15000;
                 DWORD elapsed = GetTickCount() - waitStart;
-                int wpct = 32 + static_cast<int>((elapsed * 6) / 25000);
+                int wpct = 32 + static_cast<int>((elapsed * 6) / maxWaitMs);
                 updatePortableClosingSplash(wpct, L"\u041e\u0436\u0438\u0434\u0430\u043d\u0438\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u044f \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0430 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...");
-                Sleep(350);
+                Sleep(250);
             }
         }
 
@@ -1031,7 +1098,7 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
                     L"vcruntime140.dll", L"vcruntime140_1.dll", L"vcruntime140_threads.dll",
                     L"msvcp140.dll", L"msvcp140_1.dll", L"msvcp140_2.dll",
                     L"msvcp140_atomic_wait.dll", L"msvcp140_codecvt_ids.dll",
-                    L"concrt140.dll", L"ucrtbase.dll", L"d3dcompiler_47.dll"
+                    L"concrt140.dll", L"d3dcompiler_47.dll"
                 }) {
                 std::wstring dstDll = dstDir + L"\\" + dll;
                 std::wstring srcDll = session.appDir + L"\\" + dll;
@@ -1140,6 +1207,7 @@ void finalizePortableRuntime(PortableSession& session, bool relaunchAfterFlush, 
     prt::restoreRegistryTreeFromFile(HKEY_CURRENT_USER, L"Software\\Yandex\\Telemost", g_pi.hostRegBackup);
     deleteKeyIfEmpty(HKEY_CURRENT_USER, L"Software\\Yandex");
     restoreRunKeyValue(g_pi.hostRunVal);
+    if (!g_pi.hadWinToastKey) cleanYandexWinToastKeys();
 
     updatePortableClosingSplash(96, L"\u041e\u0447\u0438\u0441\u0442\u043a\u0430 \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u044b\u0445 \u0444\u0430\u0439\u043b\u043e\u0432...");
     if (relaunchAfterFlush) {
@@ -1272,7 +1340,8 @@ std::string getPortableTelemostVersion(const PortableSession& session) {
 
 std::string checkTelemostPortableUpdate(const PortableSession& session) {
     std::string curVer = getPortableTelemostVersion(session);
-    HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.6.4.10616", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    std::wstring ua = L"YandexTelemost/" + utf8ToWide(curVer.empty() ? "3.9.3.10846" : curVer);
+    HINTERNET hSess = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) {
         return std::string("{\"ok\":false,\"isPortable\":true,\"currentVersion\":") + jsonEscape(curVer) + ",\"error\":\"winhttp_init_failed\"}";
     }
@@ -1365,7 +1434,8 @@ std::string startTelemostPortableUpdate(
 
     std::wstring sandbox = session.sandboxDir;
     std::wstring appDir = session.appDir;
-    g_tmUpd.worker = std::thread([sandbox, appDir, downloadUrl, expectedSha256, requestRestart]() {
+    std::string curVer = getPortableTelemostVersion(session);
+    g_tmUpd.worker = std::thread([sandbox, appDir, curVer, downloadUrl, expectedSha256, requestRestart]() {
         std::wstring updDir = sandbox + L"\\tm_upd";
         auto fail = [&](const std::string& msg) {
             prt::deleteDirRecursiveSafe(updDir);
@@ -1391,7 +1461,8 @@ std::string startTelemostPortableUpdate(
         if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
             return fail("Некорректный URL установщика");
         }
-        HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.6.4.10616", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        std::wstring ua = L"YandexTelemost/" + utf8ToWide(curVer.empty() ? "3.9.3.10846" : curVer);
+        HINTERNET hSess = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
         if (!hSess) return fail("Ошибка WinHTTP");
         WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
         DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -1507,7 +1578,7 @@ std::string startTelemostPortableUpdate(
                 L"vcruntime140.dll", L"vcruntime140_1.dll", L"vcruntime140_threads.dll",
                 L"msvcp140.dll", L"msvcp140_1.dll", L"msvcp140_2.dll",
                 L"msvcp140_atomic_wait.dll", L"msvcp140_codecvt_ids.dll",
-                L"concrt140.dll", L"ucrtbase.dll", L"d3dcompiler_47.dll"
+                L"concrt140.dll", L"d3dcompiler_47.dll"
             }) {
             std::wstring dstDll = foundDir + L"\\" + dll;
             std::wstring srcDll = appDir + L"\\" + dll;

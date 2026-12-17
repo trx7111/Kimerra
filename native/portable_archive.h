@@ -401,15 +401,19 @@ inline void collectFilesRecursive(
 inline bool shouldIncludeTrimmedTelemostRuntime(const std::string& relLower) {
     if (relLower == "telecord.exe" || relLower == "yantrixcord.exe" || relLower == "portableyantrixcord.exe" ||
         relLower == "kimerra.exe" || relLower == "kimerraportable.exe" || relLower == "kimerraportablestub.exe") return false;
-    if (relLower == "yandextelemostupdateservice.exe" || relLower == "service_update.exe" || relLower == "updater.exe") return false;
+    if (relLower == "yandextelemostupdateservice.exe" || relLower == "service_update.exe" ||
+        relLower == "updater.exe" || relLower == "crashpad_handler.exe") return false;
+    if (relLower == "ucrtbase.dll" || relLower.rfind("api-ms-win-", 0) == 0) return false;
     if (relLower.rfind("yandex\\telemetry", 0) == 0 || relLower == ".kimerra_build_cwd") return false;
     if (relLower == "qmltooling" || relLower.rfind("qmltooling\\", 0) == 0) return false;
     if (relLower == "resources\\qtwebengine_devtools_resources.pak") return false;
     if (relLower == "qtwebengine_dictionaries\\tr-tr.bdic") return false;
     // Verified zero static imports: DirectML is delay-loaded by onnxruntime (falls back cleanly to CPU / system DirectML),
-    // dxcompiler/dxil are DirectML shader compilers only, and Qt6Pdf is completely unreferenced by Telemost.
+    // dxcompiler/dxil are DirectML shader compilers only, and Qt6Pdf / exotic image plugins are unreferenced by Telemost.
     if (relLower == "directml.dll" || relLower == "dxcompiler.dll" || relLower == "dxil.dll" ||
-        relLower == "qt6pdf.dll" || relLower == "imageformats\\qpdf.dll") return false;
+        relLower == "qt6pdf.dll" || relLower == "imageformats\\qpdf.dll" ||
+        relLower == "imageformats\\qtiff.dll" || relLower == "imageformats\\qicns.dll" ||
+        relLower == "imageformats\\qtga.dll" || relLower == "imageformats\\qwbmp.dll") return false;
     if (relLower.rfind("translations\\qtwebengine_locales\\", 0) == 0) {
         std::string fname = relLower.substr(std::strlen("translations\\qtwebengine_locales\\"));
         if (fname != "ru.pak" && fname != "en-us.pak" && fname != "en-gb.pak") return false;

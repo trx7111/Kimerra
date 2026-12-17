@@ -5,12 +5,15 @@
 
   const DEFAULT_PREFS = {
     streamMode: "hd",      // hd | interactive | telemost
+    defaultEngine: "hd",   // telemost | hd | interactive
     sourceId: "",          // last chosen monitor/window
     preset: "fhd60",       // hd60 | fhd60 | qhd60 | native60
     fps: 60,               // 30 | 60
-    bitrate: 15000,        // kbps (4000..35000)
+    bitrate: 15000,        // kbps (4000..80000)
     codec: "H264",         // auto | H264 | VP9 | AV1 (DXGI)
     contentHint: "motion", // motion (игры 60 FPS) | detail (текст)
+    qualityMode: "balanced",
+    nativeQuality: false,
     audio: true,
     audioBitrate: 256,     // 128 | 192 | 256 | 320 kbps
     showCursor: true,
@@ -21,20 +24,69 @@
     streamVolume: 100,     // 0..200 (%)
     showStats: true,
     interactiveAccess: "request",     // request | open | view_only
-    interactiveQuality: "balanced",   // best | balanced | low_latency
+    interactiveQuality: "balanced",   // native | best | balanced | low_latency
     interactiveKeyboard: true,
     interactiveBlockDangerous: true,
     interactiveShowCursor: true,
     interactiveClipboard: false,
     customTurnUrl: "",
     customTurnUser: "",
-    customTurnPass: ""
+    customTurnPass: "",
+    standard: {
+      preset: "fhd60",
+      fps: 60,
+      audio: true,
+      contentHint: "motion"
+    },
+    hd: {
+      preset: "fhd60",
+      fps: 60,
+      bitrate: 15000,
+      codec: "H264",
+      contentHint: "motion",
+      qualityMode: "balanced",
+      nativeQuality: false,
+      audio: true,
+      audioBitrate: 256,
+      showCursor: true
+    },
+    interactive: {
+      quality: "balanced",
+      accessMode: "request",
+      fps: 60,
+      bitrate: 14000,
+      qualityMode: "balanced",
+      nativeQuality: false,
+      contentHint: "motion",
+      audio: true,
+      audioBitrate: 256,
+      allowKeyboard: true,
+      blockDangerousKeys: true,
+      showRemoteCursor: true,
+      allowClipboard: false,
+      viewMode: "contain",
+      scalePct: 100
+    },
+    viewer: {
+      sharpness: 0,
+      brightness: 0,
+      contrast: 0,
+      saturation: 0,
+      streamVolume: 100,
+      showStats: true
+    },
+    network: {
+      customTurnUrl: "",
+      customTurnUser: "",
+      customTurnPass: ""
+    }
   };
 
   const INTERACTIVE_QUALITY = {
-    best:        { preset: "qhd60", fps: 60, bitrate: 18000, contentHint: "detail" },
-    balanced:    { preset: "fhd60", fps: 60, bitrate: 10000, contentHint: "motion" },
-    low_latency: { preset: "hd60",  fps: 60, bitrate: 6000,  contentHint: "motion" }
+    native:      { preset: "native60", fps: 60, bitrate: 50000, contentHint: "detail", nativeQuality: true, label: "Нативное (Макс.)" },
+    best:        { preset: "qhd60",    fps: 60, bitrate: 22000, contentHint: "detail", nativeQuality: false },
+    balanced:    { preset: "fhd60",    fps: 60, bitrate: 14000, contentHint: "motion", nativeQuality: false },
+    low_latency: { preset: "hd60",     fps: 60, bitrate: 6000,  contentHint: "motion", nativeQuality: false }
   };
 
   const PRESETS = {
@@ -120,7 +172,7 @@
     const out = [];
     let inVideo = false;
     let videoBwInjected = false;
-    const vKbps = Math.max(2500, Math.min(35000, parseInt(videoKbps, 10) || 15000));
+    const vKbps = Math.max(2500, Math.min(80000, parseInt(videoKbps, 10) || 15000));
     const startKbps = Math.min(vKbps, Math.max(8000, Math.round(vKbps * 0.75)));
     const bwParams = `x-google-min-bitrate=3000;x-google-start-bitrate=${startKbps};x-google-max-bitrate=${vKbps}`;
     const videoCodecPts = new Set();
@@ -173,21 +225,69 @@
     constructor() {
       let saved = {};
       try {
-        const rawV8 = localStorage.getItem("tc_hd_prefs_v8");
-        if (rawV8) {
-          saved = JSON.parse(rawV8);
+        const rawV9 = localStorage.getItem("tc_hd_prefs_v9");
+        if (rawV9) {
+          saved = JSON.parse(rawV9) || {};
         } else {
-          const rawV7 = localStorage.getItem("tc_hd_prefs_v7");
-          if (rawV7) {
-            const p7 = JSON.parse(rawV7) || {};
-            const keepKeys = ["preset", "fps", "bitrate", "codec", "contentHint", "audio", "audioBitrate", "showCursor", "showStats", "customTurnUrl", "customTurnUser", "customTurnPass"];
-            for (const k of keepKeys) {
-              if (p7[k] !== undefined) saved[k] = p7[k];
+          const rawV8 = localStorage.getItem("tc_hd_prefs_v8");
+          if (rawV8) {
+            saved = JSON.parse(rawV8) || {};
+          } else {
+            const rawV7 = localStorage.getItem("tc_hd_prefs_v7");
+            if (rawV7) {
+              const p7 = JSON.parse(rawV7) || {};
+              const keepKeys = ["preset", "fps", "bitrate", "codec", "contentHint", "audio", "audioBitrate", "showCursor", "showStats", "customTurnUrl", "customTurnUser", "customTurnPass"];
+              for (const k of keepKeys) {
+                if (p7[k] !== undefined) saved[k] = p7[k];
+              }
             }
           }
         }
       } catch {}
-      this.prefs = { ...DEFAULT_PREFS, ...(saved || {}) };
+      this.prefs = {
+        ...DEFAULT_PREFS,
+        ...(saved || {}),
+        standard: { ...DEFAULT_PREFS.standard, ...((saved && saved.standard) || {}) },
+        hd: { ...DEFAULT_PREFS.hd, ...((saved && saved.hd) || {}) },
+        interactive: { ...DEFAULT_PREFS.interactive, ...((saved && saved.interactive) || {}) },
+        viewer: { ...DEFAULT_PREFS.viewer, ...((saved && saved.viewer) || {}) },
+        network: { ...DEFAULT_PREFS.network, ...((saved && saved.network) || {}) }
+      };
+      if (!saved || !saved.hd) {
+        this.prefs.hd.preset = this.prefs.preset || "fhd60";
+        this.prefs.hd.fps = this.prefs.fps || 60;
+        this.prefs.hd.bitrate = this.prefs.bitrate || 15000;
+        this.prefs.hd.codec = this.prefs.codec || "H264";
+        this.prefs.hd.contentHint = this.prefs.contentHint || "motion";
+        this.prefs.hd.audio = this.prefs.audio !== false;
+        this.prefs.hd.audioBitrate = this.prefs.audioBitrate || 256;
+        this.prefs.hd.showCursor = this.prefs.showCursor !== false;
+      }
+      if (!saved || !saved.interactive) {
+        this.prefs.interactive.quality = this.prefs.interactiveQuality || "balanced";
+        this.prefs.interactive.accessMode = this.prefs.interactiveAccess || "request";
+        this.prefs.interactive.allowKeyboard = this.prefs.interactiveKeyboard !== false;
+        this.prefs.interactive.blockDangerousKeys = this.prefs.interactiveBlockDangerous !== false;
+        this.prefs.interactive.showRemoteCursor = this.prefs.interactiveShowCursor !== false;
+        this.prefs.interactive.allowClipboard = !!this.prefs.interactiveClipboard;
+      }
+      if (!saved || !saved.viewer) {
+        this.prefs.viewer.sharpness = Number(this.prefs.sharpness || 0);
+        this.prefs.viewer.brightness = Number(this.prefs.brightness || 0);
+        this.prefs.viewer.contrast = Number(this.prefs.contrast || 0);
+        this.prefs.viewer.saturation = Number(this.prefs.saturation || 0);
+        this.prefs.viewer.streamVolume = Number(this.prefs.streamVolume ?? 100);
+        this.prefs.viewer.showStats = this.prefs.showStats !== false;
+      }
+      if (!saved || !saved.network) {
+        this.prefs.network.customTurnUrl = this.prefs.customTurnUrl || "";
+        this.prefs.network.customTurnUser = this.prefs.customTurnUser || "";
+        this.prefs.network.customTurnPass = this.prefs.customTurnPass || "";
+      }
+      if (saved && saved.streamMode && !saved.defaultEngine) {
+        this.prefs.defaultEngine = saved.streamMode;
+      }
+      this._syncPrefsMirror();
       this.listeners = new Set();
 
       // Capture / Streamer state
@@ -252,6 +352,8 @@
       this.grantedControllers = new Set(); // streamer: allowed viewerGuids
       this.pendingCtrlRequests = new Set();
       this.remoteCursors = new Map();      // streamer: viewerGuid -> { nx, ny, down, at }
+      this.controllerActivity = new Map(); // streamer: viewerGuid -> last input ts
+      this.hostMonitors = [];              // available host monitors/sources
       this.viewerCtrlDc = null;
       this.viewerCtrlFastDc = null;
       this.viewerCtrlGranted = false;
@@ -260,6 +362,10 @@
       this.viewerCtrlAllowKb = false;
       this.viewerCtrlAllowClip = false;
       this.viewerCtrlRequested = false;
+      this.viewerViewMode = (this.prefs.interactive && this.prefs.interactive.viewMode) || "contain";
+      this.viewerScalePct = Number((this.prefs.interactive && this.prefs.interactive.scalePct) || 100);
+      this.heldByViewer = new Set();       // client-tracked held keyboard keys
+      this._statsBusy = false;
       this._keepAliveCtx = null;
       this._keepAliveOsc = null;
       this._keepAliveGain = null;
@@ -303,16 +409,107 @@
       this._signalSender = fn;
     }
 
+    _syncPrefsMirror() {
+      const p = this.prefs;
+      const hd = p.hd || {};
+      const it = p.interactive || {};
+      const vw = p.viewer || {};
+      const nw = p.network || {};
+      p.preset = hd.preset || p.preset || "fhd60";
+      p.fps = hd.fps || p.fps || 60;
+      p.bitrate = hd.bitrate || p.bitrate || 15000;
+      p.codec = hd.codec || p.codec || "H264";
+      p.contentHint = hd.contentHint || p.contentHint || "motion";
+      p.qualityMode = hd.qualityMode || (p.preset === "native60" ? "native" : "balanced");
+      p.nativeQuality = !!(hd.nativeQuality || p.qualityMode === "native");
+      p.audio = hd.audio !== false;
+      p.audioBitrate = hd.audioBitrate || p.audioBitrate || 256;
+      p.showCursor = hd.showCursor !== false;
+
+      p.interactiveAccess = it.accessMode || p.interactiveAccess || "request";
+      p.interactiveQuality = it.quality || p.interactiveQuality || "balanced";
+      p.interactiveKeyboard = it.allowKeyboard !== false;
+      p.interactiveBlockDangerous = it.blockDangerousKeys !== false;
+      p.interactiveShowCursor = it.showRemoteCursor !== false;
+      p.interactiveClipboard = !!it.allowClipboard;
+
+      p.sharpness = Number(vw.sharpness ?? p.sharpness ?? 0);
+      p.brightness = Number(vw.brightness ?? p.brightness ?? 0);
+      p.contrast = Number(vw.contrast ?? p.contrast ?? 0);
+      p.saturation = Number(vw.saturation ?? p.saturation ?? 0);
+      p.streamVolume = Number(vw.streamVolume ?? p.streamVolume ?? 100);
+      p.showStats = vw.showStats !== false;
+
+      p.customTurnUrl = nw.customTurnUrl ?? p.customTurnUrl ?? "";
+      p.customTurnUser = nw.customTurnUser ?? p.customTurnUser ?? "";
+      p.customTurnPass = nw.customTurnPass ?? p.customTurnPass ?? "";
+    }
+
+    getEnginePrefs(engine) {
+      if (engine === "standard" || engine === "telemost") return { ...this.prefs.standard };
+      if (engine === "interactive") return { ...this.prefs.interactive };
+      if (engine === "viewer") return { ...this.prefs.viewer };
+      if (engine === "network") return { ...this.prefs.network };
+      return { ...this.prefs.hd };
+    }
+
+    updateEnginePrefs(engine, patch) {
+      const key = (engine === "telemost") ? "standard" : engine;
+      if (key && this.prefs[key] && typeof this.prefs[key] === "object") {
+        this.prefs[key] = { ...this.prefs[key], ...(patch || {}) };
+      }
+      if (key === "hd" && patch && patch.preset === "native60") {
+        this.prefs.hd.qualityMode = "native";
+        this.prefs.hd.nativeQuality = true;
+      } else if (key === "hd" && patch && patch.preset && patch.preset !== "native60" && patch.nativeQuality === undefined) {
+        this.prefs.hd.qualityMode = "balanced";
+        this.prefs.hd.nativeQuality = false;
+      }
+      this.updatePrefs({});
+    }
+
     updatePrefs(patch) {
-      this.prefs = { ...this.prefs, ...(patch || {}) };
-      localStorage.setItem("tc_hd_prefs_v8", JSON.stringify(this.prefs));
-      if (patch && patch.streamVolume !== undefined) {
+      const next = { ...this.prefs, ...(patch || {}) };
+      if (patch) {
+        if (patch.standard) next.standard = { ...this.prefs.standard, ...patch.standard };
+        if (patch.hd) next.hd = { ...this.prefs.hd, ...patch.hd };
+        if (patch.interactive) next.interactive = { ...this.prefs.interactive, ...patch.interactive };
+        if (patch.viewer) next.viewer = { ...this.prefs.viewer, ...patch.viewer };
+        if (patch.network) next.network = { ...this.prefs.network, ...patch.network };
+
+        const hdMap = ["preset", "fps", "bitrate", "codec", "contentHint", "qualityMode", "nativeQuality", "audio", "audioBitrate", "showCursor"];
+        if (!(patch.interactive || patch.engine === "interactive")) {
+          for (const k of hdMap) {
+            if (patch[k] !== undefined) next.hd[k] = patch[k];
+          }
+        }
+        if (patch.interactiveAccess !== undefined) next.interactive.accessMode = patch.interactiveAccess;
+        if (patch.interactiveQuality !== undefined) next.interactive.quality = patch.interactiveQuality;
+        if (patch.interactiveKeyboard !== undefined) next.interactive.allowKeyboard = patch.interactiveKeyboard;
+        if (patch.interactiveBlockDangerous !== undefined) next.interactive.blockDangerousKeys = patch.interactiveBlockDangerous;
+        if (patch.interactiveShowCursor !== undefined) next.interactive.showRemoteCursor = patch.interactiveShowCursor;
+        if (patch.interactiveClipboard !== undefined) next.interactive.allowClipboard = patch.interactiveClipboard;
+
+        for (const k of ["sharpness", "brightness", "contrast", "saturation", "streamVolume", "showStats"]) {
+          if (patch[k] !== undefined) next.viewer[k] = patch[k];
+        }
+        for (const k of ["customTurnUrl", "customTurnUser", "customTurnPass"]) {
+          if (patch[k] !== undefined) next.network[k] = patch[k];
+        }
+        if (patch.streamMode !== undefined && patch.defaultEngine === undefined) {
+          next.defaultEngine = patch.streamMode;
+        }
+      }
+      this.prefs = next;
+      this._syncPrefsMirror();
+      localStorage.setItem("tc_hd_prefs_v9", JSON.stringify(this.prefs));
+      if (patch && (patch.streamVolume !== undefined || (patch.viewer && patch.viewer.streamVolume !== undefined))) {
         this.viewerMasterVol = Math.max(0, Math.min(2.0, (Number(this.prefs.streamVolume) ?? 100) / 100));
         this._applyGain();
       }
       if (this.localStream) {
         const vt = this.localStream.getVideoTracks()[0];
-        if (vt) vt.contentHint = this.prefs.contentHint || "motion";
+        if (vt) vt.contentHint = (this.streamInfo && this.streamInfo.contentHint) || this.prefs.contentHint || "motion";
       }
       if (this.streaming) {
         for (const pc of this.viewerPeers.values()) {
@@ -354,7 +551,7 @@
       if (!this.streaming || !this.videoWriter) return;
       try {
         if (this.needKeyframe && !isKey) return;
-        if (this.videoDecoder && this.videoDecoder.decodeQueueSize > 2 && !isKey) {
+        if (this.videoDecoder && this.videoDecoder.decodeQueueSize > 8 && !isKey) {
           this._droppedDeltaStreak++;
           if (this._droppedDeltaStreak > 10) {
             this.needKeyframe = true;
@@ -564,9 +761,10 @@
         }
       });
       decRef.dec = this.videoDecoder;
+      const isNativeDec = !!(this.streamInfo && this.streamInfo.nativeQuality);
       const cfg = {
         codec: codec || "avc1.4d401f",
-        optimizeForLatency: true,
+        optimizeForLatency: !isNativeDec,
         hardwareAcceleration: this._forceSwDecoder ? "prefer-software" : "no-preference"
       };
       if (description) cfg.description = description;
@@ -576,21 +774,42 @@
     async startCapture(chatId, myGuid, opts = {}) {
       await this.stopAll();
       const isInt = !!(opts && (opts.interactive || opts.engine === "interactive"));
-      const merged = { ...this.prefs, ...(opts || {}) };
+      const engineCfg = isInt ? (this.prefs.interactive || {}) : (this.prefs.hd || {});
+      const merged = { ...this.prefs, ...engineCfg, ...(opts || {}) };
       if (isInt) {
-        const qMeta = INTERACTIVE_QUALITY[merged.interactiveQuality] || INTERACTIVE_QUALITY.balanced;
+        const qKey = opts.interactiveQuality || opts.quality || merged.quality || merged.interactiveQuality || "balanced";
+        const qMeta = INTERACTIVE_QUALITY[qKey] || INTERACTIVE_QUALITY.balanced;
+        merged.interactiveQuality = qKey;
         merged.preset = opts.preset || qMeta.preset;
         merged.fps = typeof opts.fps === "number" ? opts.fps : qMeta.fps;
         merged.bitrate = typeof opts.bitrate === "number" ? opts.bitrate : qMeta.bitrate;
         merged.contentHint = opts.contentHint || qMeta.contentHint;
+        if (qMeta.nativeQuality) {
+          merged.nativeQuality = true;
+          merged.qualityMode = "native";
+        }
       }
-      this.updatePrefs(opts || {});
+      const isNativeQuality = !!(merged.nativeQuality || merged.qualityMode === "native" || merged.preset === "native60" || (isInt && merged.interactiveQuality === "native"));
+      if (isNativeQuality) {
+        merged.preset = "native60";
+        merged.qualityMode = "native";
+        merged.nativeQuality = true;
+        if (!opts.bitrate) merged.bitrate = Math.max(45000, Number(merged.bitrate) || 50000);
+        if (!opts.contentHint) merged.contentHint = "detail";
+      } else {
+        merged.qualityMode = merged.qualityMode || "balanced";
+        merged.nativeQuality = false;
+      }
+      if (opts && Object.keys(opts).length) {
+        if (isInt) this.updateEnginePrefs("interactive", { quality: merged.interactiveQuality || merged.quality || "balanced", accessMode: merged.interactiveAccess || merged.accessMode || "request", allowKeyboard: merged.interactiveKeyboard !== false && merged.allowKeyboard !== false, blockDangerousKeys: merged.interactiveBlockDangerous !== false && merged.blockDangerousKeys !== false, showRemoteCursor: merged.interactiveShowCursor !== false && merged.showRemoteCursor !== false, allowClipboard: !!(merged.interactiveClipboard || merged.allowClipboard), nativeQuality: isNativeQuality, qualityMode: merged.qualityMode, bitrate: merged.bitrate, fps: merged.fps });
+        else this.updateEnginePrefs("hd", { preset: merged.preset, fps: merged.fps, bitrate: merged.bitrate, codec: merged.codec, contentHint: merged.contentHint, audio: merged.audio !== false, audioBitrate: merged.audioBitrate, showCursor: merged.showCursor !== false, nativeQuality: isNativeQuality, qualityMode: merged.qualityMode });
+      }
 
       const p = PRESETS[merged.preset] || PRESETS.fhd60;
-      const w = typeof opts.w === "number" ? opts.w : p.w;
-      const h = typeof opts.h === "number" ? opts.h : p.h;
+      const w = isNativeQuality ? 0 : (typeof opts.w === "number" ? opts.w : p.w);
+      const h = isNativeQuality ? 0 : (typeof opts.h === "number" ? opts.h : p.h);
       const fps = Number(merged.fps) === 30 ? 30 : 60;
-      const bitrate = Math.max(4000, Math.min(35000, parseInt(merged.bitrate, 10) || 15000));
+      const bitrate = Math.max(4000, Math.min(80000, parseInt(merged.bitrate, 10) || (isNativeQuality ? 50000 : 15000)));
       const streamId = (isInt ? "ki" : "tc") + Math.random().toString(36).slice(2, 9);
 
       if (typeof MediaStreamTrackGenerator !== "function" || typeof VideoDecoder !== "function") {
@@ -608,14 +827,19 @@
         tracks.push(this.audioGen);
       }
 
+      const amRaw = merged.interactiveAccess || merged.accessMode || "request";
       const intMeta = isInt ? {
-        accessMode: (merged.interactiveAccess === "open" || merged.interactiveAccess === "view_only") ? merged.interactiveAccess : "request",
-        quality: merged.interactiveQuality || "balanced",
-        allowKeyboard: merged.interactiveKeyboard !== false,
-        blockDangerousKeys: merged.interactiveBlockDangerous !== false,
-        showRemoteCursor: merged.interactiveShowCursor !== false,
-        allowClipboard: !!merged.interactiveClipboard
+        accessMode: (amRaw === "open" || amRaw === "view_only") ? amRaw : "request",
+        quality: merged.interactiveQuality || merged.quality || "balanced",
+        allowKeyboard: merged.interactiveKeyboard !== false && merged.allowKeyboard !== false,
+        blockDangerousKeys: merged.interactiveBlockDangerous !== false && merged.blockDangerousKeys !== false,
+        showRemoteCursor: merged.interactiveShowCursor !== false && merged.showRemoteCursor !== false,
+        allowClipboard: !!(merged.interactiveClipboard || merged.allowClipboard)
       } : null;
+
+      const mRes = await NS.Api.nativeHdMonitors().catch(() => null);
+      this.hostMonitors = (mRes && Array.isArray(mRes.monitors)) ? mRes.monitors : [];
+      const activeSrc = opts.sourceId || merged.sourceId || "mon:0";
 
       this.localStream = new MediaStream(tracks);
       this.chatId = chatId;
@@ -638,17 +862,25 @@
         h,
         fps,
         bitrate,
+        audioBitrate: merged.audioBitrate || 256,
         codec: merged.codec || "H264",
+        contentHint: merged.contentHint || "motion",
+        qualityMode: merged.qualityMode,
+        nativeQuality: isNativeQuality,
         audio: !!merged.audio,
+        monitors: this.hostMonitors,
+        activeSourceId: activeSrc,
         interactive: intMeta
       };
 
       const res = await NS.Api.nativeHdStreamStart({
-        sourceId: opts.sourceId || merged.sourceId || "mon:0",
+        sourceId: activeSrc,
         width: w,
         height: h,
         fps,
         bitrateKbps: bitrate,
+        qualityMode: merged.qualityMode,
+        nativeQuality: isNativeQuality,
         audio: !!merged.audio,
         showCursor: merged.showCursor !== false
       });
@@ -668,11 +900,12 @@
       if (isInt && intMeta) {
         await NS.Api.nativeInteractiveState({
           enabled: true,
-          sourceId: opts.sourceId || merged.sourceId || "mon:0",
+          sourceId: activeSrc,
           allowKeyboard: intMeta.allowKeyboard,
           blockDangerous: intMeta.blockDangerousKeys,
           allowClipboard: intMeta.allowClipboard
         }).catch(() => {});
+        this._syncInteractiveToOverlay();
       } else {
         await NS.Api.nativeInteractiveState({ enabled: false }).catch(() => {});
       }
@@ -762,6 +995,8 @@
       this.viewerCtrlAllowKb = false;
       this.viewerCtrlAllowClip = false;
       this.viewerCtrlRequested = false;
+      this.hostMonitors = [];
+      this.heldByViewer.clear();
       this._viewerPendingIce = [];
       this._viewerLastDecoded = 0;
       this._viewerStallSec = 0;
@@ -788,8 +1023,12 @@
       pc.ontrack = (ev) => {
         try {
           if (ev.receiver) {
-            if ("playoutDelayHint" in ev.receiver) ev.receiver.playoutDelayHint = 0;
-            if ("jitterBufferTarget" in ev.receiver) ev.receiver.jitterBufferTarget = 0;
+            const eng = this.viewingInfo && this.viewingInfo.engine;
+            const isNat = !!(this.viewingInfo && this.viewingInfo.nativeQuality);
+            const pdh = eng === "interactive" ? 0.04 : (isNat ? 0.08 : 0);
+            const jbt = eng === "interactive" ? 0.02 : (isNat ? 0.06 : 0);
+            if ("playoutDelayHint" in ev.receiver) ev.receiver.playoutDelayHint = pdh;
+            if ("jitterBufferTarget" in ev.receiver) ev.receiver.jitterBufferTarget = jbt;
           }
         } catch {}
         if (this.remoteStream) {
@@ -901,6 +1140,8 @@
       this.viewerCtrlAllowKb = false;
       this.viewerCtrlAllowClip = false;
       this.viewerCtrlRequested = false;
+      this.hostMonitors = [];
+      this.heldByViewer.clear();
       if (this.remoteStream) {
         this.remoteStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
         this.remoteStream = null;
@@ -944,8 +1185,11 @@
       this.grantedControllers.clear();
       this.pendingCtrlRequests.clear();
       this.remoteCursors.clear();
+      this.controllerActivity.clear();
+      this.hostMonitors = [];
       if (wasInt) {
         await NS.Api.nativeInteractiveState({ enabled: false }).catch(() => {});
+        this._syncInteractiveToOverlay();
       }
       if (this._binWs) {
         try { this._binWs.close(); } catch {}
@@ -993,11 +1237,15 @@
       const sdc = this.syncChannels.get(viewerGuid);
       if (sdc) { try { sdc.close(); } catch {} this.syncChannels.delete(viewerGuid); }
       const wasCtrl = this.grantedControllers.delete(viewerGuid);
-      this.pendingCtrlRequests.delete(viewerGuid);
+      const wasPending = this.pendingCtrlRequests.delete(viewerGuid);
       this.remoteCursors.delete(viewerGuid);
-      if (wasCtrl) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+      this.controllerActivity.delete(viewerGuid);
+      if (wasCtrl || wasPending) {
+        if (wasCtrl) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+        this._syncInteractiveToOverlay();
+      }
       try { pc && pc.close(); } catch {}
-      if (wasCtrl) this.emit();
+      if (wasCtrl || wasPending) this.emit();
     }
 
     async handleSignal(chatId, fromGuid, payload) {
@@ -1041,7 +1289,10 @@
         const ans = await pc.createAnswer();
         await pc.setLocalDescription(ans);
         await this._waitIceGather(pc, 800);
-        const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : ans.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 14000);
+        if (!this.viewing || this.viewingPeer !== pc || !this.viewingInfo) return;
+        const vKbps = (this.viewingInfo && this.viewingInfo.bitrate) || this.prefs.bitrate || 15000;
+        const aKbps = (this.viewingInfo && this.viewingInfo.audioBitrate) || this.prefs.audioBitrate || 256;
+        const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : ans.sdp, aKbps, vKbps);
         await this._sendSignal(chatId, myGuid, fromGuid, {
           id: this.viewingInfo.id,
           t: "answer",
@@ -1140,7 +1391,10 @@
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       await this._waitIceGather(pc, 800);
-      const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, this.prefs.audioBitrate || 256, this.prefs.bitrate || 15000);
+      if (!this.streaming || this.viewerPeers.get(viewerGuid) !== pc || !this.streamInfo) return;
+      const vKbps = this.streamInfo.bitrate || this.prefs.bitrate || 15000;
+      const aKbps = this.streamInfo.audioBitrate || this.prefs.audioBitrate || 256;
+      const sdp = compactSdp(pc.localDescription ? pc.localDescription.sdp : offer.sdp, aKbps, vKbps);
       await NS.Api.nativeHdKeyframe();
       await this._sendSignal(chatId, myGuid, viewerGuid, {
         id: this.streamInfo.id,
@@ -1167,8 +1421,10 @@
     }
 
     async _tuneSenders(pc) {
-      const bps = (Number(this.prefs.bitrate) || 15000) * 1000;
-      const fps = Number(this.prefs.fps) === 30 ? 30 : 60;
+      const si = this.streamInfo;
+      const bps = ((si && si.bitrate) || Number(this.prefs.bitrate) || 15000) * 1000;
+      const fps = Number((si && si.fps) || this.prefs.fps) === 30 ? 30 : 60;
+      const aBps = ((si && si.audioBitrate) || Number(this.prefs.audioBitrate) || 256) * 1000;
       for (const sender of pc.getSenders()) {
         if (!sender.track) continue;
         try {
@@ -1182,7 +1438,7 @@
             p.encodings[0].networkPriority = "high";
             p.degradationPreference = "maintain-resolution";
           } else if (sender.track.kind === "audio") {
-            p.encodings[0].maxBitrate = (this.prefs.audioBitrate || 256) * 1000;
+            p.encodings[0].maxBitrate = aBps;
             p.encodings[0].priority = "high";
           }
           await sender.setParameters(p);
@@ -1276,6 +1532,7 @@
       if (this.audioSrc) { try { this.audioSrc.disconnect(); } catch {} this.audioSrc = null; }
       if (this.audioGain) { try { this.audioGain.disconnect(); } catch {} this.audioGain = null; }
       if (this.audioLimiter) { try { this.audioLimiter.disconnect(); } catch {} this.audioLimiter = null; }
+      if (this.audioCtx) { try { this.audioCtx.close(); } catch {} this.audioCtx = null; }
     }
 
     _applyGain() {
@@ -1298,7 +1555,8 @@
       const clamped = Math.max(0, Math.min(2.0, Number(vol01) ?? 1));
       this.viewerMasterVol = clamped;
       this.prefs.streamVolume = Math.round(clamped * 100);
-      localStorage.setItem("tc_hd_prefs_v8", JSON.stringify(this.prefs));
+      if (this.prefs.viewer) this.prefs.viewer.streamVolume = this.prefs.streamVolume;
+      localStorage.setItem("tc_hd_prefs_v9", JSON.stringify(this.prefs));
       this._applyGain();
     }
 
@@ -1320,12 +1578,26 @@
       this._prevBytes = 0;
       this._prevStatsAt = Date.now();
       this._statsTimer = setInterval(async () => {
-        if (!this.streaming && !this.viewing) {
-          this._stopStatsLoopIfIdle();
-          return;
-        }
-        const now = Date.now();
-        if (this.viewing && this.viewingPeer) {
+        if (this._statsBusy) return;
+        this._statsBusy = true;
+        try {
+          if (!this.streaming && !this.viewing) {
+            this._stopStatsLoopIfIdle();
+            return;
+          }
+          const now = Date.now();
+          let pruneAct = false;
+          for (const [g, ts] of this.controllerActivity.entries()) {
+            if (now - ts > 4500) {
+              this.controllerActivity.delete(g);
+              pruneAct = true;
+            }
+          }
+          if (pruneAct) {
+            this._syncInteractiveToOverlay();
+            this.emit();
+          }
+          if (this.viewing && this.viewingPeer) {
           try {
             const pc = this.viewingPeer;
             const iceSt = pc.iceConnectionState;
@@ -1410,13 +1682,16 @@
               width: st.width || (this.streamInfo && this.streamInfo.w) || 0,
               height: st.height || (this.streamInfo && this.streamInfo.h) || 0,
               fps: st.fps || (this.streamInfo && this.streamInfo.fps) || 60,
-              mbps: Math.round(((this.prefs.bitrate || 15000) / 1000) * 10) / 10,
+              mbps: Math.round((((this.streamInfo && this.streamInfo.bitrate) || this.prefs.bitrate || 15000) / 1000) * 10) / 10,
               rttMs: 0,
-              codec: "H264 CBR",
+              codec: (this.streamInfo && this.streamInfo.nativeQuality) ? "H264 VBR (Native)" : "H264 CBR",
               mode: `${st.captureMode || "DXGI"} • ${this.viewerPeers.size} зрит.`
             };
             this.emit();
           }
+        }
+        } finally {
+          this._statsBusy = false;
         }
       }, 1000);
     }
@@ -1463,20 +1738,31 @@
 
     _encodeFastInput(evt) {
       if (!evt || !evt.t) return null;
-      let op = 0;
-      if (evt.t === "move") op = 0x10;
-      else if (evt.t === "down") op = 0x11;
-      else if (evt.t === "up") op = 0x12;
-      else if (evt.t === "wheel") op = 0x13;
-      else return null;
+      let op = 0, p1 = 0, p2 = 0;
+      if (evt.t === "move") {
+        op = 0x10;
+      } else if (evt.t === "down" || evt.t === "up") {
+        op = 0x11;
+        p1 = evt.t === "down" ? 1 : 0;
+        p2 = parseInt(evt.btn, 10) || 0;
+      } else if (evt.t === "wheel") {
+        op = 0x12;
+        p1 = parseInt(evt.dy, 10) || 0;
+      } else if (evt.t === "keydown" || evt.t === "keyup") {
+        op = 0x13;
+        p1 = evt.t === "keydown" ? 1 : 0;
+        p2 = parseInt(evt.vk, 10) || 0;
+        if (!p2) return null;
+      } else {
+        return null;
+      }
       const ab = new ArrayBuffer(17);
       const dv = new DataView(ab);
       dv.setUint8(0, op);
       dv.setFloat32(1, Number(evt.nx) || 0, true);
       dv.setFloat32(5, Number(evt.ny) || 0, true);
-      const p1 = op === 0x13 ? (parseInt(evt.dy, 10) || 0) : (parseInt(evt.btn, 10) || 0);
       dv.setInt32(9, p1, true);
-      dv.setInt32(13, 0, true);
+      dv.setInt32(13, p2, true);
       return ab;
     }
 
@@ -1490,13 +1776,17 @@
       const nx = dv.getFloat32(1, true);
       const ny = dv.getFloat32(5, true);
       const p1 = dv.getInt32(9, true);
+      const p2 = dv.getInt32(13, true);
       const im = this.streamInfo.interactive || {};
-      if (im.showRemoteCursor !== false) {
+      if (op === 0x13 && im.allowKeyboard === false) return;
+      const now = Date.now();
+      this._touchControllerActivity(viewerGuid);
+      if (op !== 0x13 && im.showRemoteCursor !== false) {
         this.remoteCursors.set(viewerGuid, {
           nx: Math.max(0, Math.min(1, nx)),
           ny: Math.max(0, Math.min(1, ny)),
-          clickAt: op === 0x11 ? Date.now() : ((this.remoteCursors.get(viewerGuid) || {}).clickAt || 0),
-          at: Date.now()
+          clickAt: (op === 0x11 && p1 === 1) ? now : ((this.remoteCursors.get(viewerGuid) || {}).clickAt || 0),
+          at: now
         });
         if (!this._cursorEmitRaf) {
           this._cursorEmitRaf = requestAnimationFrame(() => {
@@ -1511,10 +1801,12 @@
           return;
         } catch {}
       }
-      const evt = op === 0x13
-        ? { t: "wheel", nx, ny, dy: p1 }
-        : { t: op === 0x10 ? "move" : (op === 0x11 ? "down" : "up"), nx, ny, btn: p1 };
-      NS.Api.nativeInteractiveInput(evt).catch(() => {});
+      let evt = null;
+      if (op === 0x10) evt = { t: "move", nx, ny };
+      else if (op === 0x11) evt = { t: p1 ? "down" : "up", nx, ny, btn: p2 };
+      else if (op === 0x12) evt = { t: "wheel", nx, ny, dy: p1 };
+      else if (op === 0x13) evt = { t: p1 ? "keydown" : "keyup", vk: p2 };
+      if (evt) NS.Api.nativeInteractiveInput(evt).catch(() => {});
     }
 
     _bindHostFastCtrlDc(viewerGuid, dc) {
@@ -1545,9 +1837,54 @@
           accessMode: im.accessMode || "request",
           granted: this.grantedControllers.has(viewerGuid),
           allowKeyboard: im.allowKeyboard !== false,
-          allowClipboard: !!im.allowClipboard
+          allowClipboard: !!im.allowClipboard,
+          monitors: this.hostMonitors || [],
+          activeSourceId: (this.streamInfo && this.streamInfo.activeSourceId) || "mon:0"
         }));
       } catch {}
+    }
+
+    _touchControllerActivity(viewerGuid) {
+      if (!viewerGuid) return;
+      const now = Date.now();
+      const prev = this.controllerActivity.get(viewerGuid) || 0;
+      this.controllerActivity.set(viewerGuid, now);
+      if (now - prev >= 800) {
+        this._syncInteractiveToOverlay();
+        this.emit();
+      }
+    }
+
+    _syncInteractiveToOverlay() {
+      if (!NS.Api || typeof NS.Api.nativeOverlayInteractive !== "function") return;
+      const isInt = !!(this.streaming && this.streamInfo && this.streamInfo.engine === "interactive");
+      const nameOf = (g) => {
+        try {
+          const S = NS.Sync;
+          const chId = this.chatId || (S && (S.voiceChannelId || S.activeChannelId)) || null;
+          if (S && typeof S.getDisplayName === "function" && chId) {
+            return S.getDisplayName(chId, g);
+          }
+          const u = NS.Api && typeof NS.Api.getUser === "function" ? NS.Api.getUser(g) : null;
+          return (u && (u.display_name || u.public_name || u.nickname)) || String(g).slice(0, 8);
+        } catch { return String(g).slice(0, 8); }
+      };
+      const palette = ["#5865f2", "#23a55a", "#eb459e", "#f0b232", "#00a8fc", "#c084fc"];
+      const colorOf = (g) => {
+        let h = 0;
+        const s = String(g || "");
+        for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+        return palette[Math.abs(h) % palette.length];
+      };
+      const now = Date.now();
+      const reqs = isInt ? Array.from(this.pendingCtrlRequests).map((g) => ({ guid: g, name: nameOf(g) })) : [];
+      const ctrls = isInt ? Array.from(this.grantedControllers).map((g) => ({
+        guid: g,
+        name: nameOf(g),
+        color: colorOf(g),
+        active: (now - (this.controllerActivity.get(g) || 0)) < 3500
+      })) : [];
+      NS.Api.nativeOverlayInteractive({ enabled: isInt, requests: reqs, controllers: ctrls }).catch(() => {});
     }
 
     _bindHostCtrlDc(viewerGuid, dc) {
@@ -1562,6 +1899,7 @@
           this.pendingCtrlRequests.delete(viewerGuid);
         }
         this._pushAclToViewer(viewerGuid);
+        this._syncInteractiveToOverlay();
         this.emit();
       };
 
@@ -1576,21 +1914,47 @@
             this._pushAclToViewer(viewerGuid);
           } else if (im.accessMode === "request") {
             this.pendingCtrlRequests.add(viewerGuid);
+            if (NS.Sounds && typeof NS.Sounds.notify === "function") NS.Sounds.notify();
+            if (NS.UI && typeof NS.UI.toast === "function") {
+              NS.UI.toast("Запрос на управление экраном", "info");
+            }
           } else {
             this._pushAclToViewer(viewerGuid);
           }
+          this._syncInteractiveToOverlay();
           this.emit();
+          return;
+        }
+        if (msg.t === "switch-monitor" && msg.sourceId) {
+          if (!this.grantedControllers.has(viewerGuid)) return;
+          this.switchHostMonitor(msg.sourceId).catch(() => {});
+          return;
+        }
+        if (msg.t === "clip" && typeof msg.text === "string") {
+          if (!this.grantedControllers.has(viewerGuid) || !im.allowClipboard) return;
+          NS.Api.nativeInteractiveInput({ t: "clip", text: msg.text }).catch(() => {});
+          return;
+        }
+        if (msg.t === "clip-req") {
+          if (!this.grantedControllers.has(viewerGuid) || !im.allowClipboard) return;
+          NS.Api.nativeClipboardGet().then((txt) => {
+            if (dc.readyState === "open") {
+              dc.send(JSON.stringify({ t: "clip", text: String(txt || "") }));
+            }
+          }).catch(() => {});
           return;
         }
         if (msg.t === "input" && msg.evt) {
           if (!this.grantedControllers.has(viewerGuid)) return;
           const e = msg.evt;
+          const now = Date.now();
+          this._touchControllerActivity(viewerGuid);
           if (typeof e.nx === "number" && typeof e.ny === "number" && im.showRemoteCursor !== false) {
             this.remoteCursors.set(viewerGuid, {
               nx: Math.max(0, Math.min(1, e.nx)),
               ny: Math.max(0, Math.min(1, e.ny)),
-              clickAt: e.t === "down" ? Date.now() : ((this.remoteCursors.get(viewerGuid) || {}).clickAt || 0),
-              at: Date.now()
+              clickAt: e.t === "down" ? now : ((this.remoteCursors.get(viewerGuid) || {}).clickAt || 0),
+              at: now
             });
             if (!this._cursorEmitRaf) {
               this._cursorEmitRaf = requestAnimationFrame(() => {
@@ -1599,7 +1963,7 @@
               });
             }
           }
-          if ((e.t === "keydown" || e.t === "keyup") && im.allowKeyboard === false) return;
+          if ((e.t === "keydown" || e.t === "keyup" || e.t === "unicode" || e.t === "combo") && im.allowKeyboard === false) return;
           if (e.t === "clip" && !im.allowClipboard) return;
           const bin = this._encodeFastInput(e);
           if (bin && this._binWs && this._binWs.readyState === WebSocket.OPEN) {
@@ -1617,7 +1981,9 @@
         const was = this.grantedControllers.delete(viewerGuid);
         this.pendingCtrlRequests.delete(viewerGuid);
         this.remoteCursors.delete(viewerGuid);
+        this.controllerActivity.delete(viewerGuid);
         if (was) NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+        this._syncInteractiveToOverlay();
         this.emit();
       };
     }
@@ -1628,21 +1994,52 @@
       }
       this.viewerCtrlDc = dc;
       this.viewerCtrlAccessMode = (this.viewingInfo && this.viewingInfo.interactive && this.viewingInfo.interactive.accessMode) || "request";
+      this.hostMonitors = (this.viewingInfo && this.viewingInfo.monitors) || [];
+
+      dc.onopen = () => {
+        if (this.viewerCtrlAccessMode === "open") {
+          this.viewerCtrlGranted = true;
+          this.viewerCtrlActive = true;
+          this.viewerCtrlRequested = false;
+          this.emit();
+          setTimeout(() => {
+            const pv = document.getElementById("tc-hd-player");
+            if (pv && typeof pv.focus === "function") pv.focus({ preventScroll: true });
+          }, 50);
+          if (NS.UI && typeof NS.UI.toast === "function") {
+            NS.UI.toast("Управление активно (сразу) — Esc / Shift+Esc отпустить", "success");
+          }
+        }
+      };
 
       dc.onmessage = (ev) => {
         let msg = null;
         try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
-        if (!msg || msg.t !== "acl") return;
+        if (!msg || !msg.t) return;
+        if (msg.t === "clip" && typeof msg.text === "string") {
+          NS.Api.nativeClipboardSet(msg.text).catch(() => {});
+          if (NS.UI && typeof NS.UI.toast === "function") NS.UI.toast("Буфер обмена хоста скопирован", "success");
+          return;
+        }
+        if (msg.t !== "acl") return;
         this.viewerCtrlAccessMode = msg.accessMode || "request";
         const wasGranted = this.viewerCtrlGranted;
         this.viewerCtrlGranted = !!msg.granted;
         this.viewerCtrlAllowKb = !!msg.allowKeyboard;
         this.viewerCtrlAllowClip = !!msg.allowClipboard;
+        if (Array.isArray(msg.monitors)) this.hostMonitors = msg.monitors;
+        if (msg.activeSourceId && this.viewingInfo) this.viewingInfo.activeSourceId = msg.activeSourceId;
         if (!this.viewerCtrlGranted) {
           this.viewerCtrlActive = false;
         } else {
           this.viewerCtrlRequested = false;
-          if (!wasGranted) this.viewerCtrlActive = true;
+          if (!wasGranted) {
+            this.viewerCtrlActive = true;
+            setTimeout(() => {
+              const pv = document.getElementById("tc-hd-player");
+              if (pv && typeof pv.focus === "function") pv.focus({ preventScroll: true });
+            }, 50);
+          }
         }
         this.emit();
       };
@@ -1651,6 +2048,7 @@
         if (this.viewerCtrlDc === dc) this.viewerCtrlDc = null;
         this.viewerCtrlGranted = false;
         this.viewerCtrlActive = false;
+        this.heldByViewer.clear();
         this.emit();
       };
     }
@@ -1670,18 +2068,99 @@
     toggleViewerControlActive(force) {
       if (!this.viewerCtrlGranted) return false;
       this.viewerCtrlActive = (typeof force === "boolean") ? force : !this.viewerCtrlActive;
+      if (!this.viewerCtrlActive) this.releaseAllViewerKeys();
       this.emit();
       return this.viewerCtrlActive;
     }
 
+    releaseAllViewerKeys() {
+      this.heldByViewer.clear();
+      if (!this.viewerCtrlDc || this.viewerCtrlDc.readyState !== "open") return;
+      try { this.viewerCtrlDc.send(JSON.stringify({ t: "input", evt: { t: "release-all" } })); } catch {}
+    }
+
+    sendInteractiveCombo(name) {
+      if (!name) return false;
+      return this.sendInteractiveInput({ t: "combo", name: String(name) });
+    }
+
+    sendInteractiveUnicode(text) {
+      if (!text) return false;
+      return this.sendInteractiveInput({ t: "unicode", text: String(text) });
+    }
+
+    sendClipboardToHost(text) {
+      if (!this.viewing || !this.viewerCtrlGranted || !this.viewerCtrlAllowClip) return false;
+      if (!this.viewerCtrlDc || this.viewerCtrlDc.readyState !== "open") return false;
+      try {
+        this.viewerCtrlDc.send(JSON.stringify({ t: "clip", text: String(text || "") }));
+        return true;
+      } catch { return false; }
+    }
+
+    requestHostClipboard() {
+      if (!this.viewing || !this.viewerCtrlGranted || !this.viewerCtrlAllowClip) return false;
+      if (!this.viewerCtrlDc || this.viewerCtrlDc.readyState !== "open") return false;
+      try {
+        this.viewerCtrlDc.send(JSON.stringify({ t: "clip-req" }));
+        return true;
+      } catch { return false; }
+    }
+
+    async switchHostMonitor(sourceId) {
+      if (this.streaming && this.streamInfo) {
+        const res = await NS.Api.nativeHdSwitchSource(sourceId);
+        if (res && res.ok) {
+          this.streamInfo.activeSourceId = sourceId;
+          if (this.streamInfo.engine === "interactive") {
+            const im = this.streamInfo.interactive || {};
+            await NS.Api.nativeInteractiveState({
+              enabled: true,
+              sourceId,
+              allowKeyboard: im.allowKeyboard !== false,
+              blockDangerous: im.blockDangerousKeys !== false,
+              allowClipboard: !!im.allowClipboard
+            }).catch(() => {});
+          }
+          for (const g of this.ctrlChannels.keys()) this._pushAclToViewer(g);
+          this.emit();
+        }
+        return res;
+      }
+      if (this.viewing && this.viewerCtrlGranted && this.viewerCtrlDc && this.viewerCtrlDc.readyState === "open") {
+        try {
+          this.viewerCtrlDc.send(JSON.stringify({ t: "switch-monitor", sourceId }));
+          return { ok: true };
+        } catch {}
+      }
+      return { ok: false };
+    }
+
+    setViewerViewMode(mode) {
+      const m = (mode === "fill" || mode === "native") ? mode : "contain";
+      this.viewerViewMode = m;
+      this.updateEnginePrefs("interactive", { viewMode: m });
+    }
+
+    setViewerScalePct(pct) {
+      const s = Math.max(50, Math.min(200, parseInt(pct, 10) || 100));
+      this.viewerScalePct = s;
+      this.updateEnginePrefs("interactive", { scalePct: s });
+    }
+
     sendInteractiveInput(evt) {
       if (!this.viewing || !this.viewerCtrlGranted || !this.viewerCtrlActive) return false;
-      const bin = this._encodeFastInput(evt);
-      if (bin && this.viewerCtrlFastDc && this.viewerCtrlFastDc.readyState === "open") {
-        try {
-          this.viewerCtrlFastDc.send(bin);
-          return true;
-        } catch {}
+      if (evt && evt.t === "keydown" && evt.vk) this.heldByViewer.add(Number(evt.vk));
+      else if (evt && evt.t === "keyup" && evt.vk) this.heldByViewer.delete(Number(evt.vk));
+      else if (evt && evt.t === "release-all") this.heldByViewer.clear();
+      if (evt && evt.t === "move" && this.viewerCtrlFastDc && this.viewerCtrlFastDc.readyState === "open") {
+        const bin = this._encodeFastInput(evt);
+        if (bin) {
+          try {
+            this.viewerCtrlFastDc.send(bin);
+            return true;
+          } catch {}
+        }
       }
       if (!this.viewerCtrlDc || this.viewerCtrlDc.readyState !== "open") return false;
       try {
@@ -1697,6 +2176,7 @@
       this.pendingCtrlRequests.delete(viewerGuid);
       this.grantedControllers.add(viewerGuid);
       this._pushAclToViewer(viewerGuid);
+      this._syncInteractiveToOverlay();
       this.emit();
     }
 
@@ -1705,6 +2185,7 @@
       this.pendingCtrlRequests.delete(viewerGuid);
       this.grantedControllers.delete(viewerGuid);
       this._pushAclToViewer(viewerGuid);
+      this._syncInteractiveToOverlay();
       this.emit();
     }
 
@@ -1713,8 +2194,10 @@
       this.pendingCtrlRequests.delete(viewerGuid);
       this.grantedControllers.delete(viewerGuid);
       this.remoteCursors.delete(viewerGuid);
+      this.controllerActivity.delete(viewerGuid);
       this._pushAclToViewer(viewerGuid);
       NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+      this._syncInteractiveToOverlay();
       this.emit();
     }
 
@@ -1723,9 +2206,11 @@
       const guids = Array.from(this.grantedControllers);
       this.grantedControllers.clear();
       this.remoteCursors.clear();
+      this.controllerActivity.clear();
       for (const g of guids) this._pushAclToViewer(g);
       for (const g of this.ctrlChannels.keys()) this._pushAclToViewer(g);
       NS.Api.nativeInteractiveReleaseAll().catch(() => {});
+      this._syncInteractiveToOverlay();
       this.emit();
     }
 
@@ -1735,17 +2220,20 @@
       if (!r || r.width <= 1 || r.height <= 1) return null;
       const vw = videoEl.videoWidth || r.width;
       const vh = videoEl.videoHeight || r.height;
-      const elemAspect = r.width / r.height;
-      const vidAspect = vw / vh;
+      const fit = (videoEl.style && videoEl.style.objectFit) || getComputedStyle(videoEl).objectFit || "contain";
       let dispW = r.width, dispH = r.height, offX = 0, offY = 0;
-      if (vidAspect > elemAspect) {
-        dispW = r.width;
-        dispH = r.width / vidAspect;
-        offY = (r.height - dispH) / 2;
-      } else {
-        dispH = r.height;
-        dispW = r.height * vidAspect;
-        offX = (r.width - dispW) / 2;
+      if (fit !== "fill" && fit !== "none") {
+        const elemAspect = r.width / r.height;
+        const vidAspect = vw / vh;
+        if (vidAspect > elemAspect) {
+          dispW = r.width;
+          dispH = r.width / vidAspect;
+          offY = (r.height - dispH) / 2;
+        } else {
+          dispH = r.height;
+          dispW = r.height * vidAspect;
+          offX = (r.width - dispW) / 2;
+        }
       }
       const nx = (clientX - (r.left + offX)) / Math.max(1, dispW);
       const ny = (clientY - (r.top + offY)) / Math.max(1, dispH);
@@ -1759,7 +2247,7 @@
       if (!this.streamInfo || this.streamInfo.engine !== "interactive" || !this.streamInfo.interactive) return;
       const norm = (mode === "open" || mode === "view_only") ? mode : "request";
       this.streamInfo.interactive.accessMode = norm;
-      this.updatePrefs({ interactiveAccess: norm });
+      this.updateEnginePrefs("interactive", { accessMode: norm });
       if (norm === "view_only") {
         this.revokeAllControllers();
       } else if (norm === "open") {
@@ -1771,6 +2259,7 @@
       } else {
         for (const g of this.ctrlChannels.keys()) this._pushAclToViewer(g);
       }
+      this._syncInteractiveToOverlay();
       this.emit();
     }
   }

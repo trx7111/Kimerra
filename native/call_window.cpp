@@ -1,5 +1,6 @@
 #include "call_window.h"
 #include "json_util.h"
+#include <dwmapi.h>
 #include <objbase.h>
 #include <oleauto.h>
 #include <shellapi.h>
@@ -31,6 +32,33 @@ static bool containsAny(const std::wstring& hayLower, const std::vector<std::wst
     return false;
 }
 
+struct EnumCtx {
+    DWORD pid;
+    std::vector<HWND> hwnds;
+};
+
+static BOOL CALLBACK enumAllPidWindowsProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<EnumCtx*>(lp);
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid == ctx->pid) {
+        ctx->hwnds.push_back(hwnd);
+    }
+    return TRUE;
+}
+
+static std::wstring getWinClassW(HWND h) {
+    wchar_t buf[128]{};
+    GetClassNameW(h, buf, 127);
+    return buf;
+}
+
+static std::wstring getWinTextW(HWND h) {
+    wchar_t buf[256]{};
+    GetWindowTextW(h, buf, 255);
+    return buf;
+}
+
 CallWindowManager::~CallWindowManager() {
     stop();
 }
@@ -50,6 +78,7 @@ void CallWindowManager::stop() {
     if (!running_.exchange(false)) return;
     reqCv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    removeAllTrayIcons();
 }
 
 void CallWindowManager::setDockConfig(const DockConfig& cfg) {
@@ -86,35 +115,28 @@ std::string CallWindowManager::dumpUiaControls() {
 CallStatus CallWindowManager::getStatus() {
     HWND ch = callHwnd_.load();
     HWND mh = mainHwnd_.load();
-    bool chVisibleStyle = (ch && IsWindow(ch) && ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) != 0));
-    bool mhVisible = (mh && IsWindow(mh) && IsWindowVisible(mh) && !IsIconic(mh));
-    if (chVisibleStyle && !currentlyHidden_ && mhVisible) {
-        std::unique_lock<std::mutex> lk(reqMtx_);
-        statusPending_ = true;
-        actionDone_ = false;
-        reqCv_.notify_all();
-        reqCv_.wait_for(lk, std::chrono::milliseconds(1000), [&] { return actionDone_ || !running_.load(); });
-    } else if (!ch || !IsWindow(ch)) {
+    const bool callAlive = (ch != nullptr && IsWindow(ch));
+    if (!callAlive) {
         isScreenSharing_.store(false);
         micToggleOn_.store(-1);
         camToggleOn_.store(-1);
         participantsBadge_.store(0);
+        std::lock_guard<std::mutex> lk(statusMtx_);
+        cachedCallTitle_.clear();
     }
-    // Keep last known isScreenSharing_ when call window exists but is temporarily occluded or mh is minimized
 
     CallStatus st;
     st.mainWindowFound = (mh != nullptr && IsWindow(mh));
-    st.callWindowOpen = (ch != nullptr && IsWindow(ch));
-    st.docked = currentlyDocked_;
+    st.callWindowOpen = callAlive;
+    st.docked = currentlyDocked_.load();
     st.isScreenSharing = isScreenSharing_.load();
     st.micToggleOn = micToggleOn_.load();
     st.camToggleOn = camToggleOn_.load();
     st.participantsBadge = participantsBadge_.load();
-    st.trayMode = trayPatched_ ? "qt" : (ownTrayAdded_ ? "kimerra" : "none");
-    if (st.callWindowOpen) {
-        wchar_t buf[256]{};
-        GetWindowTextW(ch, buf, 255);
-        st.callTitle = wideToUtf8(buf);
+    st.trayMode = trayPatched_.load() ? "qt" : (ownTrayAdded_.load() ? "kimerra" : "none");
+    if (callAlive) {
+        std::lock_guard<std::mutex> lk(statusMtx_);
+        st.callTitle = cachedCallTitle_;
     }
     return st;
 }
@@ -198,6 +220,68 @@ bool CallWindowManager::setMainFullscreen(bool enabled) {
     }
 }
 
+void CallWindowManager::setClassicMode(bool classic) {
+    classicMode_.store(classic);
+}
+
+void CallWindowManager::removeAllTrayIcons() {
+    // Thread-safe: NEVER call DestroyWindow(ownTrayHwnd_) across threads; only NIM_DELETE & WM_CLOSE
+    HWND oth = ownTrayHwnd_.load();
+    if (oth && IsWindow(oth)) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = oth;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        ownTrayAdded_.store(false);
+        PostMessageW(oth, WM_CLOSE, 0, 0);
+    }
+    HWND th = trayHwnd_.load();
+    if (th && IsWindow(th)) {
+        for (UINT uid : { 0u, 1u, 2u, 3u }) {
+            NOTIFYICONDATAW nid{};
+            nid.cbSize = sizeof(nid);
+            nid.hWnd = th;
+            nid.uID = uid;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+    if (targetPid_ != 0) {
+        EnumCtx tctx{targetPid_, {}};
+        EnumWindows(enumAllPidWindowsProc, reinterpret_cast<LPARAM>(&tctx));
+        for (HWND h : tctx.hwnds) {
+            std::wstring clsL = toLowerW(getWinClassW(h));
+            std::wstring ttlL = toLowerW(getWinTextW(h));
+            if (clsL.find(L"tray") != std::wstring::npos || ttlL.find(L"tray") != std::wstring::npos) {
+                for (UINT uid : { 0u, 1u, 2u }) {
+                    NOTIFYICONDATAW nid{};
+                    nid.cbSize = sizeof(nid);
+                    nid.hWnd = h;
+                    nid.uID = uid;
+                    Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+                if (h != mainHwnd_.load() && h != callHwnd_.load()) {
+                    PostMessageW(h, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+    }
+    trayPatched_.store(false);
+}
+
+void CallWindowManager::applyDwmFrameStyle(HWND mh) {
+    if (!mh || !IsWindow(mh)) return;
+    if (mh == dwmStyledHwnd_ || mh == dwmStyledCallHwnd_) return;
+    if (mh == callHwnd_.load()) dwmStyledCallHwnd_ = mh;
+    else dwmStyledHwnd_ = mh;
+    BOOL dark = TRUE;
+    if (FAILED(DwmSetWindowAttribute(mh, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(mh, 19 /*DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1*/, &dark, sizeof(dark));
+    }
+    DWORD corner = 0; // DWMWCP_DEFAULT (native rounded on Win11, harmlessly ignored on Win10)
+    DwmSetWindowAttribute(mh, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+}
+
 void CallWindowManager::clampMainWindowToWorkArea(HWND mh, bool forceClamp) {
     if (!mh || !IsWindow(mh) || IsIconic(mh) || IsZoomed(mh) || mainFullscreen_.load()) return;
     if (!forceClamp && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) return;
@@ -212,29 +296,44 @@ void CallWindowManager::clampMainWindowToWorkArea(HWND mh, bool forceClamp) {
     int waH = static_cast<int>(wa.bottom - wa.top);
     if (waW < 320 || waH < 240) return;
 
-    RECT cur{};
+    RECT cur{}, vis{};
     if (!GetWindowRect(mh, &cur)) return;
-    int curW = static_cast<int>(cur.right - cur.left);
-    int curH = static_cast<int>(cur.bottom - cur.top);
+    if (FAILED(DwmGetWindowAttribute(mh, DWMWA_EXTENDED_FRAME_BOUNDS, &vis, sizeof(vis)))) {
+        vis = cur;
+    }
+    int padLeft = vis.left - cur.left;
+    int padTop = vis.top - cur.top;
+    int padRight = cur.right - vis.right;
+    int padBottom = cur.bottom - vis.bottom;
+    int visW = static_cast<int>(vis.right - vis.left);
+    int visH = static_cast<int>(vis.bottom - vis.top);
+    if (visW <= 0 || visH <= 0) {
+        vis = cur;
+        padLeft = padTop = padRight = padBottom = 0;
+        visW = static_cast<int>(cur.right - cur.left);
+        visH = static_cast<int>(cur.bottom - cur.top);
+    }
 
-    bool oversized = (curW > waW) || (curH > waH);
-    bool topClipped = (cur.top < wa.top - 4) || (cur.top > wa.bottom - 60);
-    bool leftClipped = (cur.right < wa.left + 140) || (cur.left > wa.right - 140);
-    bool rightClipped = (cur.right > wa.right + 16 && curW >= waW - 24);
-    bool bottomClipped = (cur.bottom > wa.bottom + 16 && curH >= waH - 24);
+    bool oversized = (visW > waW) || (visH > waH);
+    bool topClipped = (vis.top < wa.top - 2) || (vis.top > wa.bottom - 60);
+    bool leftClipped = (vis.right < wa.left + 140) || (vis.left > wa.right - 140);
+    bool rightClipped = (vis.right > wa.right + 8 && visW >= waW - 24);
+    bool bottomClipped = (vis.bottom > wa.bottom + 8 && visH >= waH - 24);
     if (!forceClamp && !oversized && !topClipped && !leftClipped && !rightClipped && !bottomClipped) {
         return;
     }
 
-    int targetW = (std::min)(curW, waW);
-    int targetH = (std::min)(curH, waH);
-    int x = static_cast<int>(cur.left);
-    int y = static_cast<int>(cur.top);
-    if (x + targetW > wa.right) x = wa.right - targetW;
-    if (x < wa.left) x = wa.left;
-    if (y + targetH > wa.bottom) y = wa.bottom - targetH;
-    if (y < wa.top) y = wa.top;
-    SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
+    int targetVisW = (std::min)(visW, waW);
+    int targetVisH = (std::min)(visH, waH);
+    int vx = static_cast<int>(vis.left);
+    int vy = static_cast<int>(vis.top);
+    if (vx + targetVisW > wa.right) vx = wa.right - targetVisW;
+    if (vx < wa.left) vx = wa.left;
+    if (vy + targetVisH > wa.bottom) vy = wa.bottom - targetVisH;
+    if (vy < wa.top) vy = wa.top;
+    SetWindowPos(mh, nullptr, vx - padLeft, vy - padTop,
+                 targetVisW + padLeft + padRight, targetVisH + padTop + padBottom,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void CallWindowManager::restoreAndPause() {
@@ -249,33 +348,6 @@ void CallWindowManager::restoreAndPause() {
     actionDone_ = false;
     reqCv_.notify_all();
     reqCv_.wait_for(lk, std::chrono::milliseconds(400), [&] { return actionDone_ || !running_.load(); });
-}
-
-struct EnumCtx {
-    DWORD pid;
-    std::vector<HWND> hwnds;
-};
-
-static BOOL CALLBACK enumAllPidWindowsProc(HWND hwnd, LPARAM lp) {
-    auto* ctx = reinterpret_cast<EnumCtx*>(lp);
-    DWORD wpid = 0;
-    GetWindowThreadProcessId(hwnd, &wpid);
-    if (wpid == ctx->pid) {
-        ctx->hwnds.push_back(hwnd);
-    }
-    return TRUE;
-}
-
-static std::wstring getWinClassW(HWND h) {
-    wchar_t buf[128]{};
-    GetClassNameW(h, buf, 127);
-    return buf;
-}
-
-static std::wstring getWinTextW(HWND h) {
-    wchar_t buf[256]{};
-    GetWindowTextW(h, buf, 255);
-    return buf;
 }
 
 bool CallWindowManager::hasVisibleOwnedChildDialog(HWND owner) {
@@ -366,8 +438,8 @@ void CALLBACK CallWindowManager::onWinEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LON
     if (idObject != OBJID_WINDOW || !hwnd) return;
     CallWindowManager* self = sInstance_;
     if (!self || !self->running_.load() || self->paused_.load() || self->appClosing_.load()) return;
-    self->refreshWindows();
-    self->syncDockGeometry();
+    self->winEventDirty_.store(true);
+    self->reqCv_.notify_all();
 }
 
 void CallWindowManager::refreshWindows() {
@@ -454,6 +526,7 @@ void CallWindowManager::refreshWindows() {
                 SetWindowTextW(mh, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
                 if (!mainResized_) {
                     mainResized_ = true;
+                    applyDwmFrameStyle(mh);
                     RECT cur{};
                     GetWindowRect(mh, &cur);
                     int curW = cur.right - cur.left;
@@ -478,6 +551,7 @@ void CallWindowManager::refreshWindows() {
                 }
             } else if (!loginResized_) {
                 loginResized_ = true;
+                applyDwmFrameStyle(mh);
                 if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
                 if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
                 SetWindowTextW(mh, L"Kimerra \u2014 \u0412\u0445\u043e\u0434 \u0432 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
@@ -515,6 +589,7 @@ void CallWindowManager::refreshWindows() {
             SetWindowPos(mh, nullptr, x, y, targetW, targetH, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     } else if (authReady_.load() && !mainResized_) {
+        applyDwmFrameStyle(mh);
         if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
         if (appIconSmall_) SendMessageW(mh, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
         SetWindowTextW(mh, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442");
@@ -541,6 +616,7 @@ void CallWindowManager::refreshWindows() {
         }
         clampMainWindowToWorkArea(mh, true);
     } else if (authReady_.load() && mh && IsWindow(mh)) {
+        applyDwmFrameStyle(mh);
         std::wstring curTitle = getWinTextW(mh);
         if (curTitle.find(L"Kimerra") == std::wstring::npos) {
             if (appIconBig_) SendMessageW(mh, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
@@ -557,7 +633,7 @@ void CallWindowManager::refreshWindows() {
     HWND foundCall = nullptr;
     bool chAlive = ch && isRealCallWindow(ch, mh, ch);
     bool chVisibleBit = chAlive && ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) != 0);
-    if (chAlive && (chVisibleBit || currentlyHidden_)) {
+    if (chAlive && (chVisibleBit || currentlyHidden_.load())) {
         foundCall = ch;
     } else {
         for (HWND h : ctx.hwnds) {
@@ -576,11 +652,24 @@ void CallWindowManager::refreshWindows() {
         measuredCropRight_.store(0);
         measuredBlackRight_.store(0);
         measuredMinCallW_.store(0);
+        lastBlackW_ = 0;
+        lastBlackH_ = 0;
         lastAutoMeasureTick_ = 0;
         callHwnd_.store(foundCall);
         if (foundCall) {
             if (appIconBig_) SendMessageW(foundCall, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIconBig_));
             if (appIconSmall_) SendMessageW(foundCall, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIconSmall_));
+            applyDwmFrameStyle(foundCall);
+            std::string titleUtf8 = wideToUtf8(getWinTextW(foundCall));
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                cachedCallTitle_ = std::move(titleUtf8);
+            }
+            stateDirty_.store(true);
+        } else {
+            dwmStyledCallHwnd_ = nullptr;
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            cachedCallTitle_.clear();
         }
     }
 
@@ -589,8 +678,9 @@ void CallWindowManager::refreshWindows() {
     // and child dialogs owned by mh or foundCall (such as screen-share picker or file upload dialog).
     if (authReady_.load() && mh) {
         const bool inLeaveGrace = (GetTickCount() < leaveDismissUntil_.load());
+        HWND ownTrayNow = ownTrayHwnd_.load();
         for (HWND h : ctx.hwnds) {
-            if (!h || h == mh || h == foundCall || h == foundTray || h == ownTrayHwnd_) continue;
+            if (!h || h == mh || h == foundCall || h == foundTray || h == ownTrayNow) continue;
             if (!IsWindow(h) || !IsWindowVisible(h)) continue;
             HWND owner = GetWindow(h, GW_OWNER);
             std::wstring clsLower = toLowerW(getWinClassW(h));
@@ -601,7 +691,7 @@ void CallWindowManager::refreshWindows() {
             if (containsAny(titleLower, {
                     L"\u0432\u0445\u043e\u0434", L"\u0432\u043e\u0439\u0442\u0438", L"\u0430\u0432\u0442\u043e\u0440\u0438\u0437",
                     L"\u044f\u043d\u0434\u0435\u043a\u0441 id", L"yandex id", L"passport", L"login", L"sign in",
-                    L"\u044d\u043a\u0440\u0430\u043d", L"screen", L"share", L"\u043f\u043e\u043a\u0430\u0437",
+                    L"\u044d\u043a\u0440\u0430\u043d", L"screen", L"share", L"\u043f\u043e\u043a\u0430\u0437", L"\u0432\u044b\u0431\u043e\u0440",
                     L"\u043d\u0430\u0441\u0442\u0440\u043e\u0439", L"settings"
                 })) {
                 continue;
@@ -632,7 +722,7 @@ void CallWindowManager::refreshWindows() {
                 // NEVER call SW_HIDE on an owned modal QDialog, otherwise Qt leaves mh WS_DISABLED
                 continue;
             }
-            bool isMiniFloatingCallPip = (!isScreenSharing_.load() && owner == nullptr && rw > 80 && rw < 340 && rh > 60 && rh < 260 &&
+            bool isMiniFloatingCallPip = (!classicMode_.load() && owner == nullptr && rw > 70 && rw < 380 && rh > 50 && rh < 300 &&
                 containsAny(titleLower, {L"\u0442\u0435\u043b\u0435\u043c\u043e\u0441\u0442", L"telemost", L"\u0437\u0432\u043e\u043d\u043e\u043a"}));
             if (isStrayPromo || isMiniFloatingCallPip) {
                 ShowWindow(h, SW_HIDE);
@@ -705,7 +795,7 @@ LRESULT CALLBACK CallWindowManager::ownTrayWndProc(HWND hwnd, UINT msg, WPARAM w
 }
 
 void CallWindowManager::createOwnTrayIcon() {
-    if (ownTrayAdded_ || !appIconSmall_) return;
+    if (ownTrayAdded_.load() || !appIconSmall_) return;
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -713,33 +803,33 @@ void CallWindowManager::createOwnTrayIcon() {
     wc.hInstance = inst;
     wc.lpszClassName = L"KimerraTrayWnd";
     RegisterClassExW(&wc);
-    ownTrayHwnd_ = CreateWindowExW(0, wc.lpszClassName, L"Kimerra Tray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, this);
-    if (!ownTrayHwnd_) return;
+    HWND hw = CreateWindowExW(0, wc.lpszClassName, L"Kimerra Tray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, this);
+    ownTrayHwnd_.store(hw);
+    if (!hw) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
-    nid.hWnd = ownTrayHwnd_;
+    nid.hWnd = hw;
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_KIMERRA_TRAY;
     nid.hIcon = appIconSmall_;
     wcsncpy_s(nid.szTip, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442", _TRUNCATE);
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
-        ownTrayAdded_ = true;
+        ownTrayAdded_.store(true);
     }
 }
 
 void CallWindowManager::destroyOwnTrayIcon() {
-    if (ownTrayAdded_ && ownTrayHwnd_) {
+    HWND hw = ownTrayHwnd_.exchange(nullptr);
+    if (ownTrayAdded_.exchange(false) && hw) {
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
-        nid.hWnd = ownTrayHwnd_;
+        nid.hWnd = hw;
         nid.uID = 1;
         Shell_NotifyIconW(NIM_DELETE, &nid);
-        ownTrayAdded_ = false;
     }
-    if (ownTrayHwnd_) {
-        DestroyWindow(ownTrayHwnd_);
-        ownTrayHwnd_ = nullptr;
+    if (hw) {
+        DestroyWindow(hw);
         UnregisterClassW(L"KimerraTrayWnd", GetModuleHandleW(nullptr));
     }
 }
@@ -761,14 +851,14 @@ void CallWindowManager::updateTrayIconState() {
             nid.hIcon = appIconSmall_;
             wcsncpy_s(nid.szTip, L"Kimerra \u2014 \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442", _TRUNCATE);
             if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
-                trayPatched_ = true;
-                if (ownTrayAdded_) destroyOwnTrayIcon();
+                trayPatched_.store(true);
+                if (ownTrayAdded_.load()) destroyOwnTrayIcon();
                 return;
             }
         }
     }
 
-    if (!trayPatched_ && !ownTrayAdded_ && (now - startTick_ > 6000 || (mainSeen_ && now - startTick_ > 3500))) {
+    if (!trayPatched_.load() && !ownTrayAdded_.load() && (now - startTick_ > 6000 || (mainSeen_ && now - startTick_ > 3500))) {
         createOwnTrayIcon();
     }
 }
@@ -789,21 +879,23 @@ void CallWindowManager::restoreCallWindow() {
             SetWindowPos(ch, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
         }
-        if (currentlyHidden_) {
+        if (currentlyHidden_.load()) {
             EnableWindow(ch, TRUE);
             ShowWindow(ch, SW_SHOWNA);
-            currentlyHidden_ = false;
+            currentlyHidden_.store(false);
         }
     }
     rgnApplied_ = false;
     lastRgnX_ = -1;
+    lastRgnTop_ = -1;
     lastRgnW_ = -1;
     lastRgnH_ = -1;
+    lastRgnRad_ = -1;
     childParented_ = false;
     savedCallParent_ = nullptr;
     callStylesSaved_ = false;
-    currentlyDocked_ = false;
-    currentlyHidden_ = false;
+    currentlyDocked_.store(false);
+    currentlyHidden_.store(false);
 }
 
 void CallWindowManager::syncDockGeometry() {
@@ -818,30 +910,32 @@ void CallWindowManager::syncDockGeometry() {
     HWND mh = mainHwnd_.load();
     HWND ch = callHwnd_.load();
     if (!mh || !IsWindow(mh) || !ch || !IsWindow(ch)) {
-        if (currentlyDocked_) restoreCallWindow();
+        if (currentlyDocked_.load()) restoreCallWindow();
         return;
     }
 
     if (!cfg.enabled) {
-        if (currentlyDocked_) restoreCallWindow();
+        if (currentlyDocked_.load()) restoreCallWindow();
         return;
     }
 
     if (cfg.occluded) {
-        if (!hasVisibleOwnedChildDialog(ch) && !currentlyHidden_) {
+        if (!hasVisibleOwnedChildDialog(ch) && !currentlyHidden_.load()) {
             // Visually hide via empty 0x0 region + disable input rather than SW_HIDE so Qt
             // never receives QHideEvent and standard Telemost screen-sharing stays alive!
             HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
             if (emptyRgn && SetWindowRgn(ch, emptyRgn, TRUE) != 0) {
                 rgnApplied_ = true;
                 lastRgnX_ = 0;
+                lastRgnTop_ = 0;
                 lastRgnW_ = 0;
                 lastRgnH_ = 0;
+                lastRgnRad_ = 0;
             } else if (emptyRgn) {
                 DeleteObject(emptyRgn);
             }
             EnableWindow(ch, FALSE);
-            currentlyHidden_ = true;
+            currentlyHidden_.store(true);
         }
         return;
     }
@@ -850,14 +944,14 @@ void CallWindowManager::syncDockGeometry() {
         return;
     }
 
-    if (currentlyHidden_) {
+    if (currentlyHidden_.load()) {
         EnableWindow(ch, TRUE);
         if ((GetWindowLongPtrW(ch, GWL_STYLE) & WS_VISIBLE) == 0) {
             ShowWindow(ch, SW_SHOWNA);
         }
         SetWindowPos(ch, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         RedrawWindow(ch, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-        currentlyHidden_ = false;
+        currentlyHidden_.store(false);
     }
 
     if (!callStylesSaved_) {
@@ -869,7 +963,7 @@ void CallWindowManager::syncDockGeometry() {
     }
 
     bool justDocked = false;
-    if (!currentlyDocked_) {
+    if (!currentlyDocked_.load()) {
         LONG_PTR mhStyle = GetWindowLongPtrW(mh, GWL_STYLE);
         if ((mhStyle & WS_CLIPCHILDREN) == 0) {
             SetWindowLongPtrW(mh, GWL_STYLE, mhStyle | WS_CLIPCHILDREN);
@@ -881,7 +975,7 @@ void CallWindowManager::syncDockGeometry() {
         SetWindowLongPtrW(ch, GWL_EXSTYLE, childExStyle);
         SetParent(ch, mh);
         childParented_ = true;
-        currentlyDocked_ = true;
+        currentlyDocked_.store(true);
         justDocked = true;
     }
 
@@ -961,16 +1055,17 @@ void CallWindowManager::syncDockGeometry() {
         }
     }
 
+    int effectiveCropTop = (std::max)(0, cfg.cropTop);
     int effectiveCrop = (std::max)(cfg.cropBottom, measuredCropBottom_.load());
     int cropRight = (std::max)(measuredCropRight_.load(), measuredBlackRight_.load());
-    int targetWinH = targetHVis + ncT + ncB + (std::max)(0, effectiveCrop);
+    int targetWinH = targetHVis + ncT + ncB + effectiveCropTop + (std::max)(0, effectiveCrop);
     (void)cfg.dpr;
     int minSafeW = measuredMinCallW_.load();
     int desiredWinW = (std::max)(targetW + ncL + ncR + cropRight, minSafeW);
     int shiftX = (desiredWinW > (targetW + ncL + ncR)) ? (desiredWinW - (targetW + ncL + ncR) - cropRight) / 2 : 0;
     if (shiftX < 0) shiftX = 0;
     int desiredX = targetX - ncL - shiftX;
-    int desiredY = targetY - ncT;
+    int desiredY = targetY - ncT - effectiveCropTop;
 
     UINT posFlags = SWP_NOACTIVATE | (cfg.dragging ? SWP_NOCOPYBITS : 0);
     if (justDocked) {
@@ -989,14 +1084,20 @@ void CallWindowManager::syncDockGeometry() {
     int preShiftX = (actualW > (targetW + ncL + ncR + cropRight)) ? (actualW - (targetW + ncL + ncR) - cropRight) / 2 : 0;
     if (preShiftX < 0) preShiftX = 0;
     int preRgnLeft = preShiftX + ncL;
+    int preRgnTop = ncT + effectiveCropTop;
     int preVisibleW = (std::min)(targetW, (std::max)(120, (std::max)(actualW, desiredWinW) - preRgnLeft - ncR - cropRight));
-    int preRgnH = (std::min)(targetHVis, (std::max)(80, (std::max)(actualH, targetWinH) - ncT - ncB - effectiveCrop));
+    int preRgnH = (std::min)(targetHVis, (std::max)(80, (std::max)(actualH, targetWinH) - preRgnTop - ncB - effectiveCrop));
+    int rad = (std::max)(0, (std::min)(cfg.cornerRadius, 48));
     if (rgnApplied_ && (preVisibleW < lastRgnW_ || preRgnH < lastRgnH_)) {
-        HRGN shrinkRgn = CreateRectRgn(preRgnLeft, ncT, preRgnLeft + preVisibleW, ncT + preRgnH);
+        HRGN shrinkRgn = (rad > 0)
+            ? CreateRoundRectRgn(preRgnLeft, preRgnTop, preRgnLeft + preVisibleW + 1, preRgnTop + preRgnH + 1, rad, rad)
+            : CreateRectRgn(preRgnLeft, preRgnTop, preRgnLeft + preVisibleW, preRgnTop + preRgnH);
         if (shrinkRgn && SetWindowRgn(ch, shrinkRgn, TRUE) != 0) {
             lastRgnX_ = preRgnLeft;
+            lastRgnTop_ = preRgnTop;
             lastRgnW_ = preVisibleW;
             lastRgnH_ = preRgnH;
+            lastRgnRad_ = rad;
         } else if (shrinkRgn) {
             DeleteObject(shrinkRgn);
         }
@@ -1026,19 +1127,23 @@ void CallWindowManager::syncDockGeometry() {
     }
 
     int rgnLeft = shiftX + ncL;
-    int rgnTop = ncT;
+    int rgnTop = ncT + effectiveCropTop;
     int visibleW = (std::min)(targetW, (std::max)(120, actualW - rgnLeft - ncR - cropRight));
-    if (visibleW < targetW && (actualW - rgnLeft) >= targetW) {
+    if (cropRight == 0 && visibleW < targetW && (actualW - rgnLeft - ncR) >= targetW) {
         visibleW = targetW;
     }
-    int rgnH = (std::min)(targetHVis, (std::max)(80, actualH - ncT - ncB - effectiveCrop));
-    if (!rgnApplied_ || rgnLeft != lastRgnX_ || visibleW != lastRgnW_ || rgnH != lastRgnH_) {
-        HRGN rgn = CreateRectRgn(rgnLeft, rgnTop, rgnLeft + visibleW, rgnTop + rgnH);
+    int rgnH = (std::min)(targetHVis, (std::max)(80, actualH - rgnTop - ncB - effectiveCrop));
+    if (!rgnApplied_ || rgnLeft != lastRgnX_ || rgnTop != lastRgnTop_ || visibleW != lastRgnW_ || rgnH != lastRgnH_ || rad != lastRgnRad_) {
+        HRGN rgn = (rad > 0)
+            ? CreateRoundRectRgn(rgnLeft, rgnTop, rgnLeft + visibleW + 1, rgnTop + rgnH + 1, rad, rad)
+            : CreateRectRgn(rgnLeft, rgnTop, rgnLeft + visibleW, rgnTop + rgnH);
         if (rgn && SetWindowRgn(ch, rgn, TRUE) != 0) {
             rgnApplied_ = true;
             lastRgnX_ = rgnLeft;
+            lastRgnTop_ = rgnTop;
             lastRgnW_ = visibleW;
             lastRgnH_ = rgnH;
+            lastRgnRad_ = rad;
         } else if (rgn) {
             DeleteObject(rgn);
         }
@@ -1060,6 +1165,7 @@ void CallWindowManager::workerLoop() {
 
     DWORD lastRefreshTick = 0;
     DWORD lastGeomTick = 0;
+    DWORD lastWinEvtTick = 0;
     while (running_.load()) {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -1080,29 +1186,42 @@ void CallWindowManager::workerLoop() {
                 lastGeomTick = nowTick;
                 syncDockGeometry();
             }
-            if (!draggingNow && (!currentlyDocked_ || nowTick - lastRefreshTick >= 140)) {
+            if (!draggingNow && winEventDirty_.load() && (nowTick - lastWinEvtTick >= 100)) {
+                winEventDirty_.store(false);
+                lastWinEvtTick = nowTick;
+                lastRefreshTick = nowTick;
+                refreshWindows();
+                syncDockGeometry();
+            }
+            if (!draggingNow && (!currentlyDocked_.load() || nowTick - lastRefreshTick >= 140)) {
                 lastRefreshTick = nowTick;
                 refreshWindows();
                 updateTrayIconState();
             }
-            if (!dirtyNow && currentlyDocked_ && !currentlyHidden_ && (nowTick - lastGeomTick >= 100)) {
+            if (!dirtyNow && currentlyDocked_.load() && !currentlyHidden_.load() && (nowTick - lastGeomTick >= 100)) {
                 lastGeomTick = nowTick;
                 syncDockGeometry();
             }
             HWND chNow = callHwnd_.load();
-            if (!draggingNow && currentlyDocked_ && chNow && IsWindow(chNow) && !currentlyHidden_ && measuredCropBottom_.load() == 0) {
-                if (nowTick - lastAutoMeasureTick_ >= 500) {
-                    lastAutoMeasureTick_ = nowTick;
-                    inspectLiveCallState(chNow);
+            if (!draggingNow && chNow && IsWindow(chNow) && !currentlyHidden_.load() &&
+                (stateDirty_.exchange(false) || (nowTick - lastStateInspectTick_ >= 2500))) {
+                lastStateInspectTick_ = nowTick;
+                int prevCropB = measuredCropBottom_.load();
+                int prevBlackR = measuredBlackRight_.load();
+                inspectLiveCallState(chNow);
+                if (currentlyDocked_.load() &&
+                    (measuredCropBottom_.load() != prevCropB || measuredBlackRight_.load() != prevBlackR)) {
                     syncDockGeometry();
                 }
             }
         }
 
-        int waitMs = 50;
-        {
+        int waitMs = 120;
+        if (draggingNow) {
+            waitMs = 16;
+        } else {
             std::lock_guard<std::mutex> lk(dockMtx_);
-            if (dockCfg_.enabled || callHwnd_.load() != nullptr) waitMs = 16;
+            if (dockCfg_.enabled || callHwnd_.load() != nullptr) waitMs = 32;
         }
 
         std::string act;
@@ -1113,7 +1232,8 @@ void CallWindowManager::workerLoop() {
         {
             std::unique_lock<std::mutex> lk(reqMtx_);
             reqCv_.wait_for(lk, std::chrono::milliseconds(waitMs), [&] {
-                return dockDirty_.load() || actionPending_ || dumpPending_ || statusPending_ || pausePending_ || !running_.load();
+                return dockDirty_.load() || winEventDirty_.load() || stateDirty_.load() ||
+                       actionPending_ || dumpPending_ || statusPending_ || pausePending_ || !running_.load();
             });
             if (!running_.load()) break;
             if (pausePending_) {
@@ -1139,6 +1259,7 @@ void CallWindowManager::workerLoop() {
             reqCv_.notify_all();
         } else if (doAct) {
             std::string res = invokeUiaAction(act);
+            stateDirty_.store(true);
             std::lock_guard<std::mutex> lk(reqMtx_);
             actionResult_ = res;
             actionDone_ = true;
@@ -1251,6 +1372,11 @@ bool CallWindowManager::isScreencastButtonSharing(int toggleState, const std::ws
 
 void CallWindowManager::inspectLiveCallState(HWND ch) {
     if (!ch || !IsWindow(ch)) return;
+    {
+        std::string ttl = wideToUtf8(getWinTextW(ch));
+        std::lock_guard<std::mutex> lk(statusMtx_);
+        cachedCallTitle_ = std::move(ttl);
+    }
     IUIAutomation* uia = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
                                 __uuidof(IUIAutomation), reinterpret_cast<void**>(&uia))) || !uia) {
@@ -1265,6 +1391,15 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
     GetWindowRect(ch, &winRc);
     int minControlTop = 0x7fffffff;
     bool hasHorizScroll = false;
+
+    const DWORD nowInspect = GetTickCount();
+    const bool checkPopups = authReady_.load() && !classicMode_.load() &&
+                             (nowInspect - lastPopupSweepTick_ >= 1500) && !hasVisibleOwnedChildDialog(ch);
+    bool hasRatingText = false;
+    bool hasConfirmLeaveText = false;
+    bool popupDangerSkip = false;
+    IUIAutomationElement* ratingDismissBtn = nullptr;
+    IUIAutomationElement* leaveDismissBtn = nullptr;
 
     if (SUCCEEDED(uia->ElementFromHandle(ch, &root)) && root) {
         IUIAutomationCondition* trueCond = nullptr;
@@ -1338,6 +1473,26 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
                            endsWithW(aidLower, L".invitebutton") ||
                            endsWithW(aidLower, L".chatbutton")) {
                     isCtrlBarEl = true;
+                } else if (checkPopups) {
+                    if (containsAny(nameLower, {L"\u043e\u0446\u0435\u043d\u0438\u0442\u0435 \u043a\u0430\u0447\u0435\u0441\u0442\u0432", L"\u043e\u0446\u0435\u043d\u0438\u0442\u0435 \u0437\u0432\u043e\u043d\u043e\u043a", L"rate call", L"rate the call"})) {
+                        hasRatingText = true;
+                    }
+                    if (containsAny(nameLower, {L"\u0432\u044b\u0439\u0442\u0438 \u0438\u0437 \u0432\u0441\u0442\u0440\u0435\u0447", L"\u043f\u043e\u043a\u0438\u043d\u0443\u0442\u044c \u0432\u0441\u0442\u0440\u0435\u0447", L"leave meeting", L"leave the meeting"})) {
+                        hasConfirmLeaveText = true;
+                    }
+                    if (containsAny(nameLower, {L"\u0434\u043b\u044f \u0432\u0441\u0435\u0445", L"for all"})) {
+                        popupDangerSkip = true;
+                    }
+                    if ((ctype == UIA_ButtonControlTypeId || ctype == UIA_HyperlinkControlTypeId || ctype == UIA_CustomControlTypeId) &&
+                        !containsAny(nameLower, {L"\u0434\u043b\u044f \u0432\u0441\u0435\u0445", L"for all", L"\u043e\u0442\u043c\u0435\u043d", L"cancel"})) {
+                        if (!ratingDismissBtn && containsAny(nameLower, {L"\u043f\u0440\u043e\u043f\u0443\u0441\u0442", L"\u043d\u0435 \u0441\u0435\u0439\u0447\u0430\u0441", L"\u0437\u0430\u043a\u0440\u044b\u0442\u044c", L"skip", L"not now", L"close"})) {
+                            ratingDismissBtn = el;
+                            ratingDismissBtn->AddRef();
+                        } else if (!leaveDismissBtn && containsAny(nameLower, {L"\u0432\u044b\u0439\u0442\u0438", L"\u043f\u043e\u043a\u0438\u043d\u0443\u0442\u044c", L"leave"})) {
+                            leaveDismissBtn = el;
+                            leaveDismissBtn->AddRef();
+                        }
+                    }
                 }
 
                 if (isCtrlBarEl) {
@@ -1363,6 +1518,17 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
             }
             arr->Release();
         }
+        if (checkPopups) {
+            if (hasRatingText && ratingDismissBtn) {
+                clickUiaElement(ratingDismissBtn);
+                lastPopupSweepTick_ = nowInspect;
+            } else if (hasConfirmLeaveText && !popupDangerSkip && (nowInspect < leaveDismissUntil_.load()) && leaveDismissBtn) {
+                clickUiaElement(leaveDismissBtn);
+                lastPopupSweepTick_ = nowInspect;
+            }
+        }
+        if (ratingDismissBtn) ratingDismissBtn->Release();
+        if (leaveDismissBtn) leaveDismissBtn->Release();
         if (trueCond) trueCond->Release();
         root->Release();
     }
@@ -1392,39 +1558,63 @@ void CallWindowManager::inspectLiveCallState(HWND ch) {
         int prevMin = measuredMinCallW_.load();
         if (nextMin > prevMin) measuredMinCallW_.store(nextMin);
     }
-    // Sample rightmost 28px of client area across 3 rows for pure-black right-edge gutter
+    // Sample rightmost 36px strip ONCE per (cw, chH) via single DIB BitBlt instead of 87 GetPixel stalls
     RECT cliRc{};
-    if (GetClientRect(ch, &cliRc) && (cliRc.right - cliRc.left) > 80 && (cliRc.bottom - cliRc.top) > 80) {
-        HDC hdc = GetDC(ch);
-        if (hdc) {
-            int cw = cliRc.right - cliRc.left;
-            int chH = cliRc.bottom - cliRc.top;
-            int rows[3] = { chH / 4, chH / 2, (chH * 3) / 4 };
-            int detectedGutter = 0;
-            bool interiorDarkNotBlack = false;
-            for (int rIdx = 0; rIdx < 3; ++rIdx) {
-                COLORREF cIn = GetPixel(hdc, cw - 36, rows[rIdx]);
-                if (cIn != CLR_INVALID && (GetRValue(cIn) > 8 || GetGValue(cIn) > 8 || GetBValue(cIn) > 8)) {
-                    interiorDarkNotBlack = true;
-                    break;
-                }
-            }
-            if (interiorDarkNotBlack) {
-                int minBlackRun = 28;
-                for (int rIdx = 0; rIdx < 3; ++rIdx) {
-                    int run = 0;
-                    for (int dx = 1; dx <= 28; ++dx) {
-                        COLORREF c = GetPixel(hdc, cw - dx, rows[rIdx]);
-                        if (c == CLR_INVALID) break;
-                        if (GetRValue(c) <= 4 && GetGValue(c) <= 4 && GetBValue(c) <= 4) ++run;
-                        else break;
+    if (GetClientRect(ch, &cliRc)) {
+        int cw = cliRc.right - cliRc.left;
+        int chH = cliRc.bottom - cliRc.top;
+        if (cw > 80 && chH > 80 && (cw != lastBlackW_ || chH != lastBlackH_)) {
+            lastBlackW_ = cw;
+            lastBlackH_ = chH;
+            HDC hdc = GetDC(ch);
+            if (hdc) {
+                HDC memDc = CreateCompatibleDC(hdc);
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = 36;
+                bmi.bmiHeader.biHeight = -chH; // top-down
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                void* bits = nullptr;
+                HBITMAP hbm = memDc ? CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+                if (hbm && bits) {
+                    HGDIOBJ oldBm = SelectObject(memDc, hbm);
+                    if (BitBlt(memDc, 0, 0, 36, chH, hdc, cw - 36, 0, SRCCOPY)) {
+                        const uint8_t* px = static_cast<const uint8_t*>(bits);
+                        const int stride = 36 * 4;
+                        int rows[3] = { chH / 4, chH / 2, (chH * 3) / 4 };
+                        bool interiorDarkNotBlack = false;
+                        for (int rIdx = 0; rIdx < 3; ++rIdx) {
+                            const uint8_t* p0 = px + rows[rIdx] * stride; // x = cw - 36
+                            if (p0[2] > 8 || p0[1] > 8 || p0[0] > 8) {
+                                interiorDarkNotBlack = true;
+                                break;
+                            }
+                        }
+                        if (interiorDarkNotBlack) {
+                            int minBlackRun = 28;
+                            for (int rIdx = 0; rIdx < 3; ++rIdx) {
+                                const uint8_t* row = px + rows[rIdx] * stride;
+                                int run = 0;
+                                for (int dx = 1; dx <= 28; ++dx) {
+                                    const uint8_t* p = row + (36 - dx) * 4;
+                                    if (p[2] <= 4 && p[1] <= 4 && p[0] <= 4) ++run;
+                                    else break;
+                                }
+                                if (run < minBlackRun) minBlackRun = run;
+                            }
+                            if (minBlackRun >= 2 && minBlackRun <= 28) {
+                                measuredBlackRight_.store(minBlackRun);
+                            }
+                        }
                     }
-                    if (run < minBlackRun) minBlackRun = run;
+                    SelectObject(memDc, oldBm);
                 }
-                if (minBlackRun >= 2 && minBlackRun <= 28) detectedGutter = minBlackRun;
+                if (hbm) DeleteObject(hbm);
+                if (memDc) DeleteDC(memDc);
+                ReleaseDC(ch, hdc);
             }
-            ReleaseDC(ch, hdc);
-            if (detectedGutter > 0) measuredBlackRight_.store(detectedGutter);
         }
     }
     isScreenSharing_.store(sharing);
@@ -1458,9 +1648,12 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
 
     std::wstring targetAidSuffix;
     std::vector<std::wstring> needles;
-    if (action == "mute" || action == "unmute" || action == "toggle_mic") {
+    int wantMicState = -1; // 1=muted, 0=unmuted
+    if (action == "mic_mute_on" || action == "mic_mute_off" || action == "mute" || action == "unmute" || action == "toggle_mic") {
         targetAidSuffix = L".microphonebutton";
         needles = {L"\u043c\u0438\u043a\u0440\u043e\u0444\u043e\u043d", L"mic", L"mute"};
+        if (action == "mic_mute_on") wantMicState = 1;
+        else if (action == "mic_mute_off") wantMicState = 0;
     } else if (action == "cam_on" || action == "cam_off" || action == "toggle_cam") {
         targetAidSuffix = L".camerabutton";
         needles = {L"\u043a\u0430\u043c\u0435\u0440", L"camera", L"\u0432\u0438\u0434\u0435\u043e", L"video"};
@@ -1511,7 +1704,23 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
                 std::wstring aidLower = toLowerW(aid);
 
                 if (endsWithW(aidLower, targetAidSuffix)) {
-                    if (clickUiaElement(el)) {
+                    if (wantMicState != -1) {
+                        int cur = getUiaToggleState(el);
+                        if (cur == wantMicState) {
+                            micToggleOn_.store(wantMicState);
+                            clicked = true;
+                            matchedName = "already_state";
+                        } else {
+                            bool wasHidden = currentlyHidden_.load();
+                            if (wasHidden) EnableWindow(ch, TRUE);
+                            if (clickUiaElement(el)) {
+                                clicked = true;
+                                matchedName = wideToUtf8(aid);
+                                micToggleOn_.store(wantMicState);
+                            }
+                            if (wasHidden) EnableWindow(ch, FALSE);
+                        }
+                    } else if (clickUiaElement(el)) {
                         clicked = true;
                         matchedName = wideToUtf8(aid);
                     }
@@ -1538,9 +1747,27 @@ std::string CallWindowManager::invokeUiaAction(const std::string& action) {
                         if (containsAny(lower, needles)) {
                             bool skip = false;
                             if (action == "leave" && containsAny(lower, {L"\u0434\u043b\u044f \u0432\u0441\u0435\u0445", L"for all"})) skip = true;
-                            if (!skip && clickUiaElement(el)) {
-                                clicked = true;
-                                matchedName = wideToUtf8(wname);
+                            if (!skip) {
+                                if (wantMicState != -1) {
+                                    int cur = getUiaToggleState(el);
+                                    if (cur == wantMicState) {
+                                        micToggleOn_.store(wantMicState);
+                                        clicked = true;
+                                        matchedName = "already_state";
+                                    } else {
+                                        bool wasHidden = currentlyHidden_.load();
+                                        if (wasHidden) EnableWindow(ch, TRUE);
+                                        if (clickUiaElement(el)) {
+                                            clicked = true;
+                                            matchedName = wideToUtf8(wname);
+                                            micToggleOn_.store(wantMicState);
+                                        }
+                                        if (wasHidden) EnableWindow(ch, FALSE);
+                                    }
+                                } else if (clickUiaElement(el)) {
+                                    clicked = true;
+                                    matchedName = wideToUtf8(wname);
+                                }
                             }
                         }
                     }

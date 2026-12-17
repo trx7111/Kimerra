@@ -396,11 +396,18 @@ SignalsmithStretch = ((Module, audioNodeKey) => {
 		} catch (e) {
 			if (!audioContext[promiseKey]) {
 				let moduleUrl = createNode.moduleUrl;
+				let createdObjectUrl = false;
 				if (!moduleUrl) {
 					let moduleCode = `(${registerWorkletProcessor})((_scriptName=>${Module})(),${JSON.stringify(audioNodeKey)})`;
 					moduleUrl = URL.createObjectURL(new Blob([moduleCode], {type: 'text/javascript'}));
+					createdObjectUrl = true;
 				}
 				audioContext[promiseKey] = audioContext.audioWorklet.addModule(moduleUrl);
+				if (createdObjectUrl) {
+					Promise.resolve(audioContext[promiseKey]).finally(() => {
+						try { URL.revokeObjectURL(moduleUrl); } catch (_) {}
+					});
+				}
 			}
 			try {
 				await audioContext[promiseKey];

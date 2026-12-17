@@ -67,18 +67,41 @@ inline std::string loadResourceUtf8(int resId) {
 }
 
 inline bool findJsonKeyPos(const std::string& json, const std::string& key, size_t& valStart) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = 0;
-    while ((pos = json.find(pat, pos)) != std::string::npos) {
-        size_t p = pos + pat.size();
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p < json.size() && json[p] == ':') {
-            ++p;
-            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-            valStart = p;
-            return true;
+    size_t i = 0;
+    const size_t n = json.size();
+    while (i < n) {
+        if (json[i] == '"') {
+            size_t strStart = i + 1;
+            ++i;
+            bool escaped = false;
+            std::string tok;
+            while (i < n) {
+                char c = json[i++];
+                if (escaped) {
+                    tok.push_back(c);
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    break;
+                } else {
+                    tok.push_back(c);
+                }
+            }
+            size_t p = i;
+            while (p < n && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+            if (p < n && json[p] == ':') {
+                // Only match unescaped exact key (or check raw substring when no escapes existed)
+                if (tok == key || (i - 1 >= strStart && json.compare(strStart, i - 1 - strStart, key) == 0)) {
+                    ++p;
+                    while (p < n && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+                    valStart = p;
+                    return true;
+                }
+            }
+        } else {
+            ++i;
         }
-        pos += pat.size();
     }
     return false;
 }

@@ -17,8 +17,9 @@ namespace tc {
 
 namespace {
 
-int parseSemverParts(const std::string& v, int parts[3]) {
+int parseSemverParts(const std::string& v, int parts[3], bool* outPre = nullptr) {
     parts[0] = parts[1] = parts[2] = 0;
+    if (outPre) *outPre = false;
     std::string s = v;
     if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s = s.substr(1);
     int idx = 0;
@@ -32,21 +33,45 @@ int parseSemverParts(const std::string& v, int parts[3]) {
             }
             parts[idx++] = val;
         } else {
-            if (s[i] == '-' || s[i] == '+') break;
+            if (s[i] == '-') {
+                if (outPre) *outPre = true;
+                break;
+            }
+            if (s[i] == '+') break;
             ++i;
         }
+    }
+    while (i < s.size()) {
+        if (s[i] == '-') {
+            if (outPre) *outPre = true;
+            break;
+        }
+        if (s[i] == '+') break;
+        ++i;
     }
     return idx;
 }
 
 int compareSemver(const std::string& a, const std::string& b) {
     int pa[3]{}, pb[3]{};
-    parseSemverParts(a, pa);
-    parseSemverParts(b, pb);
+    bool aPre = false, bPre = false;
+    parseSemverParts(a, pa, &aPre);
+    parseSemverParts(b, pb, &bPre);
     for (int i = 0; i < 3; ++i) {
         if (pa[i] != pb[i]) return (pa[i] > pb[i]) ? 1 : -1;
     }
+    if (aPre != bPre) return aPre ? -1 : 1;
     return 0;
+}
+
+std::string escapeCmdPct(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '%') out += "%%";
+        else out.push_back(c);
+    }
+    return out;
 }
 
 std::string stripLeadingV(const std::string& v) {
@@ -67,7 +92,7 @@ bool httpGetHttps(const std::wstring& url, std::string& outBody, int& outStatus)
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 6000, 6000, 10000, 15000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -117,7 +142,7 @@ bool httpGetWebRedirectLocation(const std::wstring& url, std::string& outLocatio
     uc.dwUrlPathLength = 2047;
     if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &uc)) return false;
 
-    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    HINTERNET hSess = WinHttpOpen(L"Kimerra/1.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) return false;
     WinHttpSetTimeouts(hSess, 5000, 5000, 6000, 8000);
     DWORD noRedir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -265,7 +290,7 @@ std::string UpdaterManager::checkLatestJson() {
             size_t tagPos = loc.find("/releases/tag/");
             if (tagPos != std::string::npos) {
                 std::string tag = loc.substr(tagPos + 14);
-                size_t q = tag.find_first_of("?#");
+                size_t q = tag.find_first_of("?#/\r\n");
                 if (q != std::string::npos) tag = tag.substr(0, q);
                 std::string latestVer = stripLeadingV(tag);
                 std::string dlUrl = std::string("https://github.com/") + YT_GITHUB_REPO + "/releases/download/" + tag + "/" + YT_ASSET_NAME;
@@ -325,8 +350,11 @@ std::string UpdaterManager::checkLatestJson() {
             bool inStr = false;
             while (pos < body.size()) {
                 char c = body[pos];
-                if (c == '"' && (pos == 0 || body[pos - 1] != '\\')) inStr = !inStr;
-                else if (!inStr) {
+                if (c == '"') {
+                    int bs = 0;
+                    for (size_t k = pos; k > objStart && body[k - 1] == '\\'; --k) ++bs;
+                    if ((bs & 1) == 0) inStr = !inStr;
+                } else if (!inStr) {
                     if (c == '{') ++objDepth;
                     else if (c == '}') {
                         if (--objDepth == 0) { ++pos; break; }
@@ -513,7 +541,7 @@ std::string UpdaterManager::startDownloadAndApply(
             uc.lpszUrlPath = path;
             uc.dwUrlPathLength = 2047;
             if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) return false;
-            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
             if (!hSess) return false;
             WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 30000);
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -570,7 +598,7 @@ std::string UpdaterManager::startDownloadAndApply(
             if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
                 return false;
             }
-            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.1.5", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+            HINTERNET hSess = WinHttpOpen(L"Kimerra/1.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
             if (!hSess) return false;
             WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
             DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -633,6 +661,7 @@ std::string UpdaterManager::startDownloadAndApply(
                                 }
                                 CloseHandle(hFile);
                                 ok = !ioErr && totalDownloaded > 200 * 1024 &&
+                                     (contentLen == 0 || totalDownloaded == contentLen) &&
                                      (!useRange || totalDownloaded == rangeEndInclusive + 1);
                             }
                         }
@@ -699,11 +728,15 @@ std::string UpdaterManager::startDownloadAndApply(
                 detail_ = "\u041f\u0435\u0440\u0435\u043d\u043e\u0441 \u043f\u0440\u043e\u0444\u0438\u043b\u044f \u0438 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u043e\u0433\u043e \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...";
                 percent_ = 72;
             }
-            preparePortableUpdateFn(tempExe, [this](int subPct) {
+            bool prepOk = preparePortableUpdateFn(tempExe, [this](int subPct) {
                 std::lock_guard<std::mutex> lk(mtx_);
                 int clamped = (std::max)(0, (std::min)(100, subPct));
                 percent_ = 72 + (clamped * 26) / 100;
             });
+            if (!prepOk) {
+                DeleteFileW(tempExe.c_str());
+                return fail("\u041e\u0448\u0438\u0431\u043a\u0430 \u043f\u0435\u0440\u0435\u043d\u043e\u0441\u0430 \u043f\u0440\u043e\u0444\u0438\u043b\u044f \u0438 runtime");
+            }
         }
 
         {
@@ -717,11 +750,15 @@ std::string UpdaterManager::startDownloadAndApply(
         GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
         std::wstring selfStr(selfPath);
         std::wstring selfDir = selfStr.substr(0, selfStr.find_last_of(L"\\/"));
+        bool writableSelfDir = isDirWritable(selfDir);
 
         std::wstring cmdPath = std::wstring(tempDir) + L"ytc_apply_upd_" + std::to_wstring(pid) + L".cmd";
         {
-            std::string sTemp = wideToUtf8(tempExe);
-            std::string sSelf = wideToUtf8(selfStr);
+            std::string sTemp = escapeCmdPct(wideToUtf8(tempExe));
+            std::string sSelf = escapeCmdPct(wideToUtf8(selfStr));
+            std::string launchLine = writableSelfDir
+                ? ("start \"\" \"" + sSelf + "\"\r\n")
+                : ("explorer.exe \"" + sSelf + "\"\r\n");
             std::string script =
                 "@echo off\r\n"
                 "chcp 65001 >nul\r\n"
@@ -742,8 +779,8 @@ std::string UpdaterManager::startDownloadAndApply(
                 "goto :cleanup\r\n"
                 ":launched\r\n"
                 "del /f /q \"" + sTemp + "\" >nul 2>&1\r\n"
-                ":launched_moved\r\n"
-                "start \"\" \"" + sSelf + "\"\r\n"
+                ":launched_moved\r\n" +
+                launchLine +
                 ":cleanup\r\n"
                 "del /f /q \"%~f0\" >nul 2>&1\r\n";
             HANDLE hf = CreateFileW(cmdPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -755,7 +792,7 @@ std::string UpdaterManager::startDownloadAndApply(
         }
 
         bool launched = false;
-        if (isDirWritable(selfDir)) {
+        if (writableSelfDir) {
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             si.dwFlags = STARTF_USESHOWWINDOW;
@@ -789,7 +826,6 @@ std::string UpdaterManager::startDownloadAndApply(
         }
 
         if (requestAppQuit) requestAppQuit();
-        busy_.store(false);
     });
 
     return R"({"ok":true})";
@@ -880,9 +916,16 @@ std::string computeFileSha256Hex(const std::wstring& path) {
 
 } // namespace
 
+std::string g_lastTmCurVer;
+
 std::string UpdaterManager::checkTelemostPatchUpdateJson(const std::wstring& telemostExePath) {
     std::string curVer = readPeFileVersionStr(telemostExePath);
-    HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.9.3.10846", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (!curVer.empty()) {
+        std::lock_guard<std::mutex> lk(tmMtx_);
+        g_lastTmCurVer = curVer;
+    }
+    std::wstring ua = L"YandexTelemost/" + utf8ToWide(curVer.empty() ? "3.9.3.10846" : curVer);
+    HINTERNET hSess = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!hSess) {
         return std::string("{\"ok\":false,\"isPortable\":false,\"currentVersion\":") + jsonEscape(curVer) + ",\"error\":\"winhttp_init_failed\"}";
     }
@@ -987,7 +1030,13 @@ std::string UpdaterManager::startTelemostPatchUpdate(
         if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
             return fail("\u041d\u0435\u043a\u043e\u0440\u0440\u0435\u043a\u0442\u043d\u044b\u0439 URL \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0449\u0438\u043a\u0430");
         }
-        HINTERNET hSess = WinHttpOpen(L"YandexTelemost/3.9.3.10846", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        std::string curVerUa;
+        {
+            std::lock_guard<std::mutex> lk(tmMtx_);
+            curVerUa = g_lastTmCurVer.empty() ? "3.9.3.10846" : g_lastTmCurVer;
+        }
+        std::wstring tmUa = L"YandexTelemost/" + utf8ToWide(curVerUa);
+        HINTERNET hSess = WinHttpOpen(tmUa.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
         if (!hSess) return fail("\u041e\u0448\u0438\u0431\u043a\u0430 WinHTTP");
         WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 60000);
         DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -1065,8 +1114,8 @@ std::string UpdaterManager::startTelemostPatchUpdate(
         GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
         std::wstring cmdPath = std::wstring(tempDir) + L"ytc_tm_patch_" + std::to_wstring(pid) + L".cmd";
         {
-            std::string sMsi = wideToUtf8(msiPath);
-            std::string sSelf = wideToUtf8(selfPath);
+            std::string sMsi = escapeCmdPct(wideToUtf8(msiPath));
+            std::string sSelf = escapeCmdPct(wideToUtf8(selfPath));
             std::string script =
                 "@echo off\r\n"
                 "chcp 65001 >nul\r\n"
@@ -1077,11 +1126,12 @@ std::string UpdaterManager::startTelemostPatchUpdate(
                 "  ping -n 2 127.0.0.1 >nul\r\n"
                 ")\r\n"
                 ":runmsi\r\n"
-                "taskkill /F /IM YandexTelemost.exe >nul 2>&1\r\n"
-                "taskkill /F /IM QtWebEngineProcess.exe >nul 2>&1\r\n"
+                "taskkill /T /F /IM YandexTelemost.exe >nul 2>&1\r\n"
                 "msiexec.exe /i \"" + sMsi + "\" /passive /norestart\r\n"
-                "del /f /q \"" + sMsi + "\" >nul 2>&1\r\n"
-                "start \"\" \"" + sSelf + "\"\r\n"
+                "set \"EC=%errorlevel%\"\r\n"
+                "if \"%EC%\"==\"0\" del /f /q \"" + sMsi + "\" >nul 2>&1\r\n"
+                "if \"%EC%\"==\"3010\" del /f /q \"" + sMsi + "\" >nul 2>&1\r\n"
+                "explorer.exe \"" + sSelf + "\"\r\n"
                 "del /f /q \"%~f0\" >nul 2>&1\r\n";
             HANDLE hf = CreateFileW(cmdPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hf != INVALID_HANDLE_VALUE) {
@@ -1111,7 +1161,6 @@ std::string UpdaterManager::startTelemostPatchUpdate(
             tmDetail_ = "\u0417\u0430\u043f\u0443\u0441\u043a \u0448\u0442\u0430\u0442\u043d\u043e\u0433\u043e \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u042f\u043d\u0434\u0435\u043a\u0441 \u0422\u0435\u043b\u0435\u043c\u043e\u0441\u0442\u0430...";
             tmPercent_ = 100;
         }
-        tmBusy_.store(false);
         if (requestAppQuit) requestAppQuit();
     });
 

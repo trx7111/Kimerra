@@ -23,7 +23,9 @@ struct DockConfig {
     double cssH = 0;
     double vw = 0;
     double vh = 0;
+    int cropTop = 0;
     int cropBottom = 0;
+    int cornerRadius = 0;
     double dpr = 1.0;
     bool dragging = false;
 };
@@ -59,6 +61,8 @@ public:
     void setAuthReady(bool ready);
     bool setMainFullscreen(bool enabled);
     bool isMainFullscreen() const { return mainFullscreen_.load(); }
+    void setClassicMode(bool classic);
+    void removeAllTrayIcons();
 
     static bool isScreencastButtonSharing(int toggleState, const std::wstring& nameLower, const std::wstring& helpLower);
 
@@ -74,6 +78,7 @@ private:
     std::string collectUiaDump();
     void inspectLiveCallState(HWND ch);
     void clampMainWindowToWorkArea(HWND mh, bool forceClamp);
+    void applyDwmFrameStyle(HWND mh);
     void updateTrayIconState();
     void createOwnTrayIcon();
     void destroyOwnTrayIcon();
@@ -92,20 +97,24 @@ private:
     std::atomic<HWND> mainHwnd_{nullptr};
     std::atomic<HWND> callHwnd_{nullptr};
     std::atomic<HWND> trayHwnd_{nullptr};
-    HWND ownTrayHwnd_ = nullptr;
-    bool ownTrayAdded_ = false;
-    bool trayPatched_ = false;
+    std::atomic<HWND> ownTrayHwnd_{nullptr};
+    std::atomic<bool> ownTrayAdded_{false};
+    std::atomic<bool> trayPatched_{false};
     DWORD startTick_ = 0;
     DWORD lastTrayTryTick_ = 0;
     bool traySeen_ = false;
     bool mainSeen_ = false;
     DWORD mainMissingSince_ = 0;
     std::atomic<bool> authReady_{false};
+    std::atomic<bool> classicMode_{false};
     std::atomic<bool> appClosing_{false};
     std::atomic<bool> paused_{false};
     std::atomic<bool> dockDirty_{false};
+    std::atomic<bool> winEventDirty_{false};
+    std::atomic<bool> stateDirty_{false};
     std::atomic<DWORD> leaveDismissUntil_{0};
     DWORD lastClampTick_ = 0;
+    HWND dwmStyledHwnd_ = nullptr;
     DWORD disabledWithoutDialogSince_ = 0;
     HWND lastClosedPromoHwnd_ = nullptr;
     DWORD lastClosedPromoTick_ = 0;
@@ -129,12 +138,22 @@ private:
     HWND savedCallParent_ = nullptr;
     bool callStylesSaved_ = false;
     bool childParented_ = false;
-    bool currentlyDocked_ = false;
-    bool currentlyHidden_ = false;
+    std::atomic<bool> currentlyDocked_{false};
+    std::atomic<bool> currentlyHidden_{false};
+    HWND dwmStyledCallHwnd_ = nullptr;
     int lastRgnX_ = -1;
+    int lastRgnTop_ = -1;
     int lastRgnW_ = -1;
     int lastRgnH_ = -1;
+    int lastRgnRad_ = -1;
+    int lastBlackW_ = 0;
+    int lastBlackH_ = 0;
+    DWORD lastStateInspectTick_ = 0;
+    DWORD lastPopupSweepTick_ = 0;
     bool rgnApplied_ = false;
+
+    std::mutex statusMtx_;
+    std::string cachedCallTitle_;
 
     std::mutex dockMtx_;
     DockConfig dockCfg_{};

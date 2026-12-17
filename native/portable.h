@@ -28,6 +28,8 @@ void hidePortableClosingSplash();
 
 bool readPortableGpuAccel(const PortableSession& session);
 bool writePortableGpuAccel(const PortableSession& session, bool enabled);
+bool readPortableBlockYmNotif(const PortableSession& session);
+bool writePortableBlockYmNotif(const PortableSession& session, bool blocked);
 
 std::string getPortableTelemostVersion(const PortableSession& session);
 std::string checkTelemostPortableUpdate(const PortableSession& session);

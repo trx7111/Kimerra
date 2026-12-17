@@ -32,7 +32,7 @@
     { id: "badumtss",     icon: "🥁", name: "Ба-дум-тсс",      builtin: true, durMs: 1150 },
     { id: "sad_trombone", icon: "🎺", name: "Тромбон",         builtin: true, durMs: 1850 },
     { id: "bruh",         icon: "🗿", name: "Брух",            builtin: true, durMs: 700 },
-    { id: "coin",         icon: "🪙", name: "Монетка",         builtin: true, durMs: 550 },
+    { id: "coin",         icon: "💰", name: "Монетка",         builtin: true, durMs: 550 },
     { id: "applause",     icon: "👏", name: "Аплодисменты",    builtin: true, durMs: 1900 },
     { id: "alert",        icon: "🚨", name: "Тревога",         builtin: true, durMs: 1200 },
     { id: "win_error",    icon: "💻", name: "Ошибка Win",      builtin: true, durMs: 650 }
@@ -412,7 +412,9 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
               outputChannelCount: [1]
             });
             if (typeof node.configure === "function") {
-              await node.configure({ preset: "cheaper" }).catch(() => {});
+              await node.configure({ preset: "default" }).catch(() =>
+                node.configure({ preset: "cheaper" }).catch(() => {})
+              );
             }
             await node.schedule({
               active: true,
@@ -424,7 +426,7 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
             });
             return node;
           })(),
-          new Promise((_, rej) => setTimeout(() => rej(new Error("Signalsmith timeout")), 1500))
+          new Promise((_, rej) => setTimeout(() => rej(new Error("Signalsmith timeout")), 3000))
         ]);
         if (NS.VoiceFx) NS.VoiceFx.engineType = "signalsmith-wasm";
         return stretch;
@@ -546,7 +548,7 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
       comp.attack.value = 0.004;
       comp.release.value = 0.14;
       const makeup = ctx.createGain();
-      makeup.gain.value = 1.41; // +3 dB studio presence
+      makeup.gain.value = 1.15; // gentle +1.2 dB studio presence without overdrive
 
       tail.connect(hp);
       hp.connect(warm);
@@ -572,26 +574,28 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
     return tail;
   }
 
-  async function applyEffectChain(ctx, tail, eff, fxNodes, pitchBuilderFn) {
+  async function applyEffectChain(ctx, tail, eff, fxNodes, pitchBuilderFn, timers = null) {
     if (!eff || eff.id === "none") return tail;
 
-    // 1. Primary pitch + optional dual-voice layer
+    // 1. Primary pitch + optional warm/shimmer accent layer (single WASM node avoids comb-filter phase issues)
     if (eff.pitchSt && Math.abs(eff.pitchSt) > 0.05) {
+      const ps = await pitchBuilderFn(ctx, eff.pitchSt, eff.formantSt || 0, eff.formantBaseHz || 0);
       if (eff.subPitchSt && Math.abs(eff.subPitchSt) > 0.05) {
         const sumPitch = ctx.createGain();
-        const pMain = await pitchBuilderFn(ctx, eff.pitchSt, eff.formantSt || 0, eff.formantBaseHz || 0);
-        const pSub = await pitchBuilderFn(ctx, eff.subPitchSt, (eff.formantSt || 0) * 1.3, eff.formantBaseHz || 0);
-        const subGain = ctx.createGain();
-        subGain.gain.value = eff.subMix || 0.45;
-        tail.connect(pMain);
-        tail.connect(pSub);
-        pMain.connect(sumPitch);
-        pSub.connect(subGain);
-        subGain.connect(sumPitch);
-        fxNodes.push(sumPitch, pMain, pSub, subGain);
+        const accentFlt = ctx.createBiquadFilter();
+        accentFlt.type = eff.subPitchSt < 0 ? "lowpass" : "bandpass";
+        accentFlt.frequency.value = eff.subPitchSt < 0 ? 280 : 1650;
+        accentFlt.Q.value = eff.subPitchSt < 0 ? 0.9 : 1.1;
+        const accentGain = ctx.createGain();
+        accentGain.gain.value = Math.min(0.32, (eff.subMix || 0.4) * 0.45);
+        tail.connect(ps);
+        ps.connect(sumPitch);
+        ps.connect(accentFlt);
+        accentFlt.connect(accentGain);
+        accentGain.connect(sumPitch);
+        fxNodes.push(sumPitch, ps, accentFlt, accentGain);
         tail = sumPitch;
       } else {
-        const ps = await pitchBuilderFn(ctx, eff.pitchSt, eff.formantSt || 0, eff.formantBaseHz || 0);
         tail.connect(ps);
         fxNodes.push(ps);
         tail = ps;
@@ -764,7 +768,7 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
       tail = revSum;
     }
 
-    // 9. Static radio hiss
+    // 9. Static radio hiss (gated by speech RMS when real-time timers are active)
     if (eff.noiseLevel) {
       const sum = ctx.createGain();
       const nb = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
@@ -774,9 +778,31 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
       nSrc.buffer = nb;
       nSrc.loop = true;
       nSrc.start();
+      const nGate = ctx.createGain();
+      nGate.gain.value = Array.isArray(timers) ? 0.0 : 1.0;
       tail.connect(sum);
-      nSrc.connect(sum);
-      fxNodes.push(sum, nSrc);
+      nSrc.connect(nGate);
+      nGate.connect(sum);
+      fxNodes.push(sum, nSrc, nGate);
+      if (Array.isArray(timers) && typeof ctx.createAnalyser === "function") {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        tail.connect(analyser);
+        fxNodes.push(analyser);
+        const td = new Float32Array(analyser.fftSize);
+        let sq = 0;
+        const tid = setInterval(() => {
+          try {
+            analyser.getFloatTimeDomainData(td);
+            sq = 0;
+            for (let i = 0; i < td.length; i++) sq += td[i] * td[i];
+            const rms = Math.sqrt(sq / td.length);
+            const target = rms > 0.015 ? 1.0 : 0.0;
+            nGate.gain.setTargetAtTime(target, ctx.currentTime, 0.03);
+          } catch (_) {}
+        }, 45);
+        timers.push(tid);
+      }
       tail = sum;
     }
 
@@ -795,6 +821,7 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
 
   class VoiceFxManager {
     constructor() {
+      this.fxEnabled = localStorage.getItem("tc_vfx_enabled") === "1";
       this.effectId = localStorage.getItem("tc_vfx_id") || "none";
       if (!EFFECTS.some((e) => e.id === this.effectId)) this.effectId = "none";
       this.profile = "standard";
@@ -880,8 +907,12 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
       return PROFILES;
     }
 
+    getEffectiveEffectId() {
+      return this.fxEnabled ? (this.effectId || "none") : "none";
+    }
+
     needsVoiceFxRelay() {
-      return this.effectId !== "none" || this.profile === "voice_isolation" || this.profile === "studio";
+      return this.getEffectiveEffectId() !== "none" || this.profile === "voice_isolation" || this.profile === "studio";
     }
 
     needsWebRtcRelay() {
@@ -1068,7 +1099,8 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
     }
 
     async _resolveMicConstraint() {
-      const hasCustomFx = (this.effectId && this.effectId !== "none") || this.soundpadPlaying;
+      const effId = this.getEffectiveEffectId();
+      const hasCustomFx = effId !== "none";
       const isStudio = this.profile === "studio";
       const isIso = this.profile === "voice_isolation";
       const bypassAllBrowser = hasCustomFx || isStudio;
@@ -1102,7 +1134,7 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
     }
 
     async _ensureGraph() {
-      const eff = this.getEffectMeta(this.effectId);
+      const eff = this.getEffectMeta(this.getEffectiveEffectId());
       const needGraph = this.needsWebRtcRelay() || this.selfMonitor;
       if (!needGraph) {
         this._teardownGraph();
@@ -1140,7 +1172,7 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
       this.fxNodes = [src, inGain];
 
       let tail = await applyProfileChain(ctx, inGain, this.profile, () => this.vadThreshold, this.fxNodes, this._timers);
-      tail = await applyEffectChain(ctx, tail, eff, this.fxNodes, buildPitchNode);
+      tail = await applyEffectChain(ctx, tail, eff, this.fxNodes, buildPitchNode, this._timers);
 
       // Final broadcast safety limiter (replaces Telemost AGC when browser NS/AGC are bypassed)
       const comp = ctx.createDynamicsCompressor();
@@ -1205,11 +1237,20 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
       }
     }
 
+    async setFxEnabled(enabled, opts = {}) {
+      this.fxEnabled = !!enabled;
+      localStorage.setItem("tc_vfx_enabled", this.fxEnabled ? "1" : "0");
+      return this._applyRelayConfig(opts);
+    }
+
     async setEffect(effectId, opts = {}) {
       const valid = EFFECTS.some((e) => e.id === effectId) ? effectId : "none";
       this.effectId = valid;
       localStorage.setItem("tc_vfx_id", valid);
+      return this._applyRelayConfig(opts);
+    }
 
+    async _applyRelayConfig(opts = {}) {
       if (!this.needsWebRtcRelay() && !this.selfMonitor) {
         this._teardownGraph();
         this._closeOutgoingPeers();
@@ -1312,7 +1353,8 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return false;
       try {
-        const audioCfg = await this._resolveMicConstraint().catch(() => ({ echoCancellation: true, noiseSuppression: true, autoGainControl: true }));
+        const rawCfg = await this._resolveMicConstraint().catch(() => ({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }));
+        const audioCfg = Object.assign({}, (rawCfg && rawCfg.audio) ? rawCfg.audio : rawCfg);
         let stream;
         try {
           stream = await navigator.mediaDevices.getUserMedia({ audio: audioCfg });
@@ -1320,7 +1362,8 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
           delete audioCfg.deviceId;
           stream = await navigator.mediaDevices.getUserMedia({ audio: audioCfg });
         }
-        const ctx = new AC({ latencyHint: "interactive" });
+        const ctx = new AC({ sampleRate: 48000, latencyHint: "interactive" });
+        if (ctx.state === "suspended") await ctx.resume().catch(() => {});
         const src = ctx.createMediaStreamSource(stream);
         this._whisperStream = stream;
         this._whisperCtx = ctx;
@@ -1453,8 +1496,9 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
     setSoundpadVolume(pct) {
       this.soundpadVolume = Math.max(0, Math.min(200, Math.round(Number(pct) ?? 100)));
       localStorage.setItem("tc_soundpad_vol", String(this.soundpadVolume));
-      if (this._spOutGain && this.ctx) {
-        this._spOutGain.gain.setValueAtTime((this.soundpadVolume / 100) * 0.85, this.ctx.currentTime);
+      const spCtx = this._spCtx || this._playCtx;
+      if (this._spOutGain && spCtx) {
+        this._spOutGain.gain.setValueAtTime((this.soundpadVolume / 100) * 0.85, spCtx.currentTime);
       }
     }
 
@@ -1699,7 +1743,7 @@ registerProcessor("kimerra-bitcrush", KimerraBitcrushProcessor);
         const S = NS.Sync;
         const rec = S && S._latestPresenceByGuid && S._latestPresenceByGuid.get(guid);
         if (!rec) return true;
-        return (rec.voiceFx && rec.voiceFx !== "none") || (rec.voiceProfile && rec.voiceProfile !== "standard");
+        return (rec.voiceFx && rec.voiceFx !== "none") || rec.voiceProfile === "voice_isolation" || rec.voiceProfile === "studio";
       } catch (_) { return true; }
     }
 

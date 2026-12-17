@@ -31,6 +31,11 @@ public:
         return active_.load();
     }
 
+    bool isClipboardAllowed() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return allowClipboard_;
+    }
+
     void setConfigFromJson(const std::string& body) {
         bool en = tc::extractJsonBool(body, "enabled", false);
         std::string srcId = tc::extractJsonString(body, "sourceId");
@@ -42,6 +47,9 @@ public:
         if (!srcId.empty()) sourceId_ = srcId;
         cachedMonitors_.clear();
         cachedMonitorsTick_ = 0;
+        if (allowKeyboard_ && !allowKb) {
+            releaseAllKeysLocked();
+        }
         allowKeyboard_ = allowKb;
         blockDangerous_ = blockDmg;
         allowClipboard_ = allowClip;
@@ -92,10 +100,12 @@ public:
                     mi.mi.dwFlags |= (isDown ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP);
                     mi.mi.mouseData = (btn == 3) ? XBUTTON1 : XBUTTON2;
                 }
-                if (btn >= 0 && btn <= 4) {
+                UINT sent = SendInput(1, &mi, sizeof(INPUT));
+                if (sent == 1 && btn >= 0 && btn <= 4) {
                     if (isDown) heldMouseMask_ |= (1u << btn);
                     else heldMouseMask_ &= ~(1u << btn);
                 }
+                return sent == 1;
             } else if (pktType == 0x12 && param1 != 0) {
                 int delta = (param1 > 0) ? -WHEEL_DELTA : WHEEL_DELTA;
                 if (std::abs(param1) >= 20) delta = std::clamp(-param1, -WHEEL_DELTA * 4, WHEEL_DELTA * 4);
@@ -110,20 +120,23 @@ public:
             if (param2 <= 0 || param2 > 254) return false;
             uint16_t vk = static_cast<uint16_t>(param2);
             bool isDown = (param1 != 0);
-            bool alt = isKeyHeldLocked(VK_MENU) || isKeyHeldLocked(VK_LMENU) || isKeyHeldLocked(VK_RMENU);
-            bool ctrl = isKeyHeldLocked(VK_CONTROL) || isKeyHeldLocked(VK_LCONTROL) || isKeyHeldLocked(VK_RCONTROL);
-            bool win = isKeyHeldLocked(VK_LWIN) || isKeyHeldLocked(VK_RWIN);
-            bool shift = isKeyHeldLocked(VK_SHIFT) || isKeyHeldLocked(VK_LSHIFT) || isKeyHeldLocked(VK_RSHIFT);
+            bool alt = isKeyHeldLocked(VK_MENU) || isKeyHeldLocked(VK_LMENU) || isKeyHeldLocked(VK_RMENU) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+            bool ctrl = isKeyHeldLocked(VK_CONTROL) || isKeyHeldLocked(VK_LCONTROL) || isKeyHeldLocked(VK_RCONTROL) || ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+            bool win = isKeyHeldLocked(VK_LWIN) || isKeyHeldLocked(VK_RWIN) || ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+            bool shift = isKeyHeldLocked(VK_SHIFT) || isKeyHeldLocked(VK_LSHIFT) || isKeyHeldLocked(VK_RSHIFT) || ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
             if (isDown && blockDangerous_ && isDangerousKeyCombo(vk, alt, ctrl, win, shift)) return false;
-            if (isDown) heldKeys_.insert(vk);
-            else heldKeys_.erase(vk);
 
             INPUT ki{};
             ki.type = INPUT_KEYBOARD;
             ki.ki.wVk = vk;
             ki.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
             ki.ki.dwFlags = (isDown ? 0u : KEYEVENTF_KEYUP) | (isExtendedVk(vk) ? KEYEVENTF_EXTENDEDKEY : 0u);
-            return SendInput(1, &ki, sizeof(INPUT)) == 1;
+            UINT sent = SendInput(1, &ki, sizeof(INPUT));
+            if (sent == 1) {
+                if (isDown) heldKeys_.insert(vk);
+                else heldKeys_.erase(vk);
+            }
+            return sent == 1;
         }
         return false;
     }
@@ -190,10 +203,12 @@ public:
                     mi.mi.dwFlags |= (isDown ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP);
                     mi.mi.mouseData = (btn == 3) ? XBUTTON1 : XBUTTON2;
                 }
-                if (btn >= 0 && btn <= 4) {
+                UINT sent = SendInput(1, &mi, sizeof(INPUT));
+                if (sent == 1 && btn >= 0 && btn <= 4) {
                     if (isDown) heldMouseMask_ |= (1u << btn);
                     else heldMouseMask_ &= ~(1u << btn);
                 }
+                return std::string("{\"ok\":") + (sent == 1 ? "true" : "false") + "}";
             } else if (t == "wheel") {
                 int dy = tc::extractJsonInt(body, "dy", 0);
                 if (dy != 0) {
@@ -219,26 +234,95 @@ public:
             }
             uint16_t vk = static_cast<uint16_t>(vkInt);
             bool isDown = (t == "keydown");
+            bool ext = tc::extractJsonBool(body, "ext", false);
 
-            bool alt = isKeyHeldLocked(VK_MENU) || isKeyHeldLocked(VK_LMENU) || isKeyHeldLocked(VK_RMENU);
-            bool ctrl = isKeyHeldLocked(VK_CONTROL) || isKeyHeldLocked(VK_LCONTROL) || isKeyHeldLocked(VK_RCONTROL);
-            bool win = isKeyHeldLocked(VK_LWIN) || isKeyHeldLocked(VK_RWIN);
-            bool shift = isKeyHeldLocked(VK_SHIFT) || isKeyHeldLocked(VK_LSHIFT) || isKeyHeldLocked(VK_RSHIFT);
+            bool alt = isKeyHeldLocked(VK_MENU) || isKeyHeldLocked(VK_LMENU) || isKeyHeldLocked(VK_RMENU) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+            bool ctrl = isKeyHeldLocked(VK_CONTROL) || isKeyHeldLocked(VK_LCONTROL) || isKeyHeldLocked(VK_RCONTROL) || ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+            bool win = isKeyHeldLocked(VK_LWIN) || isKeyHeldLocked(VK_RWIN) || ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+            bool shift = isKeyHeldLocked(VK_SHIFT) || isKeyHeldLocked(VK_LSHIFT) || isKeyHeldLocked(VK_RSHIFT) || ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
 
             if (isDown && blockDangerous_ && isDangerousKeyCombo(vk, alt, ctrl, win, shift)) {
                 return R"({"ok":false,"blocked":"dangerous_combo"})";
             }
 
-            if (isDown) heldKeys_.insert(vk);
-            else heldKeys_.erase(vk);
-
             INPUT ki{};
             ki.type = INPUT_KEYBOARD;
             ki.ki.wVk = vk;
             ki.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-            ki.ki.dwFlags = (isDown ? 0u : KEYEVENTF_KEYUP) | (isExtendedVk(vk) ? KEYEVENTF_EXTENDEDKEY : 0u);
+            ki.ki.dwFlags = (isDown ? 0u : KEYEVENTF_KEYUP) | ((ext || isExtendedVk(vk)) ? KEYEVENTF_EXTENDEDKEY : 0u);
             UINT sent = SendInput(1, &ki, sizeof(INPUT));
+            if (sent == 1) {
+                if (isDown) heldKeys_.insert(vk);
+                else heldKeys_.erase(vk);
+            }
             return std::string("{\"ok\":") + (sent == 1 ? "true" : "false") + "}";
+        }
+
+        if (t == "unicode") {
+            if (!allowKeyboard_) return R"({"ok":false,"blocked":"keyboard_disabled"})";
+            std::string txt = tc::extractJsonString(body, "text");
+            std::wstring w = tc::utf8ToWide(txt);
+            if (w.empty() || w.size() > 64) return R"({"ok":false,"error":"invalid_unicode"})";
+            std::vector<INPUT> seq;
+            seq.reserve(w.size() * 2);
+            for (wchar_t ch : w) {
+                INPUT kd{};
+                kd.type = INPUT_KEYBOARD;
+                kd.ki.wScan = static_cast<WORD>(ch);
+                kd.ki.dwFlags = KEYEVENTF_UNICODE;
+                seq.push_back(kd);
+                INPUT ku = kd;
+                ku.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                seq.push_back(ku);
+            }
+            UINT sent = SendInput(static_cast<UINT>(seq.size()), seq.data(), sizeof(INPUT));
+            return std::string("{\"ok\":") + (sent == seq.size() ? "true" : "false") + "}";
+        }
+
+        if (t == "combo") {
+            if (!allowKeyboard_) return R"({"ok":false,"blocked":"keyboard_disabled"})";
+            std::string name = tc::extractJsonString(body, "name");
+            std::vector<uint16_t> keys;
+            if (name == "alt_tab") keys = {VK_MENU, VK_TAB};
+            else if (name == "win") keys = {VK_LWIN};
+            else if (name == "win_d") keys = {VK_LWIN, 'D'};
+            else if (name == "ctrl_c") keys = {VK_CONTROL, 'C'};
+            else if (name == "ctrl_v") keys = {VK_CONTROL, 'V'};
+            else if (name == "prtsc") keys = {VK_SNAPSHOT};
+            else if (name == "alt_f4") {
+                if (blockDangerous_) return R"({"ok":false,"blocked":"dangerous_combo"})";
+                keys = {VK_MENU, VK_F4};
+            } else if (name == "ctrl_shift_esc") {
+                if (blockDangerous_) return R"({"ok":false,"blocked":"dangerous_combo"})";
+                keys = {VK_CONTROL, VK_SHIFT, VK_ESCAPE};
+            } else {
+                return R"({"ok":false,"error":"unknown_combo"})";
+            }
+            std::vector<INPUT> seq;
+            for (uint16_t vk : keys) {
+                INPUT kd{};
+                kd.type = INPUT_KEYBOARD;
+                kd.ki.wVk = vk;
+                kd.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+                kd.ki.dwFlags = isExtendedVk(vk) ? KEYEVENTF_EXTENDEDKEY : 0u;
+                seq.push_back(kd);
+            }
+            for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
+                uint16_t vk = *it;
+                INPUT ku{};
+                ku.type = INPUT_KEYBOARD;
+                ku.ki.wVk = vk;
+                ku.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+                ku.ki.dwFlags = KEYEVENTF_KEYUP | (isExtendedVk(vk) ? KEYEVENTF_EXTENDEDKEY : 0u);
+                seq.push_back(ku);
+            }
+            UINT sent = SendInput(static_cast<UINT>(seq.size()), seq.data(), sizeof(INPUT));
+            return std::string("{\"ok\":") + (sent == seq.size() ? "true" : "false") + "}";
+        }
+
+        if (t == "release-all") {
+            releaseAllLocked();
+            return R"({"ok":true})";
         }
 
         if (t == "clip") {
@@ -276,12 +360,8 @@ private:
             HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(hVal));
             if (hw && IsWindow(hw) && IsWindowVisible(hw)) {
                 RECT rc{};
-                if (GetClientRect(hw, &rc) && (rc.right - rc.left) > 20 && (rc.bottom - rc.top) > 20) {
-                    POINT tl{rc.left, rc.top};
-                    POINT br{rc.right, rc.bottom};
-                    ClientToScreen(hw, &tl);
-                    ClientToScreen(hw, &br);
-                    return {tl.x, tl.y, br.x, br.y};
+                if (GetWindowRect(hw, &rc) && (rc.right - rc.left) > 20 && (rc.bottom - rc.top) > 20) {
+                    return rc;
                 }
             }
         }
@@ -306,6 +386,22 @@ private:
             return cachedMonitors_[0];
         }
         return {0, 0, (std::max)(640, GetSystemMetrics(SM_CXSCREEN)), (std::max)(480, GetSystemMetrics(SM_CYSCREEN))};
+    }
+
+    void releaseAllKeysLocked() {
+        std::vector<INPUT> seq;
+        for (uint16_t vk : heldKeys_) {
+            INPUT ki{};
+            ki.type = INPUT_KEYBOARD;
+            ki.ki.wVk = vk;
+            ki.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+            ki.ki.dwFlags = KEYEVENTF_KEYUP | (isExtendedVk(vk) ? KEYEVENTF_EXTENDEDKEY : 0u);
+            seq.push_back(ki);
+        }
+        heldKeys_.clear();
+        if (!seq.empty()) {
+            SendInput(static_cast<UINT>(seq.size()), seq.data(), sizeof(INPUT));
+        }
     }
 
     void releaseAllLocked() {
@@ -346,21 +442,28 @@ private:
         HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(n) * sizeof(wchar_t));
         if (!hMem) return;
         wchar_t* p = static_cast<wchar_t*>(GlobalLock(hMem));
-        if (p) {
-            MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, p, n);
-            GlobalUnlock(hMem);
-            if (OpenClipboard(nullptr)) {
-                EmptyClipboard();
-                if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-                    GlobalFree(hMem);
-                }
-                CloseClipboard();
-            } else {
+        if (!p) {
+            GlobalFree(hMem);
+            return;
+        }
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, p, n);
+        GlobalUnlock(hMem);
+        HWND hw = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        bool opened = false;
+        for (int i = 0; i < 4; ++i) {
+            if (OpenClipboard(hw)) { opened = true; break; }
+            Sleep(5);
+        }
+        if (opened) {
+            EmptyClipboard();
+            if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
                 GlobalFree(hMem);
             }
+            CloseClipboard();
         } else {
             GlobalFree(hMem);
         }
+        if (hw) DestroyWindow(hw);
     }
 
     std::atomic<bool> active_{false};

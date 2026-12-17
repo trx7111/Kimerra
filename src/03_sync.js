@@ -15,7 +15,7 @@
   const GICON_PREFIX = "⟪TC:GICON⟫";
   const MAX_ROOMS = 5;
   const PRESENCE_TTL_MS = 300000;
-  const HEARTBEAT_MS = 20000;
+  const HEARTBEAT_MS = 25000;
   const LIVE_POLL_MS = 1800;
   const SPEAKING_REMOTE_TTL_MS = 5500;
   const DEFAULT_CHANNEL_FEATURES = {
@@ -197,6 +197,8 @@
       this._hotkeysPaused = false;
       this._hotkeysRecording = false;
       this._lastOverlayStateKey = "";
+      this._batchMutedConsoles = new Set();
+      this._lastRefreshDigest = "";
       this._hotkeys = safeJsonParse(localStorage.getItem("tc_hotkeys_v4") || "null") || [
         { id: "hk-mic", action: "toggle_mic", modifiers: 6, vk: 77, label: "Ctrl + Shift + M", enabled: true },
         { id: "hk-deaf", action: "toggle_deafen", modifiers: 6, vk: 68, label: "Ctrl + Shift + D", enabled: true },
@@ -211,6 +213,7 @@
         corner: "top-left",
         customX: -1,
         customY: -1,
+        style: "glass",
         displayMode: "all",
         avatarSize: "md",
         opacity: 95,
@@ -267,7 +270,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.1.5",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.2.0",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -369,6 +372,7 @@
           });
         }
         NS.VoiceFx.profile = this.audioPrefs.voiceProfile || "standard";
+        NS.VoiceFx.effectId = this.audioPrefs.voiceEffect || "none";
         NS.VoiceFx.vadThreshold = this.audioPrefs.vadThreshold ?? 22;
         NS.VoiceFx.inputDeviceId = this.audioPrefs.inputDeviceId || "";
         NS.VoiceFx.setMicVolume(this.audioPrefs.micVolume ?? 100);
@@ -606,7 +610,7 @@
             if (!nativeMuted) {
               this.selfMuted = true;
               this.selfSpeaking = false;
-              await NS.Api.nativeCallAction("toggle_mic");
+              await NS.Api.nativeCallAction("mic_mute_on");
               presDirty = true;
               changed = true;
             }
@@ -857,7 +861,7 @@
           const isDeaf = isMe ? this.selfDeafened : !!occ.deafened;
           const isSpeak = isMe ? (this.selfSpeaking && !isMuted && !isDeaf) : (!!occ.speaking && !isMuted && !isDeaf);
           const role = this.getMemberRole(chId, occ.guid);
-          const vfx = isMe ? (this.audioPrefs.voiceEffect || "none") : (occ.voiceFx || "none");
+          const vfx = isMe ? this.getEffectiveVoiceEffect() : (occ.voiceFx || "none");
           return {
             guid: occ.guid,
             name: this.getDisplayName(chId, occ.guid),
@@ -944,7 +948,7 @@
       this._refreshTimer = setTimeout(() => {
         this._refreshTimer = null;
         this.refreshAll();
-      }, 120);
+      }, 180);
     }
 
     _upsertFetchedMessages(chatId, msgs) {
@@ -1076,8 +1080,52 @@
       return view;
     }
 
+    getEffectiveVoiceEffect() {
+      const fx = (this.audioPrefs && this.audioPrefs.voiceEffect) || "none";
+      const enabled = !!(NS.VoiceFx && NS.VoiceFx.fxEnabled);
+      return enabled ? fx : "none";
+    }
+
+    isVoiceFxEnabled() {
+      return !!(NS.VoiceFx && NS.VoiceFx.fxEnabled);
+    }
+
+    async setVoiceFxEnabled(enabled) {
+      if (!NS.VoiceFx || typeof NS.VoiceFx.setFxEnabled !== "function") return;
+      const vCh = this.voiceChannelId || this.activeChannelId;
+      const myGuid = NS.Api.getMyGuid();
+      const view = vCh ? this.channelCache.get(vCh) : null;
+      const occs = (view && this.activeRoomId && view.presenceByRoom.get(this.activeRoomId)) || [];
+      const peerGuids = occs.map((o) => o.guid).filter((g) => g && g !== myGuid);
+      NS.VoiceFx.effectId = this.audioPrefs.voiceEffect || "none";
+      NS.VoiceFx.fxEnabled = !!enabled;
+      await NS.VoiceFx.setFxEnabled(!!enabled, {
+        inRoom: !!this.activeRoomId,
+        canTransmit: this.isVoiceFxTransmitting(),
+        chatId: vCh,
+        roomId: this.activeRoomId,
+        peerGuids
+      });
+      if (this.activeRoomId && vCh) {
+        this._lastLocalMuteAt = Date.now();
+        this._nativeMicOpUntil = Date.now() + 2800;
+        if (this._shouldMuteNativeForVoiceFx(peerGuids)) {
+          this._vfxNativeMicMuted = true;
+          this._fastRtcUntil = Date.now() + 18000;
+          await this._applyNativeMicMuted(true);
+        } else {
+          this._vfxNativeMicMuted = false;
+          if (!this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted(vCh)) {
+            await this._applyNativeMicMuted(false);
+          }
+        }
+        await this.publishPresence(vCh, false, false);
+      }
+      this.emit();
+    }
+
     isVoiceFxTransmitting() {
-      const fx = this.audioPrefs && this.audioPrefs.voiceEffect;
+      const fx = this.getEffectiveVoiceEffect();
       const prof = (this.audioPrefs && this.audioPrefs.voiceProfile) || "standard";
       const needDsp = (fx && fx !== "none") || prof === "voice_isolation" || prof === "studio";
       return !!(this.activeRoomId && needDsp && !this.selfMuted && !this.selfDeafened && !this.isSelfServerMuted());
@@ -1203,6 +1251,7 @@
         return;
       }
       let polling = false;
+      let applyingSince = 0;
       const poll = setInterval(async () => {
         if (polling) return;
         polling = true;
@@ -1210,14 +1259,32 @@
           const p = await NS.Api.nativeUpdaterProgress();
           if (p && p.ok) {
             this.updaterState.progress = p;
-            if (p.state === "error") {
+            if (p.state === "error" || (applyingSince > 0 && p.state === "idle")) {
               this.updaterState.installing = false;
-              this.updaterState.error = p.error || "Ошибка загрузки";
+              this.updaterState.error = p.error || (p.state === "idle" ? "Обновление отменено или прервано" : "Ошибка загрузки");
+              clearInterval(poll);
+              this.emit();
+              if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
+            } else if (p.state === "done") {
+              this.updaterState.installing = false;
               clearInterval(poll);
               this.emit();
               if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
             } else {
-              if (p.state === "applying") clearInterval(poll);
+              if (p.state === "applying") {
+                if (!applyingSince) applyingSince = Date.now();
+                if (Date.now() - applyingSince > 25000) {
+                  this.updaterState.installing = false;
+                  this.updaterState.error = "Обновление отменено или не завершилось";
+                  clearInterval(poll);
+                  NS.UI && NS.UI.toast && NS.UI.toast("Обновление отменено или не завершилось", "warn");
+                  this.emit();
+                  if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
+                  return;
+                }
+              } else {
+                applyingSince = 0;
+              }
               if (NS.UI && NS.UI.syncUpdateProgressInPlace) NS.UI.syncUpdateProgressInPlace();
             }
           }
@@ -1273,6 +1340,7 @@
         return;
       }
       let polling = false;
+      let applyingSince = 0;
       const poll = setInterval(async () => {
         if (polling) return;
         polling = true;
@@ -1280,14 +1348,32 @@
           const p = await NS.Api.nativeTelemostUpdateProgress();
           if (p && p.ok) {
             this.tmUpdaterState.progress = p;
-            if (p.state === "error") {
+            if (p.state === "error" || (applyingSince > 0 && p.state === "idle")) {
               this.tmUpdaterState.installing = false;
-              this.tmUpdaterState.error = p.error || "Ошибка обновления Телемоста";
+              this.tmUpdaterState.error = p.error || (p.state === "idle" ? "Обновление Телемоста отменено" : "Ошибка обновления Телемоста");
+              clearInterval(poll);
+              this.emit();
+              if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
+            } else if (p.state === "done") {
+              this.tmUpdaterState.installing = false;
               clearInterval(poll);
               this.emit();
               if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
             } else {
-              if (p.state === "applying") clearInterval(poll);
+              if (p.state === "applying") {
+                if (!applyingSince) applyingSince = Date.now();
+                if (Date.now() - applyingSince > 25000) {
+                  this.tmUpdaterState.installing = false;
+                  this.tmUpdaterState.error = "Обновление Телемоста отменено или не завершилось";
+                  clearInterval(poll);
+                  NS.UI && NS.UI.toast && NS.UI.toast("Обновление отменено или не завершилось", "warn");
+                  this.emit();
+                  if (NS.UI && NS.UI.settingsOpen && NS.UI.settingsTab === "updates") NS.UI.renderSettings();
+                  return;
+                }
+              } else {
+                applyingSince = 0;
+              }
               if (NS.UI && NS.UI.syncUpdateProgressInPlace) NS.UI.syncUpdateProgressInPlace();
             }
           }
@@ -1813,10 +1899,20 @@
       const dms = NS.Api.getDirectChats();
       NS.Api.subscribeOnline(dms.map((d) => d.partnerGuid).filter(Boolean));
 
+      const consoleToMute = [];
       for (const c of NS.Api.getGroupChats()) {
         if (!c || !c.chat_id) continue;
-        if (NS.Api.isConsoleChat(c) || this._knownConsoleChatIds.has(c.chat_id)) continue;
+        if (NS.Api.isConsoleChat(c) || this._knownConsoleChatIds.has(c.chat_id)) {
+          if (!this._batchMutedConsoles.has(c.chat_id)) {
+            this._batchMutedConsoles.add(c.chat_id);
+            consoleToMute.push(c.chat_id);
+          }
+          continue;
+        }
         this.parseChannel(c.chat_id);
+      }
+      if (consoleToMute.length && typeof NS.Api.muteChatNotificationsBatch === "function") {
+        NS.Api.muteChatNotificationsBatch(consoleToMute).catch(() => {});
       }
 
       const visibleChats = this.getChannels();
@@ -1845,6 +1941,23 @@
           NS.Api.navigateToChat(dmTarget);
         }
       }
+      let unreadSum = 0;
+      const chanDigs = [];
+      for (const c of visibleChats) {
+        unreadSum += (NS.Api.getUnreadCount ? NS.Api.getUnreadCount(c.chat_id) : 0);
+        const view = this.channelCache.get(c.chat_id);
+        if (view) {
+          const d = this._computeViewDigest(view);
+          this._lastChannelDigests.set(c.chat_id, d);
+          chanDigs.push(c.chat_id + ":" + d);
+        }
+      }
+      const rDigest = [visibleChats.length, dms.length, this.activeChannelId || "", this.homeMode ? 1 : 0, this.activeRoomId || "", unreadSum, chanDigs.join(",")].join("|");
+      if (rDigest === this._lastRefreshDigest) {
+        this.syncOverlayState();
+        return;
+      }
+      this._lastRefreshDigest = rDigest;
       this.emit();
     }
 
@@ -2217,7 +2330,7 @@
           serverMuted: !!serverMuted[myGuid],
           deafened: this.selfDeafened,
           cam: this.selfCamera,
-          voiceFx: (this.audioPrefs && this.audioPrefs.voiceEffect) || "none",
+          voiceFx: this.getEffectiveVoiceEffect(),
           voiceProfile: (this.audioPrefs && this.audioPrefs.voiceProfile) || "standard",
           stream: this.selfStreaming || !!this.selfHdStream,
           hdStream: (this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
@@ -3335,8 +3448,8 @@
           }
         }
       } catch {}
-      await NS.Api.nativeCallAction("toggle_mic");
-      // Poll briefly to ensure Telemost call bar actually transitioned; retry once if UIA missed
+      // Explicit absolute mute/unmute (never blind toggle) so VoiceFX switching can't leave the mic muted
+      await NS.Api.nativeCallAction(targetMuted ? "mic_mute_on" : "mic_mute_off");
       for (let i = 0; i < 3; i++) {
         await new Promise((r) => setTimeout(r, 140));
         try {
@@ -3349,7 +3462,7 @@
             this._nativeMicOpUntil = Date.now() + 700;
             return;
           }
-          if (i === 1) await NS.Api.nativeCallAction("toggle_mic");
+          if (i === 1) await NS.Api.nativeCallAction(targetMuted ? "mic_mute_on" : "mic_mute_off");
         } catch {
           this._nativeMicOpUntil = Date.now() + 700;
           return;
@@ -3448,7 +3561,7 @@
         muted: effMuted,
         deafened: this.selfDeafened,
         cam: isInRoom ? this.selfCamera : false,
-        voiceFx: isInRoom ? ((this.audioPrefs && this.audioPrefs.voiceEffect) || "none") : "none",
+        voiceFx: isInRoom ? this.getEffectiveVoiceEffect() : "none",
         voiceProfile: isInRoom ? ((this.audioPrefs && this.audioPrefs.voiceProfile) || "standard") : "standard",
         stream: isInRoom ? (this.selfStreaming || !!this.selfHdStream) : false,
         hdStream: (isInRoom && this.selfStreamMode === "hd" && this.selfHdStream) ? this.selfHdStream : null,
@@ -3558,7 +3671,7 @@
         clearTimeout(this._presDebounceTimer);
         this._presDebounceTimer = null;
       }
-      if (this.selfSpeaking && now - this._lastPresPublishAt > 850) {
+      if (this.selfSpeaking && now - this._lastPresPublishAt > 1400) {
         this.publishPresence(vCh, false, false);
       } else {
         this._presDebounceTimer = setTimeout(() => {
@@ -3566,7 +3679,7 @@
           if (this.voiceChannelId && this.activeRoomId) {
             this.publishPresence(this.voiceChannelId, false, false);
           }
-        }, 550);
+        }, 650);
       }
     }
 
@@ -3634,7 +3747,7 @@
       const remotes = (occs || []).filter((o) => o && o.guid && o.guid !== myGuid);
       const wantAny = this._needPeerVolumeBoost(remotes);
       for (const r of remotes) {
-        const hasVfx = (r.voiceFx && r.voiceFx !== "none") || (r.voiceProfile && r.voiceProfile !== "standard");
+        const hasVfx = (r.voiceFx && r.voiceFx !== "none") || r.voiceProfile === "voice_isolation" || r.voiceProfile === "studio";
         const uv = this.getUserVolume(r.guid);
         const needFromPeer = wantAny && !uv.muted && uv.vol > 0 && !hasVfx;
         if (needFromPeer) this._fastRtcUntil = Math.max(this._fastRtcUntil, Date.now() + 15000);
@@ -3653,7 +3766,7 @@
       const occs = view ? (view.presenceByRoom.get(this.activeRoomId) || []) : [];
       const myGuid = NS.Api.getMyGuid();
       const remotes = occs.filter((o) => o.guid !== myGuid);
-      const anyPeerUsingVfx = remotes.some((r) => (r.voiceFx && r.voiceFx !== "none") || (r.voiceProfile && r.voiceProfile !== "standard"));
+      const anyPeerUsingVfx = remotes.some((r) => (r.voiceFx && r.voiceFx !== "none") || r.voiceProfile === "voice_isolation" || r.voiceProfile === "studio");
       const needBoost = this._needPeerVolumeBoost(remotes);
       const allPeersViaWebRtc = (needBoost || anyPeerUsingVfx) && remotes.length > 0 && NS.VoiceFx &&
         typeof NS.VoiceFx.hasConnectedIncomingPeer === "function" &&
@@ -3972,16 +4085,22 @@
             return;
           }
           if (this.audioPrefs.voiceProfile === "always_on") {
-            this.setLocalSpeaking(true);
+            if (!this.selfSpeaking) {
+              this._vadLastLoudAt = Date.now();
+              this.setLocalSpeaking(true);
+            }
             return;
           }
           // In Standard mode ignore vadThreshold and use a fixed low threshold solely for avatar glow ring
           const th = this.audioPrefs.voiceProfile === "standard" ? 10 : Number(this.audioPrefs.vadThreshold ?? 22);
+          const offTh = Math.max(4, th - 3);
           const now = Date.now();
           if (level >= th) {
             this._vadLastLoudAt = now;
             this.setLocalSpeaking(true);
-          } else if (now - this._vadLastLoudAt > 300) {
+          } else if (level >= offTh && this.selfSpeaking) {
+            this._vadLastLoudAt = now;
+          } else if (now - this._vadLastLoudAt > 450) {
             this.setLocalSpeaking(false);
           }
         }, 55);
@@ -4155,7 +4274,7 @@
         await this._applyNativeMicMuted(true);
         if (view) this._syncVoiceFxRoomPeers(vCh, view.presenceByRoom);
       } else {
-        await NS.Api.nativeCallAction("toggle_mic");
+        await NS.Api.nativeCallAction(this.selfMuted ? "mic_mute_on" : "mic_mute_off");
         if (this.isVoiceFxTransmitting() && view) this._syncVoiceFxRoomPeers(vCh, view.presenceByRoom);
       }
       if (vCh) {
@@ -4168,7 +4287,7 @@
       const vCh = this.voiceChannelId || this.activeChannelId;
       this._lastLocalMuteAt = Date.now();
       this.selfDeafened = !this.selfDeafened;
-      const fx = this.audioPrefs && this.audioPrefs.voiceEffect;
+      const fx = this.getEffectiveVoiceEffect();
       const prof = (this.audioPrefs && this.audioPrefs.voiceProfile) || "standard";
       const vfxActive = !!((fx && fx !== "none") || prof === "voice_isolation" || prof === "studio");
       if (this.selfDeafened) {

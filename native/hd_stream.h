@@ -18,6 +18,8 @@ struct HdCaptureConfig {
     int height = 1080;
     int fps = 60;
     int bitrateKbps = 14000;
+    std::string qualityMode = "balanced";
+    bool nativeQuality = false;
     bool audio = true;
     bool showCursor = true;
 };
@@ -33,6 +35,8 @@ public:
     void setRemoteInput(RemoteInputInjector* ri);
 
     std::string listSourcesJson(DWORD excludePid);
+    std::string listMonitorsJson();
+    bool switchSource(const std::string& sourceId);
     std::string startCapture(const HdCaptureConfig& cfg, int cdpPort, const std::string& wsUrl);
     std::string stopCapture();
     void requestKeyframe();
@@ -65,6 +69,8 @@ private:
     std::mutex binWsMtx_;
     uintptr_t binListenSock_ = ~uintptr_t(0);
     uintptr_t binClientSock_ = ~uintptr_t(0);
+    std::atomic<uintptr_t> abortListenSock_{~uintptr_t(0)};
+    std::atomic<uintptr_t> abortClientSock_{~uintptr_t(0)};
 
     std::mutex cfgMtx_;
     HdCaptureConfig activeCfg_{};
@@ -77,6 +83,10 @@ private:
     std::mutex evalCbMtx_;
     std::function<void(const std::string&)> evalCallback_;
     RemoteInputInjector* remoteInput_ = nullptr;
+
+    std::mutex switchMtx_;
+    std::string pendingSwitchSource_;
+    std::atomic<bool> sourceSwitchPending_{false};
 };
 
 std::string fetchUrlAsImageDataUrlJson(const std::string& url);
