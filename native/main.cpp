@@ -658,6 +658,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                    ",\"callWindowOpen\":" + (st.callWindowOpen ? "true" : "false") +
                    ",\"docked\":" + (st.docked ? "true" : "false") +
                    ",\"isScreenSharing\":" + (st.isScreenSharing ? "true" : "false") +
+                   ",\"screencastKnown\":" + (st.screencastKnown ? "true" : "false") +
+                   ",\"hasCallChildDialog\":" + (st.hasCallChildDialog ? "true" : "false") +
                    ",\"micToggleOn\":" + std::to_string(st.micToggleOn) +
                    ",\"camToggleOn\":" + std::to_string(st.camToggleOn) +
                    ",\"participantsBadge\":" + std::to_string(st.participantsBadge) +

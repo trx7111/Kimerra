@@ -167,6 +167,8 @@
       this._lastLocalStreamAt = 0;
       this._hdLaunchedAt = 0;
       this._tmShareOnStreak = 0;
+      this._tmShareOffStreak = 0;
+      this._leavingCallUntil = 0;
       this.selfSpeaking = false;
       this.selfServerMuted = false;
       this.liveCallOpen = false;
@@ -270,7 +272,7 @@
         installing: false,
         checked: false,
         ok: false,
-        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.2.0",
+        currentVersion: (window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.2.1",
         latestVersion: "",
         hasUpdate: false,
         isPortable: !!(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable),
@@ -576,7 +578,13 @@
           }
         } else if (this.selfStreamMode !== "hd" && !this.watchingHdStream && typeof st.isScreenSharing === "boolean") {
           const pastJoinGrace = Date.now() - (this.callStartedAt || 0) > 3500;
-          if (st.isScreenSharing) {
+          if (st.hasCallChildDialog) {
+            // Never time out while Telemost's StartScreencastDialog (or other owned picker) is open
+            this._tmShareOffStreak = 0;
+            if (this.selfStreaming) {
+              this._lastLocalStreamAt = Math.max(this._lastLocalStreamAt || 0, Date.now() - 2000);
+            }
+          } else if (st.isScreenSharing) {
             this._tmShareOffStreak = 0;
             if (pastJoinGrace) this._tmShareOnStreak = (this._tmShareOnStreak || 0) + 1;
             if (pastJoinGrace && this._tmShareOnStreak >= 2 && !this.selfStreaming) {
@@ -588,9 +596,9 @@
             }
           } else {
             this._tmShareOnStreak = 0;
-            if (this.selfStreaming && Date.now() - this._lastLocalStreamAt > 10000) {
+            if (this.selfStreaming && st.screencastKnown === true && Date.now() - this._lastLocalStreamAt > 15000) {
               this._tmShareOffStreak = (this._tmShareOffStreak || 0) + 1;
-              if (this._tmShareOffStreak >= 4) {
+              if (this._tmShareOffStreak >= 5) {
                 this._tmShareOffStreak = 0;
                 this.selfStreaming = false;
                 this.selfStreamMode = null;
@@ -4149,6 +4157,10 @@
       this._switchingRoom = true;
       try {
         if (NS.Api.callState.inCall || this.liveCallOpen || this.activeRoomId) {
+          this._leavingCallUntil = Date.now() + 6000;
+          if (NS.UI && typeof NS.UI.forceSyncDockNow === "function") {
+            NS.UI.forceSyncDockNow();
+          }
           await NS.Api.nativeCallAction("leave");
           for (let i = 0; i < 12; i++) {
             await new Promise((r) => setTimeout(r, 120));
@@ -4210,11 +4222,18 @@
         this.emit();
       } finally {
         this._switchingRoom = false;
+        if (NS.UI && typeof NS.UI.forceSyncDockNow === "function") {
+          NS.UI.forceSyncDockNow();
+        }
       }
     }
 
     async leaveRoom() {
       const prevCh = this.voiceChannelId || this.activeChannelId;
+      this._leavingCallUntil = Date.now() + 6000;
+      if (NS.UI && typeof NS.UI.forceSyncDockNow === "function") {
+        NS.UI.forceSyncDockNow();
+      }
       this.activeWhisperGuid = null;
       this.incomingWhispers.clear();
       this.stopMicVad();
@@ -4236,17 +4255,18 @@
       this.selfStreamMode = null;
       this.selfHdStream = null;
       this._tmShareOnStreak = 0;
+      this._tmShareOffStreak = 0;
       this.watchingHdStream = null;
       this._dismissedHdIds.clear();
       this.selfSpeaking = false;
       this.liveCallOpen = false;
       this._wasCallWindowOpen = false;
       this._callMissingStreak = 0;
+      if (this.shouldPlayChannelNotif(prevCh)) NS.Sounds.leave();
+      await NS.Api.nativeCallAction("leave");
       if (NS.UI && NS.UI.stageMode === "fullscreen") {
         NS.UI.setStageMode("embedded");
       }
-      if (this.shouldPlayChannelNotif(prevCh)) NS.Sounds.leave();
-      await NS.Api.nativeCallAction("leave");
       if (prevCh) await this.publishPresence(prevCh, true, false);
       this.emit();
     }
@@ -4339,10 +4359,14 @@
       const vCh = this.voiceChannelId || this.activeChannelId;
       if (!this.activeRoomId) return;
       if (this.selfStreamMode === "hd") await this.stopStream();
+      if (NS.UI) NS.UI._userForcedKimerraView = false;
       this._lastLocalStreamAt = Date.now();
+      this._tmShareOffStreak = 0;
       this.selfStreamMode = "telemost";
       this.selfStreaming = true;
       if (this.shouldPlayChannelNotif(vCh)) NS.Sounds.stream();
+      this.emit();
+      NS.UI && NS.UI.forceSyncDockNow && NS.UI.forceSyncDockNow();
       await NS.Api.nativeCallAction("toggle_share");
       if (vCh) this.publishPresence(vCh, false, false);
       this.emit();

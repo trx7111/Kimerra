@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace tc {
 
@@ -35,6 +36,8 @@ struct CallStatus {
     bool callWindowOpen = false;
     bool docked = false;
     bool isScreenSharing = false;
+    bool screencastKnown = false;
+    bool hasCallChildDialog = false;
     int micToggleOn = -1;
     int camToggleOn = -1;
     int participantsBadge = 0;
@@ -71,12 +74,15 @@ private:
     void refreshWindows();
     void syncDockGeometry();
     void restoreCallWindow();
+    void resetPerCallWindowState();
+    void sweepSecondaryPopups();
+    void uncloakPopup(HWND h, LONG_PTR origExStyle);
     bool isRealCallWindow(HWND h, HWND mh, HWND currentCh);
     bool hasVisibleOwnedChildDialog(HWND owner);
     bool hasAnyVisibleOwnedWindow(HWND owner);
     std::string invokeUiaAction(const std::string& action);
     std::string collectUiaDump();
-    void inspectLiveCallState(HWND ch);
+    void inspectLiveCallState(HWND ch, bool isHidden);
     void clampMainWindowToWorkArea(HWND mh, bool forceClamp);
     void applyDwmFrameStyle(HWND mh);
     void updateTrayIconState();
@@ -110,9 +116,21 @@ private:
     std::atomic<bool> appClosing_{false};
     std::atomic<bool> paused_{false};
     std::atomic<bool> dockDirty_{false};
+    std::atomic<bool> urgentDockDirty_{false};
+    std::atomic<bool> popupCheckDirty_{false};
     std::atomic<bool> winEventDirty_{false};
     std::atomic<bool> stateDirty_{false};
     std::atomic<DWORD> leaveDismissUntil_{0};
+    std::atomic<HWND> leavingCallHwnd_{nullptr};
+    HWND trackedCallHwnd_ = nullptr;
+    struct CloakedPopup {
+        HWND hwnd = nullptr;
+        LONG_PTR origExStyle = 0;
+        DWORD cloakedTick = 0;
+        bool confirmedDismiss = false;
+    };
+    std::vector<CloakedPopup> cloakedPopups_;
+    DWORD lastSecondarySweepTick_ = 0;
     DWORD lastClampTick_ = 0;
     HWND dwmStyledHwnd_ = nullptr;
     DWORD disabledWithoutDialogSince_ = 0;
@@ -122,6 +140,9 @@ private:
     DWORD lastWebChildTick_ = 0;
     HWINEVENTHOOK winEventHook_ = nullptr;
     std::atomic<bool> isScreenSharing_{false};
+    std::atomic<bool> screencastKnown_{false};
+    std::atomic<bool> hasCallChildDialog_{false};
+    std::atomic<DWORD> shareLaunchGraceUntil_{0};
     std::atomic<int> micToggleOn_{-1};
     std::atomic<int> camToggleOn_{-1};
     std::atomic<int> participantsBadge_{0};

@@ -784,20 +784,26 @@
     clampResponsiveLayout() {
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 720;
-      const budget = Math.max(360, vw - 360);
-      let sw = this.sidebarWidth || 270;
-      let cw = this.chatWidth || 270;
-      if (sw + cw > budget) {
-        const ratio = budget / Math.max(1, sw + cw);
-        sw = Math.max(180, Math.floor(sw * ratio));
-        cw = Math.max(180, Math.floor(cw * ratio));
-      }
-      document.documentElement.style.setProperty("--tc-sidebar-width", `${sw}px`);
-      document.documentElement.style.setProperty("--tc-chat-width", `${cw}px`);
       const rawZoom = 1.25 * ((this.uiScale || 100) / 100);
       const safeZoom = (vw < 1200 || vh < 680)
         ? Math.min(rawZoom, Math.max(0.85, Math.min(vw / 1200, vh / 680) * 1.15))
         : rawZoom;
+      const railPx = (vw <= 1100 ? 60 : 72) * safeZoom;
+      const minCenterPx = Math.min(540, Math.max(300, Math.round(vw * 0.44)));
+      const availPx = Math.max(180 * safeZoom, vw - railPx - minCenterPx);
+      let sw = this.sidebarWidth || 270;
+      let cw = this.chatWidth || 270;
+      if (!this.chatCollapsed) {
+        if ((sw + cw) * safeZoom > availPx) {
+          const factor = availPx / Math.max(1, (sw + cw) * safeZoom);
+          sw = Math.max(170, Math.floor(sw * factor));
+          cw = Math.max(170, Math.floor(cw * factor));
+        }
+      } else if (sw * safeZoom > availPx) {
+        sw = Math.max(170, Math.floor(availPx / safeZoom));
+      }
+      document.documentElement.style.setProperty("--tc-sidebar-width", `${sw}px`);
+      document.documentElement.style.setProperty("--tc-chat-width", `${cw}px`);
       document.documentElement.style.setProperty("--tc-ui-scale", String(Math.round(safeZoom * 1000) / 1000));
       this._positionSettingsPanel();
       this._positionChatTabs();
@@ -1127,7 +1133,9 @@
       this.chatCollapsed = !this.chatCollapsed;
       localStorage.setItem("tc_chat_collapsed", this.chatCollapsed ? "1" : "0");
       this.applyShellClasses();
+      this.clampResponsiveLayout();
       this.renderStageHeader();
+      this.scheduleDockSync();
     }
 
     setStageMode(mode) {
@@ -1588,6 +1596,7 @@
     _hasAutoNativeVideoInRoom() {
       if (this._userForcedKimerraView) return false;
       if (!NS.Sync || !NS.Sync.activeRoomId || !NS.Sync.voiceChannelId) return false;
+      if (NS.Sync.selfCamera || (NS.Sync.selfStreaming && NS.Sync.selfStreamMode === "telemost")) return true;
       const view = NS.Sync.getChannelView(NS.Sync.voiceChannelId);
       const occs = (view && view.presenceByRoom && view.presenceByRoom.get(NS.Sync.activeRoomId)) || [];
       return occs.some((o) => o && (o.cam || (o.stream && !o.hdStream)));
@@ -1633,8 +1642,26 @@
     _syncDockNow() {
       const vp = document.getElementById("tc-dock-viewport");
       const keepDocked = !this.classicMode && this.docked && !!NS.Sync.activeRoomId;
+      const leavingCall = !!(NS.Sync && Date.now() < (NS.Sync._leavingCallUntil || 0));
+      const dpr = window.devicePixelRatio || 1;
+      const cropTop = Math.round(52 * dpr);
+      const cropBottom = Math.round(118 * dpr);
+      const cornerRadius = this.stageMode === "fullscreen" ? 0 : Math.round(12 * dpr);
 
       if (!keepDocked) {
+        if (leavingCall && !this.classicMode) {
+          const occPayload = { enabled: true, occluded: true, x: 0, y: 0, w: 400, h: 300, cropTop, cropBottom, cornerRadius, dpr };
+          const key = `1:0:0:400:300:${cropTop}:${cropBottom}:${cornerRadius}`;
+          if (key !== this._lastDockKey) {
+            this._lastDockKey = key;
+            NS.Api.nativeDock(occPayload);
+          }
+          if (this._lastPreviewKey !== "off") {
+            this._lastPreviewKey = "off";
+            NS.Api.nativeStreamPreview({ enabled: false });
+          }
+          return;
+        }
         if (this._lastDockKey !== "off") {
           this._lastDockKey = "off";
           NS.Api.nativeDock({ enabled: false, occluded: false });
@@ -1649,11 +1676,6 @@
         }
         return;
       }
-
-      const dpr = window.devicePixelRatio || 1;
-      const cropTop = Math.round(52 * dpr);
-      const cropBottom = Math.round(118 * dpr);
-      const cornerRadius = this.stageMode === "fullscreen" ? 0 : Math.round(12 * dpr);
 
       if (!vp) {
         const occPayload = { enabled: true, occluded: true, x: 0, y: 0, w: 400, h: 300, cropTop, cropBottom, cornerRadius, dpr };
@@ -1670,7 +1692,19 @@
       }
 
       const r = vp.getBoundingClientRect();
-      if (r.width < 120 || r.height < 120) return;
+      if (r.width < 120 || r.height < 120) {
+        const occPayload = { enabled: true, occluded: true, x: 0, y: 0, w: 400, h: 300, cropTop, cropBottom, cornerRadius, dpr };
+        const key = `1:0:0:400:300:${cropTop}:${cropBottom}:${cornerRadius}`;
+        if (key !== this._lastDockKey) {
+          this._lastDockKey = key;
+          NS.Api.nativeDock(occPayload);
+        }
+        if (this._lastPreviewKey !== "off") {
+          this._lastPreviewKey = "off";
+          NS.Api.nativeStreamPreview({ enabled: false });
+        }
+        return;
+      }
 
       const hdActiveInStage =
         !!NS.Sync.watchingHdStream ||
@@ -2826,21 +2860,21 @@
           ${voiceRoom ? `<button class="tc-pill-btn active" data-act="back-to-call" title="Вернуться к активной комнате">${ICONS.signal(13)}<span data-tc-no-i18n="1">${esc(voiceRoom.name)}</span></button>` : ""}
           ${room && !curActTab && !hdOverlayActiveHdr ? `
             <div class="tc-call-view-toggle" title="Переключить вид звонка">
-              <button type="button" class="tc-seg-btn ${effCallViewMode === "kimerra" ? "active" : ""}" data-cvm="kimerra">Вид Kimerra</button>
-              <button type="button" class="tc-seg-btn ${effCallViewMode === "telemost" ? "active" : ""}" data-cvm="telemost">Видео Телемоста</button>
+              <button type="button" class="tc-seg-btn ${effCallViewMode === "kimerra" ? "active" : ""}" data-cvm="kimerra" title="Вид Kimerra">Вид Kimerra</button>
+              <button type="button" class="tc-seg-btn ${effCallViewMode === "telemost" ? "active" : ""}" data-cvm="telemost" title="Видео Телемоста">Видео Телемоста</button>
             </div>` : ""}
           ${room && !curActTab ? `
             <div class="tc-seg-group" title="Формат отображения трансляции и звонка">
-              <button class="tc-seg-btn ${this.stageMode === "embedded" ? "active" : ""}" data-smode="embedded">${ICONS.dock(13)}<span>В центре</span></button>
-              <button class="tc-seg-btn ${this.stageMode === "fullscreen" ? "active" : ""}" data-smode="fullscreen">${ICONS.fullscreen(13)}<span>Весь экран</span></button>
-              <button class="tc-seg-btn ${this.stageMode === "popout" ? "active" : ""}" data-smode="popout">${ICONS.popout(13)}<span>Окно</span></button>
+              <button class="tc-seg-btn ${this.stageMode === "embedded" ? "active" : ""}" data-smode="embedded" title="В центре">${ICONS.dock(13)}<span>В центре</span></button>
+              <button class="tc-seg-btn ${this.stageMode === "fullscreen" ? "active" : ""}" data-smode="fullscreen" title="Весь экран">${ICONS.fullscreen(13)}<span>Весь экран</span></button>
+              <button class="tc-seg-btn ${this.stageMode === "popout" ? "active" : ""}" data-smode="popout" title="Отдельное окно">${ICONS.popout(13)}<span>Окно</span></button>
             </div>` : ""}
           ${chId && this.stageMode !== "fullscreen" ? `
-            <button class="tc-pill-btn" data-act="invite">
+            <button class="tc-pill-btn" data-act="invite" title="Пригласить">
               ${ICONS.invite(14)} <span>Пригласить</span>
             </button>` : ""}
           ${this.stageMode !== "fullscreen" ? `
-            <button class="tc-pill-btn ${!this.chatCollapsed ? "active" : ""}" data-act="toggle-chat">
+            <button class="tc-pill-btn ${!this.chatCollapsed ? "active" : ""}" data-act="toggle-chat" title="Чат">
               ${ICONS.chat(14)} <span>Чат</span>
             </button>` : ""}
         </div>
@@ -3235,7 +3269,7 @@
         }
         switcherHtml += `</div>`;
 
-        let gridHtml = `<div class="tc-stage-grid">`;
+        let gridHtml = `<div class="tc-stage-grid" data-count="${occupants.length}">`;
         for (const occ of occupants) {
           const u = NS.Api.getUser(occ.guid);
           const dName = NS.Sync.getDisplayName(chId, occ.guid);
@@ -6140,15 +6174,11 @@
 
         launchBtn.onclick = async () => {
           if (activeMode === "telemost") {
-            launchBtn.disabled = true;
-            launchBtn.textContent = "Запуск...";
+            saveLive({ streamMode: "telemost" });
+            this.closeModal();
             try {
-              saveLive({ streamMode: "telemost" });
               await NS.Sync.startTelemostStream();
-              this.closeModal();
             } catch (err) {
-              launchBtn.disabled = false;
-              launchBtn.textContent = "Запустить стрим";
               this.toast("Ошибка запуска стрима Телемоста", "error");
             }
             return;
@@ -7580,7 +7610,7 @@
           <div class="tc-settings-card">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
               <div>
-                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.2.0")}</div>
+                <div style="font-size:15px;font-weight:700;color:#fff">Текущая версия: v${esc(up.currentVersion || "1.2.1")}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Режим: ${esc(modeLabel)}</div>
                 <div style="font-size:12px;color:var(--tc-text-muted);margin-top:2px">Репозиторий: <a href="${esc(up.releaseUrl || "https://github.com/trx7111/Kimerra/releases")}" target="_blank" style="color:#8ea1e1">github.com/trx7111/Kimerra</a></div>
               </div>
@@ -7707,7 +7737,7 @@
             <div class="tc-about-hero">
               ${ICONS.kimerraLogo(64)}
               <div>
-                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.2.0")}</div>
+                <div style="font-size:20px;font-weight:800;color:#fff">Kimerra v${esc((window.__TC_NATIVE__ && window.__TC_NATIVE__.version) || "1.2.1")}</div>
                 <div style="font-size:13px;color:var(--tc-text-secondary);margin-top:3px">
                   ${(window.__TC_NATIVE__ && window.__TC_NATIVE__.isPortable) ? "KimerraPortable.exe (Zero-Trace автономная редакция)" : "Kimerra.exe (Патч-лаунчер для Яндекс Телемоста)"}
                 </div>
